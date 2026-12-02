@@ -1,0 +1,109 @@
+"""Offload frozen unused vision/audio towers and projectors to CPU on text-only runs."""
+
+from __future__ import annotations
+
+import logging
+
+import torch
+import torch.nn as nn
+from torch.utils._pytree import tree_leaves
+from torch.utils.hooks import RemovableHandle
+from transformers import TrainerCallback
+
+from halo.models.introspection.module_tree import media_module_names
+from halo.models.introspection.unwrapping import base_transformers_model
+from halo.runtime.ranks import is_global_main_process
+
+logger = logging.getLogger(__name__)
+
+
+def _is_plain_cuda_tensor(tensor: torch.Tensor) -> bool:
+    """Plain unsharded CUDA tensor (excludes CPU tensors and FSDP2/TP DTensors)."""
+    return tensor.is_cuda and type(tensor.data) is torch.Tensor
+
+
+def _is_offloadable_media_module(module: nn.Module) -> bool:
+    params = list(module.parameters())
+    if not params:
+        return False
+    if not all(not param.requires_grad and _is_plain_cuda_tensor(param) for param in params):
+        return False
+    return all(type(buf.data) is torch.Tensor for buf in module.buffers())
+
+
+def _find_cuda_input_device(obj: object) -> torch.device | None:
+    for leaf in tree_leaves(obj):
+        if isinstance(leaf, torch.Tensor) and leaf.is_cuda:
+            return leaf.device
+    return None
+
+
+def _empty_cuda_cache() -> None:
+    if torch.cuda.is_available():
+        torch.cuda.empty_cache()
+
+
+def _install_restore_hook(module: nn.Module) -> RemovableHandle:
+    """One-shot pre-hook returning an offloaded submodule to the first CUDA input's device if invoked."""
+    handle_box: list[RemovableHandle] = []
+
+    def _restore_on_forward(target: nn.Module, hook_args: tuple, hook_kwargs: dict) -> None:
+        device = _find_cuda_input_device((hook_args, hook_kwargs))
+        if device is None:
+            return
+        target.to(device)
+        for handle in handle_box:
+            handle.remove()
+        handle_box.clear()
+
+    handle = module.register_forward_pre_hook(_restore_on_forward, with_kwargs=True)
+    handle_box.append(handle)
+    return handle
+
+
+def _module_cuda_bytes(module: nn.Module) -> int:
+    seen: set[int] = set()
+    total = 0
+    for tensor in (*module.parameters(), *module.buffers()):
+        if not _is_plain_cuda_tensor(tensor):
+            continue
+        ptr = tensor.data_ptr()
+        if ptr not in seen:
+            seen.add(ptr)
+            total += tensor.numel() * tensor.element_size()
+    return total
+
+
+class UnusedMediaOffloadCallback(TrainerCallback):
+    """Move frozen unused media towers and projectors to CPU at train begin and restore them lazily on call."""
+
+    def __init__(self) -> None:
+        self.offloaded_modules: list[str] = []
+        self._handles: list[RemovableHandle] = []
+
+    def on_train_begin(self, args, state, control, model=None, **kwargs):
+        if model is None:
+            return
+        base = base_transformers_model(model)
+        if not isinstance(base, nn.Module):
+            return
+        freed_bytes = 0
+        newly_offloaded: list[str] = []
+        for name in media_module_names(base):
+            if name in self.offloaded_modules:
+                continue
+            submodule = base.get_submodule(name)
+            if not _is_offloadable_media_module(submodule):
+                continue
+            freed_bytes += _module_cuda_bytes(submodule)
+            submodule.to("cpu")
+            self._handles.append(_install_restore_hook(submodule))
+            self.offloaded_modules.append(name)
+            newly_offloaded.append(name)
+        if newly_offloaded:
+            _empty_cuda_cache()
+            if is_global_main_process():
+                logger.info(
+                    f"Offloaded unused frozen media modules {newly_offloaded} to CPU "
+                    f"(freed {freed_bytes / 2**30:.2f} GiB)"
+                )

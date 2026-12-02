@@ -21,6 +21,8 @@ WATCHDOG_WARN_FRACTION = 0.8
 DEFAULT_STORE_TIMEOUT_HOURS = 4
 # NFS's default ``acdirmax``: a cached negative lookup can hide a peer's new file this long.
 DEFAULT_FS_PROBE_TIMEOUT_SECONDS = 60
+# Default device memory fraction selective gradient checkpointing may fill on dense runs.
+DEFAULT_SELECTIVE_GC_BUDGET_FRACTION = 0.85
 
 # Per name, as some flags are read on every call.
 _warned_flags: set[str] = set()
@@ -181,3 +183,35 @@ def is_accelerate_fsdp_launch() -> bool:
 def is_accelerate_launch() -> bool:
     """``accelerate launch`` sets ``ACCELERATE_MIXED_PRECISION`` for every config; torchrun never does."""
     return env_str("ACCELERATE_MIXED_PRECISION") is not None or is_accelerate_fsdp_launch()
+
+
+def muse_glimmer_fused_head_enabled() -> bool:
+    """Fused chunked softcapped linear cross-entropy for Muse Glimmer training forwards."""
+    return env_flag("HALO_MUSE_GLIMMER_FUSED_HEAD", default=True)
+
+
+def muse_glimmer_sparse_head_enabled() -> bool:
+    """Compact supervised tokens before Muse Glimmer's fused head GEMM on frozen heads at >= 4096 positions."""
+    return env_flag("HALO_MUSE_GLIMMER_SPARSE_HEAD", default=False)
+
+
+def offload_unused_vision_enabled() -> bool:
+    """Move frozen unused media towers and projectors to CPU on text-only runs."""
+    return env_flag("HALO_OFFLOAD_UNUSED_VISION", default=True)
+
+
+def selective_gc_enabled() -> bool:
+    """Relax per-layer gradient checkpointing from step 2's measured memory, preferring full-attention layers kept."""
+    return env_flag("HALO_SELECTIVE_GC", default=True)
+
+
+def selective_gc_budget_fraction() -> float:
+    """Device memory fraction selective gradient checkpointing may fill (in ``(0, 1]``); out-of-range warns."""
+    value = env_positive_float("HALO_SELECTIVE_GC_BUDGET_FRACTION", DEFAULT_SELECTIVE_GC_BUDGET_FRACTION)
+    if value > 1.0:
+        logger.warning(
+            f"Ignoring HALO_SELECTIVE_GC_BUDGET_FRACTION={value!r} (expected a fraction in (0, 1]); "
+            f"using {DEFAULT_SELECTIVE_GC_BUDGET_FRACTION}."
+        )
+        return DEFAULT_SELECTIVE_GC_BUDGET_FRACTION
+    return value

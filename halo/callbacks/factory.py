@@ -4,14 +4,22 @@ from __future__ import annotations
 
 import logging
 
+import torch
 from transformers import TrainerCallback
 
 from halo.callbacks.balancing import BalancingBiasCallback
 from halo.callbacks.efficiency import EfficiencyCallback
+from halo.callbacks.media_offload import UnusedMediaOffloadCallback
 from halo.callbacks.moe_metrics import MoEMetricsCallback
 from halo.callbacks.parameter_stats import ParameterStatsCallback
+from halo.callbacks.selective_checkpointing import SelectiveCheckpointingCallback
 from halo.callbacks.torch_profiler import TorchProfilerCallback
 from halo.distributed.parallelism_config import ParallelismConfig
+from halo.env import offload_unused_vision_enabled, selective_gc_enabled
+from halo.models.gradient_checkpointing_plan import plan_layers
+from halo.models.introspection.loops import is_looped
+from halo.models.introspection.module_tree import media_module_names
+from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.moe.balancing import BIAS_UPDATE_MODES, BalancingMode
 from halo.models.moe.config_fields import resolve_moe_routing
 
@@ -25,6 +33,44 @@ def _metric_log_period(training_config) -> int:
     return int(logging_steps) if logging_steps >= 1 else 1
 
 
+def _resolve_max_batch_tokens(training_config, max_seq_len: int | None) -> int:
+    seq_len = max_seq_len or getattr(training_config, "max_length", None) or 0
+    batch_size = getattr(training_config, "per_device_train_batch_size", 1) or 1
+    return int(batch_size) * int(seq_len) if seq_len > 0 else 0
+
+
+def _is_selective_gc_eligible(
+    args,
+    training_config,
+    base_model,
+    parallelism_config: ParallelismConfig,
+    *,
+    multimodal_rows: bool,
+    trainer_cls: type | None,
+) -> bool:
+    if not selective_gc_enabled():
+        return False
+    if getattr(args, "gradient_checkpointing_plan", "off") != "off":
+        return False
+    if not getattr(training_config, "gradient_checkpointing", False):
+        return False
+    gc_kwargs = getattr(training_config, "gradient_checkpointing_kwargs", None) or {}
+    if "every_n_layers" in gc_kwargs or gc_kwargs.get("offload", False):
+        return False
+    if parallelism_config.pp_size != 1 or getattr(parallelism_config, "ep_group_size", 1) != 1:
+        return False
+    if getattr(training_config, "torch_compile", False) or getattr(training_config, "auto_find_batch_size", False):
+        return False
+    if multimodal_rows or getattr(trainer_cls, "SYNCS_TO_EXTERNAL_GENERATOR", False):
+        return False
+    if not torch.cuda.is_available() or not isinstance(base_model, torch.nn.Module):
+        return False
+    cfg = getattr(base_model, "config", None)
+    if cfg is not None and is_looped(cfg):
+        return False
+    return len(plan_layers(base_model)) > 0
+
+
 def build_run_callbacks(
     args,
     training_config,
@@ -34,6 +80,9 @@ def build_run_callbacks(
     balancing_mode: BalancingMode,
     generate_callback: TrainerCallback | None = None,
     max_seq_len: int | None = None,
+    packed_rows: bool = False,
+    multimodal_rows: bool = False,
+    trainer_cls: type | None = None,
 ) -> list[TrainerCallback | type[TrainerCallback]]:
     """The callbacks ``args`` enable, in roster order. Runs no collective. Enabling the efficiency callback sets
     ``include_num_input_tokens_seen="all"``; ``max_seq_len`` is its length bound where the declared length fields do
@@ -98,6 +147,31 @@ def build_run_callbacks(
                 active=args.profiler_active,
                 ranks=args.profiler_ranks,
                 memory_snapshot=args.profiler_record_memory_snapshot,
+            )
+        )
+
+    base_model = base_transformers_model(model)
+    if (
+        offload_unused_vision_enabled()
+        and not multimodal_rows
+        and generate_callback is None
+        and isinstance(base_model, torch.nn.Module)
+        and media_module_names(base_model)
+    ):
+        callbacks.append(UnusedMediaOffloadCallback())
+
+    if _is_selective_gc_eligible(
+        args,
+        training_config,
+        base_model,
+        parallelism_config,
+        multimodal_rows=multimodal_rows,
+        trainer_cls=trainer_cls,
+    ):
+        callbacks.append(
+            SelectiveCheckpointingCallback(
+                max_tokens=_resolve_max_batch_tokens(training_config, max_seq_len),
+                packed_rows=packed_rows,
             )
         )
     return callbacks

@@ -56,6 +56,8 @@ def _tiny_qwen3(layers: int = 8) -> Qwen3ForCausalLM:
         num_key_value_heads=2,
         head_dim=16,
         max_position_embeddings=256,
+        use_sliding_window=True,
+        sliding_window=16,
         tie_word_embeddings=False,
         attn_implementation="sdpa",
     )
@@ -265,7 +267,7 @@ def test_factory_selective_gc_eligibility_guards(monkeypatch):
             (
                 _args(),
                 _training_config(),
-                make_parallelism_config(world_size=2, gpus_per_node=2, pp_size=2),
+                make_parallelism_config(world_size=4, gpus_per_node=2, pp_size=2),
                 False,
                 _PlainTrainer,
             ),

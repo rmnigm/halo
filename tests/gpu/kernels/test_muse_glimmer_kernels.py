@@ -130,9 +130,9 @@ def test_post_norm_add_non_clobbering_and_parity(dtype: torch.dtype, tol: float)
             out.backward(cot)
             assert torch.equal(cot, cot_snap), "fused_post_norm_add mutated grad_out"
 
-            rs = base_s.float().requires_grad_(True)
-            rr = base_r.float().requires_grad_(True)
-            rw = base_w.float().requires_grad_(train_w)
+            rs = base_s.clone().float().requires_grad_(True)
+            rr = base_r.clone().float().requires_grad_(True)
+            rw = base_w.clone().float().requires_grad_(train_w)
             rout = rr + _ref_centered_rms_norm_fp32(rs, rw, RELEASE_POST_EPS)
             rout.backward(cot.float())
 

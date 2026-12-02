@@ -215,3 +215,18 @@ def selective_gc_budget_fraction() -> float:
         )
         return DEFAULT_SELECTIVE_GC_BUDGET_FRACTION
     return value
+
+
+def muse_glimmer_fused_norms_enabled() -> bool:
+    """Whether Muse Glimmer's centered and unweighted RMSNorms run on the fused CUDA kernels."""
+    return env_flag("HALO_MUSE_GLIMMER_FUSED_NORMS", True)
+
+
+def muse_glimmer_fused_mlp_enabled() -> bool:
+    """Whether Muse Glimmer's SiLU MLP combines gate and up through ``GluCombine.silu()``."""
+    return env_flag("HALO_MUSE_GLIMMER_FUSED_MLP", True)
+
+
+def muse_glimmer_fused_attn_enabled() -> bool:
+    """Whether Muse Glimmer's attention runs fused QK-norm/RoPE and sigmoid output gating on CUDA."""
+    return env_flag("HALO_MUSE_GLIMMER_FUSED_ATTN", True)

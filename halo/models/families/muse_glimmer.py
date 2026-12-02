@@ -1,0 +1,290 @@
+"""Muse Glimmer's fused CUDA forwards for its 52 decoder layers: centered and unweighted RMSNorms, SiLU GLU MLP, and
+text attention with fused QK-norm/RoPE and sigmoid output gating. Every linear stays a direct module call so PEFT LoRA
+and TP/FSDP2 hooks remain intact; CPU, fp64, KV-cache calls and disabled env flags fall back to upstream's forwards."""
+
+from __future__ import annotations
+
+import functools
+import inspect
+import logging
+
+import torch
+import torch.nn.functional as F
+from transformers.models.muse_glimmer import modeling_muse_glimmer
+
+from halo.env import (
+    muse_glimmer_fused_attn_enabled,
+    muse_glimmer_fused_mlp_enabled,
+    muse_glimmer_fused_norms_enabled,
+)
+from halo.kernels.fused_glu import GluCombine, is_silu_activation
+from halo.kernels.muse_glimmer import (
+    centered_rms_norm,
+    fused_post_norm_add,
+    fused_post_norm_add_pre_norm,
+    qk_norm_rope,
+    sigmoid_mul,
+    warm_muse_glimmer_kernels,
+)
+from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.kernel_warmups import register_kernel_warmup
+from halo.models.upstream.upstream_guard import resolve_cache_name, takes_legacy_cache_names
+from halo.runtime.ranks import is_global_main_process
+
+logger = logging.getLogger(__name__)
+
+_SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
+_PATCHED_ATTR = "_halo_muse_glimmer_kernels"
+_SILU_PROBE_ATTR = "_halo_is_silu"
+_MLP_CLASS_NAMES = ("MuseGlimmerTextMLP", "MuseGlimmerMLP")
+_SILU_GLU = GluCombine.silu()
+
+
+def _norm_epsilon(module: torch.nn.Module) -> float:
+    eps = getattr(module, "variance_epsilon", None)
+    if eps is None:
+        eps = getattr(module, "eps", None)
+    if eps is None:
+        raise AttributeError(
+            f"{type(module).__name__} exposes neither `variance_epsilon` nor `eps`; "
+            f"cannot resolve epsilon for Muse Glimmer fused norm."
+        )
+    return float(eps)
+
+
+def _verify_unary_forward(cls: type, patch_name: str) -> None:
+    params = tuple(inspect.signature(cls.forward).parameters)
+    if len(params) != 2 or params[0] != "self":
+        raise RuntimeError(
+            f"{cls.__qualname__}.forward takes {params} in this transformers release, but {patch_name} "
+            f"expects (self, <tensor>): re-derive it on this release's code."
+        )
+
+
+def _resolve_mlp_class() -> type:
+    for name in _MLP_CLASS_NAMES:
+        cls = getattr(modeling_muse_glimmer, name, None)
+        if isinstance(cls, type):
+            return cls
+    raise AttributeError(
+        f"transformers.models.muse_glimmer.modeling_muse_glimmer defines none of {_MLP_CLASS_NAMES}; "
+        f"update _MLP_CLASS_NAMES for this transformers release."
+    )
+
+
+def _patch_centered_rms_norm() -> bool:
+    cls = modeling_muse_glimmer.MuseGlimmerTextCenteredRMSNorm
+    if getattr(cls.forward, _PATCHED_ATTR, False):
+        return False
+    _verify_unary_forward(cls, "apply_muse_glimmer_patches (centered RMSNorm)")
+    original = cls.forward
+
+    @functools.wraps(original)
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if (
+            muse_glimmer_fused_norms_enabled()
+            and hidden_states.is_cuda
+            and hidden_states.dtype in _SUPPORTED_DTYPES
+        ):
+            eps = _norm_epsilon(self)
+            weight = getattr(self, "weight", None)
+            if weight is None:
+                return F.rms_norm(hidden_states, (hidden_states.shape[-1],), None, eps)
+            if weight.dtype in _SUPPORTED_DTYPES:
+                return centered_rms_norm(hidden_states, weight, eps)
+        return original(self, hidden_states)
+
+    setattr(forward, _PATCHED_ATTR, True)
+    patch_layer_forward(cls, forward)
+    return True
+
+
+def _patch_rms_norm() -> bool:
+    cls = modeling_muse_glimmer.MuseGlimmerRMSNorm
+    if getattr(cls.forward, _PATCHED_ATTR, False):
+        return False
+    _verify_unary_forward(cls, "apply_muse_glimmer_patches (RMSNorm)")
+    original = cls.forward
+
+    @functools.wraps(original)
+    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
+        if (
+            muse_glimmer_fused_norms_enabled()
+            and hidden_states.is_cuda
+            and hidden_states.dtype in _SUPPORTED_DTYPES
+        ):
+            eps = _norm_epsilon(self)
+            weight = getattr(self, "weight", None) if getattr(self, "with_scale", True) else None
+            shape = (hidden_states.shape[-1],)
+            if weight is None:
+                return F.rms_norm(hidden_states, shape, None, eps)
+            if weight.dtype != hidden_states.dtype:
+                return F.rms_norm(hidden_states.float(), shape, weight.float(), eps).type_as(hidden_states)
+            return F.rms_norm(hidden_states, shape, weight, eps)
+        return original(self, hidden_states)
+
+    setattr(forward, _PATCHED_ATTR, True)
+    patch_layer_forward(cls, forward)
+    return True
+
+
+def _patch_mlp() -> bool:
+    cls = _resolve_mlp_class()
+    if getattr(cls.forward, _PATCHED_ATTR, False):
+        return False
+    _verify_unary_forward(cls, "apply_muse_glimmer_patches (MLP)")
+    original = cls.forward
+
+    @functools.wraps(original)
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if muse_glimmer_fused_mlp_enabled() and x.is_cuda and x.dtype in _SUPPORTED_DTYPES:
+            is_silu = getattr(self, _SILU_PROBE_ATTR, None)
+            if is_silu is None:
+                is_silu = is_silu_activation(getattr(self, "act_fn", None))
+                setattr(self, _SILU_PROBE_ATTR, is_silu)
+            if is_silu:
+                return self.down_proj(_SILU_GLU(self.gate_proj(x), self.up_proj(x)))
+        return original(self, x)
+
+    setattr(forward, _PATCHED_ATTR, True)
+    patch_layer_forward(cls, forward)
+    return True
+
+
+def _is_weightless_norm(norm: torch.nn.Module) -> bool:
+    return getattr(norm, "weight", None) is None or not getattr(norm, "with_scale", True)
+
+
+def _patch_attention() -> bool:
+    cls = modeling_muse_glimmer.MuseGlimmerTextAttention
+    if getattr(cls.forward, _PATCHED_ATTR, False):
+        return False
+    original = cls.forward
+    params = tuple(inspect.signature(original).parameters)
+    expected_prefix = ("self", "hidden_states", "position_embeddings", "attention_mask")
+    if params[:4] != expected_prefix:
+        raise RuntimeError(
+            f"{cls.__qualname__}.forward takes {params} in this transformers release, but "
+            f"apply_muse_glimmer_patches (attention) expects prefix {expected_prefix}: re-derive it on this release."
+        )
+    if not hasattr(modeling_muse_glimmer, "ALL_ATTENTION_FUNCTIONS") or not hasattr(
+        modeling_muse_glimmer, "eager_attention_forward"
+    ):
+        raise RuntimeError(
+            "modeling_muse_glimmer lacks ALL_ATTENTION_FUNCTIONS or eager_attention_forward; "
+            "cannot install Muse Glimmer fused attention patch."
+        )
+    cache_name = resolve_cache_name(original)
+
+    @takes_legacy_cache_names
+    @functools.wraps(original)
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
+        attention_mask: torch.Tensor | None = None,
+        cache=None,
+        cache_position: torch.LongTensor | None = None,
+        **kwargs,
+    ):
+        can_fuse = (
+            muse_glimmer_fused_attn_enabled()
+            and hidden_states.is_cuda
+            and hidden_states.dtype in _SUPPORTED_DTYPES
+            and cache is None
+            and _is_weightless_norm(self.qk_norm)
+            and (position_embeddings is None or position_embeddings[0].shape[-1] == self.head_dim)
+        )
+        if not can_fuse:
+            fallback_kwargs = dict(kwargs)
+            if cache is not None:
+                fallback_kwargs[cache_name] = cache
+            if cache_position is not None:
+                fallback_kwargs["cache_position"] = cache_position
+            return original(self, hidden_states, position_embeddings, attention_mask, **fallback_kwargs)
+
+        input_shape = hidden_states.shape[:-1]
+        hidden_shape = (*input_shape, -1, self.head_dim)
+
+        query_states = self.q_proj(hidden_states).view(hidden_shape)
+        key_states = self.k_proj(hidden_states).view(hidden_shape)
+        value_states = self.v_proj(hidden_states).view(hidden_shape).transpose(1, 2)
+        gate = self.gate_proj(hidden_states)
+
+        cos, sin = position_embeddings if position_embeddings is not None else (None, None)
+        query_states, key_states = qk_norm_rope(
+            query_states,
+            key_states,
+            cos,
+            sin,
+            _norm_epsilon(self.qk_norm),
+            float(self.qk_scale_factor),
+        )
+
+        attention_interface = modeling_muse_glimmer.ALL_ATTENTION_FUNCTIONS.get_interface(
+            self.config._attn_implementation, modeling_muse_glimmer.eager_attention_forward
+        )
+        call_kwargs = dict(kwargs)
+        if cache_position is not None:
+            call_kwargs["cache_position"] = cache_position
+        call_kwargs.setdefault("sliding_window", getattr(self, "sliding_window", None))
+        attn_output, attn_weights = attention_interface(
+            self,
+            query_states,
+            key_states,
+            value_states,
+            attention_mask,
+            dropout=0.0 if not self.training else self.attention_dropout,
+            scaling=self.scaling,
+            **call_kwargs,
+        )
+
+        attn_output = attn_output.reshape(*input_shape, -1).contiguous()
+        attn_output = sigmoid_mul(attn_output, gate)
+        attn_output = self.o_proj(attn_output)
+        return attn_output, attn_weights
+
+    setattr(forward, _PATCHED_ATTR, True)
+    patch_layer_forward(cls, forward)
+    return True
+
+
+def run_sandwich_decoder_block(
+    layer: torch.nn.Module,
+    hidden_states: torch.Tensor,
+    *,
+    post_attn_norm_attr: str,
+    pre_mlp_norm_attr: str,
+    post_mlp_norm_attr: str,
+    attn_kwargs: dict,
+) -> torch.Tensor:
+    """Execute one Gemma-2-style sandwich decoder block using ``fused_post_norm_add_pre_norm`` and
+    ``fused_post_norm_add`` once the upstream layer's norm attribute names are confirmed."""
+    residual = hidden_states
+    normed = layer.input_layernorm(hidden_states)
+    attn_out, _ = layer.self_attn(hidden_states=normed, **attn_kwargs)
+    post_attn = getattr(layer, post_attn_norm_attr)
+    pre_mlp = getattr(layer, pre_mlp_norm_attr)
+    post_mlp = getattr(layer, post_mlp_norm_attr)
+    h_mid, mlp_in = fused_post_norm_add_pre_norm(
+        attn_out, residual, post_attn.weight, _norm_epsilon(post_attn), pre_mlp.weight, _norm_epsilon(pre_mlp)
+    )
+    mlp_out = layer.mlp(mlp_in)
+    return fused_post_norm_add(mlp_out, h_mid, post_mlp.weight, _norm_epsilon(post_mlp))
+
+
+def apply_muse_glimmer_patches() -> None:
+    """Idempotent. Patch Muse Glimmer's norms, MLP and text attention onto Halo's fused CUDA kernels and register
+    their load-time warm-up."""
+    patched = []
+    if _patch_centered_rms_norm():
+        patched.append("MuseGlimmerTextCenteredRMSNorm")
+    if _patch_rms_norm():
+        patched.append("MuseGlimmerRMSNorm")
+    if _patch_mlp():
+        patched.append(_resolve_mlp_class().__name__)
+    if _patch_attention():
+        patched.append("MuseGlimmerTextAttention")
+    register_kernel_warmup(warm_muse_glimmer_kernels)
+    if patched and is_global_main_process():
+        logger.info(f"Patched Muse Glimmer forwards onto fused CUDA kernels: {', '.join(patched)}")

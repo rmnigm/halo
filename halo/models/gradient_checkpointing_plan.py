@@ -132,6 +132,7 @@ def scale_step_memory_for_max_tokens(
     max_tokens: int,
     *,
     num_layers: int = 0,
+    baseline_bytes: int | None = None,
 ) -> StepMemory:
     """Scale activation-dependent terms of ``step`` from ``measured_tokens`` up to ``max_tokens`` on unpacked rows.
     Static weights and optimizer states stay unscaled; preserves the measured reserved-to-allocated ratio."""
@@ -142,8 +143,13 @@ def scale_step_memory_for_max_tokens(
     scaled_input = math.ceil(step.layer_input_bytes * scale)
     delta_recompute = scaled_recompute - step.layer_recompute_bytes
     delta_input = scaled_input - step.layer_input_bytes
-    checkpoint_inputs_delta = (num_layers if num_layers > 0 else 1) * delta_input
-    head_surge_delta = math.ceil(max(0, step.head_phase_peak - step.backward_peak) * (scale - 1.0))
+    layers = num_layers if num_layers > 0 else 1
+    checkpoint_inputs_delta = layers * delta_input
+    if baseline_bytes is not None:
+        head_activations = max(0, step.head_phase_peak - baseline_bytes - layers * step.layer_input_bytes)
+        head_surge_delta = math.ceil(head_activations * (scale - 1.0))
+    else:
+        head_surge_delta = math.ceil(max(0, step.head_phase_peak - step.backward_peak) * (scale - 1.0))
     scaled_backward = step.backward_peak + checkpoint_inputs_delta + delta_recompute
     scaled_head = step.head_phase_peak + checkpoint_inputs_delta + head_surge_delta
     scaled_peak = max(step.peak, scaled_backward, scaled_head)

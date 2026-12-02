@@ -172,7 +172,9 @@ def test_selective_checkpointing_callback_measures_step_two_and_keeps_full_atten
         else:
             assert cb.checkpointed_indices == set()
             assert not any(layer.gradient_checkpointing for layer in plan_layers(model))
-            assert all(getattr(layer._gradient_checkpointing_func, "_ep_scoped", False) for layer in plan_layers(model))
+            assert all(
+                getattr(layer._gradient_checkpointing_func, "_ep_scoped", False) for layer in plan_layers(model)
+            )
 
     # apply_checkpointed_layer_indices keeps full_attention indices {3, 7} uncheckpointed when 6 layers checkpointed.
     chosen = select_checkpointed_layer_indices(8, 6, model.config.layer_types)

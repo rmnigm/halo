@@ -33,10 +33,16 @@ def _metric_log_period(training_config) -> int:
     return int(logging_steps) if logging_steps >= 1 else 1
 
 
-def _resolve_max_batch_tokens(training_config, max_seq_len: int | None) -> int:
-    seq_len = max_seq_len or getattr(training_config, "max_length", None) or 0
+def _resolve_max_batch_tokens(training_config, max_seq_len: int | None, trainer_cls: type | None = None) -> int:
+    declared = (
+        trainer_cls.declared_row_length(training_config)
+        if trainer_cls is not None and hasattr(trainer_cls, "declared_row_length")
+        else getattr(training_config, "max_length", None)
+    )
+    seq_len = max_seq_len or declared or 0
     batch_size = getattr(training_config, "per_device_train_batch_size", 1) or 1
-    return int(batch_size) * int(seq_len) if seq_len > 0 else 0
+    rows_per_example = getattr(trainer_cls, "FORWARD_ROWS_PER_EXAMPLE", 1) if trainer_cls is not None else 1
+    return int(batch_size) * int(rows_per_example) * int(seq_len) if seq_len > 0 else 0
 
 
 def _is_selective_gc_eligible(
@@ -45,6 +51,8 @@ def _is_selective_gc_eligible(
     base_model,
     parallelism_config: ParallelismConfig,
     *,
+    packed_rows: bool,
+    max_tokens: int,
     multimodal_rows: bool,
     trainer_cls: type | None,
 ) -> bool:
@@ -53,6 +61,8 @@ def _is_selective_gc_eligible(
     if getattr(args, "gradient_checkpointing_plan", "off") != "off":
         return False
     if not getattr(training_config, "gradient_checkpointing", False):
+        return False
+    if not packed_rows and max_tokens <= 0:
         return False
     gc_kwargs = getattr(training_config, "gradient_checkpointing_kwargs", None) or {}
     if "every_n_layers" in gc_kwargs or gc_kwargs.get("offload", False):
@@ -160,17 +170,20 @@ def build_run_callbacks(
     ):
         callbacks.append(UnusedMediaOffloadCallback())
 
+    max_tokens = _resolve_max_batch_tokens(training_config, max_seq_len, trainer_cls)
     if _is_selective_gc_eligible(
         args,
         training_config,
         base_model,
         parallelism_config,
+        packed_rows=packed_rows,
+        max_tokens=max_tokens,
         multimodal_rows=multimodal_rows,
         trainer_cls=trainer_cls,
     ):
         callbacks.append(
             SelectiveCheckpointingCallback(
-                max_tokens=_resolve_max_batch_tokens(training_config, max_seq_len),
+                max_tokens=max_tokens,
                 packed_rows=packed_rows,
             )
         )

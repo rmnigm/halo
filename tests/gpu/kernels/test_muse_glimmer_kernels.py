@@ -390,7 +390,9 @@ def run(ctx) -> dict:
             lambda d=dtype, t=tol: test_centered_rms_norm_parity(d, t, hidden=10000),
         )
         record_check(
-            checks, f"post_norm_add[{dtype}]", lambda d=dtype, t=tol: test_post_norm_add_non_clobbering_and_parity(d, t)
+            checks,
+            f"post_norm_add[{dtype}]",
+            lambda d=dtype, t=tol: test_post_norm_add_non_clobbering_and_parity(d, t),
         )
         record_check(
             checks,

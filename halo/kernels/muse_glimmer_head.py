@@ -35,7 +35,10 @@ def fused_muse_head_loss(
         shift_targets = shift_labels.reshape(-1)
 
     if shift_targets.numel() == 0:
-        return (shift_hidden.sum() * 0.0).float(), shift_hidden.new_zeros((), dtype=torch.float32)
+        zero_loss = (shift_hidden.sum() * 0.0).float()
+        if weight.requires_grad:
+            zero_loss = zero_loss + (weight.sum() * 0.0).float()
+        return zero_loss, shift_hidden.new_zeros((), dtype=torch.float32)
 
     active_hidden = shift_hidden
     active_targets = shift_targets

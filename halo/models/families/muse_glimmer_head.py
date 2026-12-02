@@ -37,7 +37,7 @@ _HEAD_ONLY_ARGS = frozenset(
 
 
 def _can_fuse_lm_head(lm_head: nn.Module | None) -> bool:
-    """Plain unsharded CUDA ``nn.Linear`` with no bias and no hooks (auto-skips FSDP2 DTensors, TP and PEFT heads)."""
+    """Plain unsharded CUDA ``nn.Linear`` with no bias and no hooks (skips TP DTensors, PEFT and quantized heads)."""
     return (
         type(lm_head) is nn.Linear
         and lm_head.bias is None
@@ -104,7 +104,12 @@ def apply_muse_glimmer_head_patch() -> None:
     @functools.wraps(original_forward)
     def forward(self, *args, **kwargs):
         lm_head = getattr(self, "lm_head", None)
-        if not muse_glimmer_fused_head_enabled() or not self.training or not _can_fuse_lm_head(lm_head):
+        if (
+            not muse_glimmer_fused_head_enabled()
+            or not self.training
+            or not torch.is_grad_enabled()
+            or not _can_fuse_lm_head(lm_head)
+        ):
             return original_forward(self, *args, **kwargs)
 
         bound = orig_sig.bind(self, *args, **kwargs)

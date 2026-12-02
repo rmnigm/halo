@@ -26,7 +26,9 @@ def _is_offloadable_media_module(module: nn.Module) -> bool:
     params = list(module.parameters())
     if not params:
         return False
-    if not all(not param.requires_grad and _is_plain_cuda_tensor(param) for param in params):
+    if not all(
+        type(param) is nn.Parameter and not param.requires_grad and _is_plain_cuda_tensor(param) for param in params
+    ):
         return False
     return all(type(buf.data) is torch.Tensor for buf in module.buffers())
 

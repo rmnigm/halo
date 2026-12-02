@@ -33,10 +33,11 @@ logger = logging.getLogger(__name__)
 
 
 class _TokenAwareStepMemoryProbe(StepMemoryProbe):
-    """``StepMemoryProbe`` that also records the largest micro-batch token count seen during the measured step."""
+    """``StepMemoryProbe`` that also records the largest micro-batch token count and pre-step baseline bytes."""
 
     def __init__(self, model, reader: MemoryReader):
         self.max_measured_tokens = 0
+        self.baseline_bytes = reader.allocated()
         super().__init__(model, reader)
 
     def _measure(self, function, *args, **kwargs):
@@ -45,7 +46,10 @@ class _TokenAwareStepMemoryProbe(StepMemoryProbe):
             if isinstance(hidden, torch.Tensor) and hidden.ndim >= 2:
                 tokens = hidden.numel() // max(hidden.shape[-1], 1)
                 self.max_measured_tokens = max(self.max_measured_tokens, tokens)
-        return super()._measure(function, *args, **kwargs)
+        prev_input = self._layer_input
+        out = super()._measure(function, *args, **kwargs)
+        self._layer_input = max(prev_input, self._layer_input)
+        return out
 
 
 class SelectiveCheckpointingCallback(TrainerCallback):
@@ -99,7 +103,13 @@ class SelectiveCheckpointingCallback(TrainerCallback):
             return
 
         local = (
-            scale_step_memory_for_max_tokens(reading, probe.max_measured_tokens, self.max_tokens, num_layers=num_layers)
+            scale_step_memory_for_max_tokens(
+                reading,
+                probe.max_measured_tokens,
+                self.max_tokens,
+                num_layers=num_layers,
+                baseline_bytes=probe.baseline_bytes,
+            )
             if not self.packed_rows and self.max_tokens > 0
             else reading
         )

@@ -1,6 +1,7 @@
-"""Muse Glimmer's fused CUDA forwards for its 52 decoder layers: centered and unweighted RMSNorms, SiLU GLU MLP, and
-text attention with fused QK-norm/RoPE and sigmoid output gating. Every linear stays a direct module call so PEFT LoRA
-and TP/FSDP2 hooks remain intact; CPU, fp64, KV-cache calls and disabled env flags fall back to upstream's forwards."""
+"""Muse Glimmer's fused CUDA forwards for its 52 decoder layers: centered and unweighted RMSNorms, sandwich decoder
+residual norms, SiLU GLU MLP, and text attention with fused QK-norm/RoPE and sigmoid output gating. Every linear stays
+a direct module call so PEFT LoRA and TP/FSDP2 hooks remain intact; CPU, fp64, KV-cache, hooked norms and disabled env
+flags fall back to upstream's forwards."""
 
 from __future__ import annotations
 
@@ -37,6 +38,11 @@ _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _PATCHED_ATTR = "_halo_muse_glimmer_kernels"
 _SILU_PROBE_ATTR = "_halo_is_silu"
 _MLP_CLASS_NAMES = ("MuseGlimmerTextMLP", "MuseGlimmerMLP")
+_SANDWICH_NORM_ATTRS = (
+    "post_attention_layernorm",
+    "pre_feedforward_layernorm",
+    "post_feedforward_layernorm",
+)
 _SILU_GLU = GluCombine.silu()
 
 
@@ -249,6 +255,26 @@ def _patch_attention() -> bool:
     return True
 
 
+def _can_fuse_sandwich_norm(norm: torch.nn.Module | None, device: torch.device) -> bool:
+    """True when ``norm`` is an unhooked centered RMSNorm whose weight is a plain tensor on ``device`` in a
+    supported dtype."""
+    if (
+        not isinstance(norm, modeling_muse_glimmer.MuseGlimmerTextCenteredRMSNorm)
+        or norm._forward_hooks
+        or norm._forward_pre_hooks
+        or norm._backward_hooks
+        or norm._backward_pre_hooks
+    ):
+        return False
+    weight = getattr(norm, "weight", None)
+    return (
+        isinstance(weight, torch.Tensor)
+        and type(weight.data) is torch.Tensor
+        and weight.device == device
+        and weight.dtype in _SUPPORTED_DTYPES
+    )
+
+
 def run_sandwich_decoder_block(
     layer: torch.nn.Module,
     hidden_states: torch.Tensor,
@@ -259,7 +285,7 @@ def run_sandwich_decoder_block(
     attn_kwargs: dict,
 ) -> torch.Tensor:
     """Execute one Gemma-2-style sandwich decoder block using ``fused_post_norm_add_pre_norm`` and
-    ``fused_post_norm_add`` once the upstream layer's norm attribute names are confirmed."""
+    ``fused_post_norm_add``."""
     residual = hidden_states
     normed = layer.input_layernorm(hidden_states)
     attn_out, _ = layer.self_attn(hidden_states=normed, **attn_kwargs)
@@ -273,9 +299,80 @@ def run_sandwich_decoder_block(
     return fused_post_norm_add(mlp_out, h_mid, post_mlp.weight, _norm_epsilon(post_mlp))
 
 
+def _patch_decoder_layer() -> bool:
+    cls = modeling_muse_glimmer.MuseGlimmerTextDecoderLayer
+    if getattr(cls.forward, _PATCHED_ATTR, False):
+        return False
+    original = cls.forward
+    params = tuple(inspect.signature(original).parameters)
+    expected_prefix = ("self", "hidden_states", "position_embeddings", "attention_mask", "position_ids")
+    if params[:5] != expected_prefix:
+        raise RuntimeError(
+            f"{cls.__qualname__}.forward takes {params} in this transformers release, but "
+            f"apply_muse_glimmer_patches (decoder layer) expects prefix {expected_prefix}: "
+            f"re-derive it on this release."
+        )
+    cache_name = resolve_cache_name(original)
+
+    @takes_legacy_cache_names
+    @functools.wraps(original)
+    def forward(
+        self,
+        hidden_states: torch.Tensor,
+        position_embeddings: tuple[torch.Tensor, torch.Tensor] | None = None,
+        attention_mask: torch.Tensor | None = None,
+        position_ids: torch.LongTensor | None = None,
+        cache=None,
+        **kwargs,
+    ) -> torch.Tensor:
+        can_fuse = (
+            muse_glimmer_fused_norms_enabled()
+            and hidden_states.is_cuda
+            and type(hidden_states.data) is torch.Tensor
+            and hidden_states.dtype in _SUPPORTED_DTYPES
+            and cache is None
+            and all(
+                _can_fuse_sandwich_norm(getattr(self, attr, None), hidden_states.device)
+                for attr in _SANDWICH_NORM_ATTRS
+            )
+        )
+        if not can_fuse:
+            fallback_kwargs = dict(kwargs)
+            if cache is not None:
+                fallback_kwargs[cache_name] = cache
+            return original(
+                self,
+                hidden_states,
+                position_embeddings,
+                attention_mask,
+                position_ids,
+                **fallback_kwargs,
+            )
+
+        attn_kwargs = {
+            "position_embeddings": position_embeddings,
+            "attention_mask": attention_mask,
+            "position_ids": position_ids,
+            cache_name: None,
+            **kwargs,
+        }
+        return run_sandwich_decoder_block(
+            self,
+            hidden_states,
+            post_attn_norm_attr="post_attention_layernorm",
+            pre_mlp_norm_attr="pre_feedforward_layernorm",
+            post_mlp_norm_attr="post_feedforward_layernorm",
+            attn_kwargs=attn_kwargs,
+        )
+
+    setattr(forward, _PATCHED_ATTR, True)
+    patch_layer_forward(cls, forward)
+    return True
+
+
 def apply_muse_glimmer_patches() -> None:
-    """Idempotent. Patch Muse Glimmer's norms, MLP and text attention onto Halo's fused CUDA kernels and register
-    their load-time warm-up."""
+    """Idempotent. Patch Muse Glimmer's norms, MLP, text attention and sandwich decoder layer onto Halo's fused CUDA
+    kernels and register their load-time warm-up."""
     patched = []
     if _patch_centered_rms_norm():
         patched.append("MuseGlimmerTextCenteredRMSNorm")
@@ -285,6 +382,8 @@ def apply_muse_glimmer_patches() -> None:
         patched.append(_resolve_mlp_class().__name__)
     if _patch_attention():
         patched.append("MuseGlimmerTextAttention")
+    if _patch_decoder_layer():
+        patched.append("MuseGlimmerTextDecoderLayer")
     register_kernel_warmup(warm_muse_glimmer_kernels)
     if patched and is_global_main_process():
         logger.info(f"Patched Muse Glimmer forwards onto fused CUDA kernels: {', '.join(patched)}")

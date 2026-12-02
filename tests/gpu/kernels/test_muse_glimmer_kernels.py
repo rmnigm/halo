@@ -5,12 +5,16 @@ at release shapes (H=6656, H_q=32, H_k=2, D=128, qk_scale_factor=3.87, S=1024 an
 from __future__ import annotations
 
 import copy
+from unittest.mock import patch
 
 import torch
+import torch.nn.functional as F
 from peft import LoraConfig, get_peft_model
+from transformers.models.muse_glimmer.configuration_muse_glimmer import MuseGlimmerTextConfig
 
 from halo.env import env_pinned
 from halo.kernels import muse_glimmer as kernels
+from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.kernels.muse_glimmer import (
     centered_rms_norm,
     fused_post_norm_add,
@@ -19,7 +23,11 @@ from halo.kernels.muse_glimmer import (
     sigmoid_mul,
     warm_muse_glimmer_kernels,
 )
+from halo.kernels.muse_glimmer_head import _SPARSE_COMPACTION_MIN_TOKENS, fused_muse_head_loss
+from halo.models.families import muse_glimmer as muse_glimmer_family
 from halo.models.families.muse_glimmer import apply_muse_glimmer_patches
+from halo.models.families.muse_glimmer_head import apply_muse_glimmer_head_patch
+from halo.models.head_transform import MuseHeadTransform
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.numerics import fro_rel_err
 from tests.common.tiny_models import TINY_DENSE_FAMILIES, tiny_family_model
@@ -348,6 +356,7 @@ def test_tiny_muse_glimmer_model_and_lora_parity() -> None:
             env_pinned("HALO_MUSE_GLIMMER_FUSED_NORMS", flag),
             env_pinned("HALO_MUSE_GLIMMER_FUSED_MLP", flag),
             env_pinned("HALO_MUSE_GLIMMER_FUSED_ATTN", flag),
+            env_pinned("HALO_MUSE_GLIMMER_FUSED_HEAD", "0"),
         ):
             loss = model(input_ids=ids, labels=ids, use_cache=False).loss
             loss.backward()
@@ -379,10 +388,201 @@ def test_tiny_muse_glimmer_model_and_lora_parity() -> None:
             _assert_close_rel(fused_lora_grads[name], eager_lora_grads[name], 1e-4, f"lora grad {name}")
 
 
+def test_fused_muse_head_loss_parity(dtype: torch.dtype, tol: float) -> None:
+    batch, seq, hidden, vocab = 1, _SPARSE_COMPACTION_MIN_TOKENS + 1, 256, 512
+    cfg = MuseGlimmerTextConfig(
+        hidden_size=hidden,
+        vocab_size=vocab,
+        output_multiplier=0.19611613513818404,
+        final_logit_softcapping=5.0,
+    )
+    transform = MuseHeadTransform.transform(cfg)
+
+    gen = torch.Generator(device="cuda").manual_seed(31)
+    base_h = torch.randn(batch, seq, hidden, generator=gen, device="cuda", dtype=dtype) * 2.5
+    base_w = torch.randn(vocab, hidden, generator=gen, device="cuda", dtype=dtype) * 0.5
+    labels = torch.randint(0, vocab, (batch, seq), generator=gen, device="cuda", dtype=torch.long)
+    with torch.no_grad():
+        top_ids = (base_h[:, :-1, :].float() @ base_w.float().T).argmax(dim=-1)
+    pos = torch.arange(seq - 1, device="cuda")
+    # Make ~1/3 of shifted tokens match top-1 and mask 1/2 with -100 so accuracy is non-vacuous and masking matters.
+    labels[:, 1:] = torch.where(pos % 3 == 0, top_ids, labels[:, 1:])
+    labels[:, 1:] = torch.where(pos % 2 == 0, torch.full_like(labels[:, 1:], LABEL_IGNORE_INDEX), labels[:, 1:])
+
+    shift_targets = labels[:, 1:].reshape(-1)
+    valid_mask = shift_targets != LABEL_IGNORE_INDEX
+    valid_count = int(valid_mask.sum().item())
+    assert 0 < valid_count < shift_targets.numel()
+
+    for train_w in (False, True):
+        for sparse_compaction in (False, True):
+            explicit_items = (
+                torch.tensor(valid_count + 512, device="cuda", dtype=torch.long)
+                if sparse_compaction
+                else valid_count + 512
+            )
+            for num_items_in_batch in (None, explicit_items):
+                h = base_h.clone().requires_grad_(True)
+                w = base_w.clone().requires_grad_(train_w)
+                loss, token_acc = fused_muse_head_loss(
+                    h,
+                    w,
+                    labels,
+                    output_multiplier=transform.logit_scale,
+                    softcap=transform.softcap,
+                    num_items_in_batch=num_items_in_batch,
+                    sparse_compaction=sparse_compaction,
+                )
+                loss.backward()
+
+                ref_head = torch.nn.Linear(hidden, vocab, bias=False, device="cuda", dtype=torch.float32)
+                with torch.no_grad():
+                    ref_head.weight.copy_(base_w.float())
+                ref_head.weight.requires_grad_(train_w)
+                rx = base_h.clone().float().requires_grad_(True)
+                ref_logits = transform.project(ref_head, rx[:, :-1, :]).reshape(-1, vocab)
+                ref_loss_sum = F.cross_entropy(
+                    ref_logits, shift_targets, ignore_index=LABEL_IGNORE_INDEX, reduction="sum"
+                )
+                denom = (
+                    float(
+                        num_items_in_batch.item()
+                        if isinstance(num_items_in_batch, torch.Tensor)
+                        else num_items_in_batch
+                    )
+                    if num_items_in_batch is not None
+                    else float(valid_count)
+                )
+                ref_loss = ref_loss_sum / denom
+                ref_loss.backward()
+                with torch.no_grad():
+                    ref_acc = (
+                        ((ref_logits.argmax(dim=-1) == shift_targets) & valid_mask).sum().float()
+                        / float(valid_count)
+                    )
+                assert 0.2 < ref_acc.item() < 0.5, f"non-vacuous accuracy premise failed: {ref_acc.item()}"
+
+                tag = (
+                    f"fused_muse_head_loss[{dtype}, train_w={train_w}, sparse={sparse_compaction}, "
+                    f"num_items={num_items_in_batch is not None}]"
+                )
+                assert abs(loss.item() - ref_loss.item()) <= tol * max(abs(ref_loss.item()), 1.0), (
+                    f"{tag} loss: actual={loss.item():.6f} vs ref={ref_loss.item():.6f}"
+                )
+                acc_tol = 1e-4 if dtype == torch.float32 else 2e-2
+                assert abs(token_acc.item() - ref_acc.item()) <= acc_tol, (
+                    f"{tag} token_accuracy: actual={token_acc.item():.6f} vs ref={ref_acc.item():.6f}"
+                )
+                assert torch.count_nonzero(h.grad[:, -1, :]) == 0, f"{tag} non-zero grad on unshifted last token"
+                _assert_close_rel(h.grad[:, :-1, :], rx.grad[:, :-1, :], tol, f"{tag} d_hidden")
+                if train_w:
+                    _assert_close_rel(w.grad, ref_head.weight.grad, tol, f"{tag} d_weight")
+                else:
+                    assert w.grad is None, f"{tag} unexpectedly populated frozen weight.grad"
+
+
+def test_tiny_muse_glimmer_head_and_sandwich_parity() -> None:
+    apply_muse_glimmer_patches()
+    apply_muse_glimmer_head_patch()
+    torch.manual_seed(101)
+    base_model = tiny_family_model(TINY_DENSE_FAMILIES["muse_glimmer"]).cuda().float().train()
+    base_model.config._attn_implementation = base_model.config.text_config._attn_implementation = "sdpa"
+    vocab = base_model.config.text_config.vocab_size
+    num_layers = base_model.config.text_config.num_hidden_layers
+    ids = torch.randint(0, vocab, (2, 16), device="cuda")
+    labels = ids.clone()
+    labels[:, :6] = LABEL_IGNORE_INDEX
+
+    def run_step(model, flag: str):
+        model.zero_grad()
+        with (
+            env_pinned("HALO_MUSE_GLIMMER_FUSED_NORMS", flag),
+            env_pinned("HALO_MUSE_GLIMMER_FUSED_MLP", flag),
+            env_pinned("HALO_MUSE_GLIMMER_FUSED_ATTN", flag),
+            env_pinned("HALO_MUSE_GLIMMER_FUSED_HEAD", flag),
+            env_pinned("HALO_MUSE_GLIMMER_SPARSE_HEAD", "0"),
+            patch.object(
+                muse_glimmer_family,
+                "run_sandwich_decoder_block",
+                wraps=muse_glimmer_family.run_sandwich_decoder_block,
+            ) as sandwich_spy,
+        ):
+            out = model(input_ids=ids, labels=labels, use_cache=False)
+            out.loss.backward()
+        grads = {n: p.grad.detach().clone() for n, p in model.named_parameters() if p.grad is not None}
+        return out, grads, sandwich_spy.call_count
+
+    eager_out, eager_grads, eager_sandwich_calls = run_step(copy.deepcopy(base_model), "0")
+    assert eager_sandwich_calls == 0, f"expected 0 sandwich calls when disabled, got {eager_sandwich_calls}"
+    assert eager_out.logits is not None
+    shift_targets = labels[:, 1:].reshape(-1)
+    valid_mask = shift_targets != LABEL_IGNORE_INDEX
+    eager_acc = (
+        ((eager_out.logits[:, :-1, :].detach().reshape(-1, vocab).argmax(dim=-1) == shift_targets) & valid_mask)
+        .sum()
+        .float()
+        / valid_mask.sum().clamp(min=1).float()
+    )
+
+    fused_out, fused_grads, fused_sandwich_calls = run_step(copy.deepcopy(base_model), "1")
+    assert fused_sandwich_calls == num_layers, (
+        f"expected {num_layers} sandwich decoder calls, got {fused_sandwich_calls}"
+    )
+    assert fused_out.logits is None, "fused head path should not materialize [B, S, V] logits"
+    assert fused_out.token_accuracy is not None
+    assert abs(fused_out.loss.item() - eager_out.loss.item()) <= 1e-4 * max(abs(eager_out.loss.item()), 1.0), (
+        fused_out.loss.item(),
+        eager_out.loss.item(),
+    )
+    assert abs(fused_out.token_accuracy.item() - eager_acc.item()) <= 1e-4, (
+        fused_out.token_accuracy.item(),
+        eager_acc.item(),
+    )
+    assert fused_grads.keys() == eager_grads.keys()
+    for name, ref_grad in eager_grads.items():
+        if ref_grad.norm() > 0:
+            _assert_close_rel(fused_grads[name], ref_grad, 1e-4, f"head_sandwich grad {name}")
+
+    # A forward hook on a sandwich norm must fall back that layer to upstream so the hook still fires.
+    hooked_model = copy.deepcopy(base_model)
+    hook_calls = 0
+
+    def _count_hook(_module, _inputs, _output):
+        nonlocal hook_calls
+        hook_calls += 1
+
+    handle = hooked_model.model.language_model.layers[0].post_attention_layernorm.register_forward_hook(_count_hook)
+    try:
+        hooked_out, hooked_grads, hooked_sandwich_calls = run_step(hooked_model, "1")
+    finally:
+        handle.remove()
+    assert hook_calls == 1, f"expected post_attention_layernorm hook to fire once, got {hook_calls}"
+    assert hooked_sandwich_calls == num_layers - 1, (
+        f"expected {num_layers - 1} sandwich calls with 1 hooked layer, got {hooked_sandwich_calls}"
+    )
+    assert abs(hooked_out.loss.item() - eager_out.loss.item()) <= 1e-4 * max(abs(eager_out.loss.item()), 1.0)
+    for name, ref_grad in eager_grads.items():
+        if ref_grad.norm() > 0:
+            _assert_close_rel(hooked_grads[name], ref_grad, 1e-4, f"hooked_sandwich grad {name}")
+
+    # Gradient checkpointing on MuseGlimmerTextDecoderLayer must stay active through patch_layer_forward.
+    gc_model = copy.deepcopy(base_model)
+    gc_model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": False})
+    gc_out, gc_grads, gc_sandwich_calls = run_step(gc_model, "1")
+    assert gc_sandwich_calls == 2 * num_layers, (
+        f"expected {2 * num_layers} sandwich calls under gradient checkpointing, got {gc_sandwich_calls}"
+    )
+    assert abs(gc_out.loss.item() - eager_out.loss.item()) <= 1e-4 * max(abs(eager_out.loss.item()), 1.0)
+    for name, ref_grad in eager_grads.items():
+        if ref_grad.norm() > 0:
+            _assert_close_rel(gc_grads[name], ref_grad, 1e-4, f"gc_sandwich grad {name}")
+
+
 @gpu_test_main(exact_world_size=1, prefix="muse_glimmer_kernels", partial_state=False)
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
     for dtype, tol in DTYPE_TOLS:
+        head_tol = 1e-4 if dtype == torch.float32 else tol
         record_check(checks, f"centered_rms_norm[{dtype}]", lambda d=dtype, t=tol: test_centered_rms_norm_parity(d, t))
         record_check(
             checks,
@@ -406,9 +606,15 @@ def run(ctx) -> dict:
         )
         record_check(checks, f"qk_norm_rope[{dtype}]", lambda d=dtype, t=tol: test_qk_norm_rope_parity(d, t))
         record_check(checks, f"sigmoid_mul[{dtype}]", lambda d=dtype, t=tol: test_sigmoid_mul_parity(d, t))
+        record_check(
+            checks,
+            f"fused_muse_head_loss[{dtype}]",
+            lambda d=dtype, t=head_tol: test_fused_muse_head_loss_parity(d, t),
+        )
     record_check(checks, "bitwise_determinism", test_bitwise_determinism)
     record_check(checks, "warmup_no_recompile", test_warmup_prevents_mid_step_recompilation)
     record_check(checks, "tiny_model_and_lora", test_tiny_muse_glimmer_model_and_lora_parity)
+    record_check(checks, "tiny_head_and_sandwich", test_tiny_muse_glimmer_head_and_sandwich_parity)
     return {"checks": checks}
 
 

@@ -36,6 +36,12 @@ def is_blackwell_gpu() -> bool:
     return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10
 
 
+def is_sm120_gpu() -> bool:
+    """Workstation/consumer Blackwell (SM120, e.g. RTX PRO 6000), where FA4's SM120 path lacks local sliding-window
+    support and trails native SM120 FlashAttention-2."""
+    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 12
+
+
 def is_hopper_gpu() -> bool:
     """Hopper (SM90), the FA3 architecture."""
     return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9

@@ -32,7 +32,7 @@ RESOLVED_SINKS_RESET_ATTR = "_halo_sinks_reset"
 _TRAINABLE_SINK_ATTN_IMPLEMENTATIONS = ("flash_attention_4", "eager")
 
 # ``_attn_impl_handles_sinks`` decides the set.
-SINK_CARRYING_ATTN_HINT = "flash_attention_4 on Blackwell; flex_attention or eager"
+SINK_CARRYING_ATTN_HINT = "flash_attention_4 on data-center Blackwell (SM100); flex_attention or eager"
 # Why a GptOss teacher must keep its sinks: unlike a student, a frozen teacher never trains back from neutralized ones.
 NEUTRALIZED_TEACHER_SINKS_COST = (
     "a frozen pretrained teacher without its sinks predicts far from itself (~6 nats/token KL on gpt-oss-20b)"

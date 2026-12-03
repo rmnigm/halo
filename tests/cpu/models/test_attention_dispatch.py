@@ -638,5 +638,109 @@ def test_a_composite_whose_every_sub_model_takes_flash_keeps_it():
     assert resolved == "flash_attention_4"
 
 
+def test_sm120_routes_auto_detection_to_fa2_when_available_and_keeps_sm100_on_fa4():
+    """SM120 (RTX PRO 6000) selects native FA2 when installed (FA4's SM120 path lacks local sliding-window support
+    and trails native FA2), falls back to FA4 when FA2 is absent, respects explicit pins, and keeps SM100 on FA4."""
+    config = Qwen3Config(
+        num_hidden_layers=1, hidden_size=64, intermediate_size=128, num_attention_heads=4, num_key_value_heads=2
+    )
+    with (
+        patch.object(hardware.torch.cuda, "is_available", lambda: True),
+        patch.object(hardware.torch.cuda, "get_device_capability", lambda *a, **k: (12, 0)),
+        patch.object(attention_mod, "flash_kernel", lambda impl, varlen=True: object()),
+        patch.object(attention_mod.logger, "info"),
+    ):
+        assert hardware.is_sm120_gpu() is True
+        assert attention_mod.preferred_flash_impl() == "flash_attention_2"
+        assert attention_mod._detect_attention_impl() == "flash_attention_2"
+        assert (
+            attention_mod.resolve_attn_implementation(
+                config, None, torch.bfloat16, sinks_policy=SinksPolicy.NEUTRALIZED
+            )
+            == "flash_attention_2"
+        )
+        # Explicit user pin to flash_attention_4 is still honored on SM120.
+        assert (
+            attention_mod.resolve_attn_implementation(
+                config, "flash_attention_4", torch.bfloat16, sinks_policy=SinksPolicy.NEUTRALIZED
+            )
+            == "flash_attention_4"
+        )
+
+    # Without a flash_attention_2 build on SM120, fall back to flash_attention_4 when available.
+    def _fa4_only(impl: str, varlen: bool = True):
+        if impl == "flash_attention_2":
+            raise ImportError("no fa2")
+        return object()
+
+    with (
+        patch.object(hardware.torch.cuda, "is_available", lambda: True),
+        patch.object(hardware.torch.cuda, "get_device_capability", lambda *a, **k: (12, 0)),
+        patch.object(attention_mod, "flash_kernel", _fa4_only),
+        patch.object(attention_mod.logger, "info"),
+    ):
+        assert attention_mod.preferred_flash_impl() == "flash_attention_4"
+        assert attention_mod._detect_attention_impl() == "flash_attention_4"
+
+    # SM100 (B200/B300) remains on flash_attention_4 even when FA2 is available.
+    with (
+        patch.object(hardware.torch.cuda, "is_available", lambda: True),
+        patch.object(hardware.torch.cuda, "get_device_capability", lambda *a, **k: (10, 0)),
+        patch.object(attention_mod, "flash_kernel", lambda impl, varlen=True: object()),
+        patch.object(attention_mod.logger, "info"),
+    ):
+        assert hardware.is_sm120_gpu() is False
+        assert attention_mod.preferred_flash_impl() == "flash_attention_4"
+        assert attention_mod._detect_attention_impl() == "flash_attention_4"
+
+
+def test_sm120_live_sinks_auto_selects_flex_and_broken_fa2_warns_to_fa4():
+    """On SM120, unpinned live-sinks configs route to ``flex_attention`` instead of failing on FA2, and a broken
+    (ABI/RuntimeError) FA2 build logs a warning and falls back to ``flash_attention_4``."""
+    sinks_config = CONFIG_MAPPING["gpt_oss"](
+        num_hidden_layers=1,
+        hidden_size=64,
+        intermediate_size=128,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=16,
+    )
+    with (
+        patch.object(hardware.torch.cuda, "is_available", lambda: True),
+        patch.object(hardware.torch.cuda, "get_device_capability", lambda *a, **k: (12, 0)),
+        patch.object(attention_mod, "flash_kernel", lambda impl, varlen=True: object()),
+        patch.object(attention_mod.logger, "info"),
+    ):
+        assert (
+            attention_mod.resolve_attn_implementation(
+                sinks_config, None, torch.bfloat16, sinks_policy=SinksPolicy.LIVE
+            )
+            == "flex_attention"
+        )
+        assert (
+            attention_mod.resolve_attn_implementation(
+                sinks_config, None, torch.bfloat16, sinks_policy=SinksPolicy.NEUTRALIZED
+            )
+            == "flash_attention_2"
+        )
+
+    def _broken_fa2(impl: str, varlen: bool = True):
+        if impl == "flash_attention_2":
+            raise RuntimeError("ABI mismatch")
+        return object()
+
+    with (
+        patch.object(hardware.torch.cuda, "is_available", lambda: True),
+        patch.object(hardware.torch.cuda, "get_device_capability", lambda *a, **k: (12, 0)),
+        patch.object(attention_mod, "flash_kernel", _broken_fa2),
+        patch.object(attention_mod.logger, "info"),
+        patch.object(attention_mod.logger, "warning") as warn,
+    ):
+        assert attention_mod.preferred_flash_impl() == "flash_attention_4"
+        assert attention_mod._detect_attention_impl() == "flash_attention_4"
+    assert warn.call_count >= 1
+    assert "ABI mismatch" in warn.call_args.args[0]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

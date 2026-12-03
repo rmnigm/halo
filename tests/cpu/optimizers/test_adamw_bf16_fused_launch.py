@@ -24,6 +24,7 @@ from halo.optimizers.adamw_bf16 import (
     _MULTI_TENSOR_LAUNCH_CAPABILITIES,
     _ROLE_ROWS,
     _ROW_FIRST_PROGRAM,
+    _ROW_GRAD,
     _ROW_NUMEL,
     _ROW_SEED,
     _SR_KEY,
@@ -586,8 +587,9 @@ def test_fused_first_step_matches_the_eager_step_interpreted():
 
 
 def test_static_launch_table_cache_hits_on_stable_ptrs_and_updates_seeds_and_hparams(monkeypatch, capability):
-    """When tensor pointers and sizes are stable across steps, ``_launch_tables`` is skipped on step 2+ while seeds
-    and step-dependent hparams (lr / bias corrections) are still updated accurately; moving a grad invalidates it."""
+    """When stable ``(p, exp_avg, exp_avg_sq)`` pointers and sizes match across steps, ``_launch_tables`` is skipped
+    on step 2+ even when grads are reallocated (``zero_grad(set_to_none=True)``), refreshing seeds, grad offsets, and
+    hparams; replacing a parameter tensor invalidates the cache."""
     capability((12, 0))
     monkeypatch.setattr(torch.Tensor, "pin_memory", lambda self: self)
     table_builds = 0
@@ -598,13 +600,13 @@ def test_static_launch_table_cache_hits_on_stable_ptrs_and_updates_seeds_and_hpa
         table_builds += 1
         return orig_tables(updates)
 
-    seen: list[tuple[list[int], torch.Tensor]] = []
+    seen: list[tuple[list[int], list[int], torch.Tensor]] = []
     monkeypatch.setattr(adamw_bf16, "_launch_tables", spy_tables)
     monkeypatch.setattr(
         adamw_bf16,
         "_launch_fused",
         lambda updates, index, hparams, _np, _sc, _sk, _ts: seen.append(
-            (index[_ROW_SEED.value].tolist(), hparams.clone())
+            (index[_ROW_SEED.value].tolist(), index[_ROW_GRAD.value].tolist(), hparams.clone())
         ),
     )
 
@@ -624,12 +626,22 @@ def test_static_launch_table_cache_hits_on_stable_ptrs_and_updates_seeds_and_hpa
     assert table_builds == 1
     assert len(seen) == 2
     assert seen[0][0] != seen[1][0], "cached launch failed to update SR seeds across steps"
-    assert not torch.equal(seen[0][1], seen[1][1]), "cached launch failed to update hparams across steps"
+    assert not torch.equal(seen[0][2], seen[1][2]), "cached launch failed to update hparams across steps"
     expected_seeds_step2 = [sr_seed_pair(_SR_KEY, 2, sr_param_index(f"w{i}"))[0] for i in range(4)]
     assert seen[1][0] == expected_seeds_step2
 
-    # Step 3: reallocate one grad -> cache MISS -> rebuilds table.
-    params[0].grad = torch.ones(32, dtype=torch.bfloat16)
+    # Step 3: reallocate grads (zero_grad(set_to_none=True) pattern) -> STILL cache HIT, fresh _ROW_GRAD offsets!
+    new_grads = [torch.full((32,), 2.0, dtype=torch.bfloat16) for _ in range(4)]
+    for p, g in zip(params, new_grads, strict=True):
+        p.grad = g
+    opt.step()
+    assert table_builds == 1
+    base_g = new_grads[0].data_ptr()
+    expected_grad_offs = [(g.data_ptr() - base_g) // g.element_size() for g in new_grads]
+    assert seen[2][1] == expected_grad_offs
+
+    # Step 4: replace a parameter's storage -> cache MISS -> rebuilds table.
+    params[0].data = torch.zeros(32, dtype=torch.bfloat16)
     opt.step()
     assert table_builds == 2
 

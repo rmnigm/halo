@@ -14,6 +14,7 @@ from transformers.models.muse_glimmer.configuration_muse_glimmer import MuseGlim
 
 from halo.env import env_pinned, muse_glimmer_sparse_head_enabled
 from halo.kernels import muse_glimmer as kernels
+from halo.kernels.frozen_lora_linear import FrozenFP8Weight, supports_frozen_fp8_device
 from halo.kernels.fused_glu import GluCombine
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.kernels.muse_glimmer import (
@@ -28,8 +29,9 @@ from halo.kernels.muse_glimmer_head import _SPARSE_COMPACTION_MIN_TOKENS, fused_
 from halo.models.attention.selection import flash_kernel, preferred_flash_impl
 from halo.models.families import muse_glimmer as muse_glimmer_family
 from halo.models.families.muse_glimmer import apply_muse_glimmer_patches
-from halo.models.families.muse_glimmer_head import apply_muse_glimmer_head_patch
+from halo.models.families.muse_glimmer_head import _PACKED_LM_HEAD_ATTR, apply_muse_glimmer_head_patch
 from halo.models.head_transform import MuseHeadTransform
+from halo.models.packed_lora import FrozenFP8PackedBase, restore_all_packed_base_weights
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.numerics import fro_rel_err
 from tests.common.tiny_models import TINY_DENSE_FAMILIES, tiny_family_model
@@ -782,6 +784,87 @@ def test_tiny_muse_glimmer_head_and_sandwich_parity() -> None:
             _assert_close_rel(gc_grads[name], ref_grad, 1e-4, f"gc_sandwich grad {name}")
 
 
+def test_frozen_fp8_muse_head_loss_and_restoration() -> None:
+    if not supports_frozen_fp8_device(torch.device("cuda")):
+        print("SKIP: GPU compute capability < (9, 0)")
+        return
+
+    apply_muse_glimmer_head_patch()
+    batch, seq, hidden, vocab = 1, _SPARSE_COMPACTION_MIN_TOKENS + 33, 256, 512
+    cfg = MuseGlimmerTextConfig(
+        hidden_size=hidden,
+        vocab_size=vocab,
+        output_multiplier=0.19611613513818404,
+        final_logit_softcapping=5.0,
+    )
+    transform = MuseHeadTransform.transform(cfg)
+
+    gen = torch.Generator(device="cuda").manual_seed(41)
+    base_h = torch.randn(batch, seq, hidden, generator=gen, device="cuda", dtype=torch.bfloat16) * 2.0
+    base_w = torch.randn(vocab, hidden, generator=gen, device="cuda", dtype=torch.bfloat16) * 0.4
+    labels = torch.randint(0, vocab, (batch, seq), generator=gen, device="cuda", dtype=torch.long)
+    labels[:, 1::2] = LABEL_IGNORE_INDEX
+    shift_targets = labels[:, 1:].reshape(-1)
+    valid_mask = shift_targets != LABEL_IGNORE_INDEX
+    valid_count = int(valid_mask.sum().item())
+
+    ref_head = torch.nn.Linear(hidden, vocab, bias=False, device="cuda", dtype=torch.float32)
+    with torch.no_grad():
+        ref_head.weight.copy_(base_w.float())
+    ref_head.weight.requires_grad_(False)
+    rx = base_h.clone().float().requires_grad_(True)
+    ref_logits = transform.project(ref_head, rx[:, :-1, :]).reshape(-1, vocab)
+    ref_loss = F.cross_entropy(ref_logits, shift_targets, ignore_index=LABEL_IGNORE_INDEX, reduction="sum") / float(
+        valid_count
+    )
+    ref_loss.backward()
+    with torch.no_grad():
+        ref_acc = ((ref_logits.argmax(dim=-1) == shift_targets) & valid_mask).sum().float() / float(valid_count)
+
+    fp8_w = FrozenFP8Weight.from_tensor(base_w)
+    empty_w = torch.empty((0,), device="cuda", dtype=torch.bfloat16)
+    for bwd_mode in ("fp8_bwd", "bf16_bwd"):
+        for sparse_compaction in (False, True):
+            h = base_h.clone().requires_grad_(True)
+            loss, acc = fused_muse_head_loss(
+                h,
+                empty_w,
+                labels,
+                output_multiplier=transform.logit_scale,
+                softcap=transform.softcap,
+                sparse_compaction=sparse_compaction,
+                fp8_weight=fp8_w,
+                fp8_bwd_mode=bwd_mode,
+            )
+            loss.backward()
+            tag = f"fp8_head[{bwd_mode}, sparse={sparse_compaction}]"
+            assert abs(loss.item() - ref_loss.item()) <= 5e-2 * max(abs(ref_loss.item()), 1.0), (
+                f"{tag} loss: {loss.item():.6f} vs {ref_loss.item():.6f}"
+            )
+            assert abs(acc.item() - ref_acc.item()) <= 5e-2, f"{tag} acc: {acc.item():.6f} vs {ref_acc.item():.6f}"
+            assert torch.count_nonzero(h.grad[:, -1, :]) == 0
+            _assert_close_rel(h.grad[:, :-1, :], rx.grad[:, :-1, :], 8e-2, f"{tag} dx")
+
+    # End-to-end model lifecycle: frozen BF16 lm_head quantizes lazily, frees BF16 storage, and restores cleanly.
+    torch.manual_seed(43)
+    model = tiny_family_model(TINY_DENSE_FAMILIES["muse_glimmer"]).cuda().bfloat16().train()
+    model.config._attn_implementation = model.config.text_config._attn_implementation = "sdpa"
+    model.lm_head.weight.requires_grad_(False)
+    orig_w = model.lm_head.weight.detach().clone()
+    ids = torch.randint(0, model.config.text_config.vocab_size, (2, 16), device="cuda")
+
+    with env_pinned("HALO_MUSE_GLIMMER_FUSED_HEAD", "1"), env_pinned("HALO_FROZEN_FP8_BASE", "fp8_bwd"):
+        out = model(input_ids=ids, labels=ids, use_cache=False)
+        out.loss.backward()
+    assert isinstance(getattr(model, _PACKED_LM_HEAD_ATTR, None), FrozenFP8PackedBase)
+    assert model.lm_head.weight.numel() == 0
+    assert model.state_dict()["lm_head.weight"].shape == orig_w.shape
+    assert restore_all_packed_base_weights(model) >= 1
+    assert model.lm_head.weight.shape == orig_w.shape
+    assert not hasattr(model, _PACKED_LM_HEAD_ATTR)
+    _assert_close_rel(model.lm_head.weight, orig_w, 5e-2, "restored lm_head.weight")
+
+
 @gpu_test_main(exact_world_size=1, prefix="muse_glimmer_kernels", partial_state=False)
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
@@ -819,6 +902,7 @@ def run(ctx) -> dict:
     record_check(checks, "warmup_no_recompile", test_warmup_prevents_mid_step_recompilation)
     record_check(checks, "tiny_model_and_lora", test_tiny_muse_glimmer_model_and_lora_parity)
     record_check(checks, "tiny_head_and_sandwich", test_tiny_muse_glimmer_head_and_sandwich_parity)
+    record_check(checks, "frozen_fp8_head_and_restore", test_frozen_fp8_muse_head_loss_and_restoration)
     return {"checks": checks}
 
 

@@ -17,11 +17,17 @@ from halo.env import muse_glimmer_fused_head_enabled, muse_glimmer_sparse_head_e
 from halo.kernels.muse_glimmer_head import fused_muse_head_loss
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.head_transform import MuseHeadTransform
+from halo.models.packed_lora import (
+    FrozenFP8PackedBase,
+    resolve_packable_projections,
+    restore_packed_base_weights,
+)
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
 
 _PATCHED_ATTR = "_halo_muse_glimmer_fused_head"
+_PACKED_LM_HEAD_ATTR = "_halo_packed_lm_head"
 _FUSED_DTYPES = frozenset({torch.bfloat16, torch.float16, torch.float32})
 _HEAD_ONLY_ARGS = frozenset(
     {
@@ -52,6 +58,51 @@ def _can_fuse_lm_head(lm_head: nn.Module | None) -> bool:
         and lm_head.weight.is_cuda
         and lm_head.weight.dtype in _FUSED_DTYPES
     )
+
+
+def _shares_input_embeddings(model: nn.Module, lm_head: nn.Linear) -> bool:
+    """True when ``lm_head.weight`` is tied to or aliases any parameter of the input embeddings (including PEFT
+    ``ModulesToSaveWrapper``'s ``original_module`` / ``modules_to_save`` copies)."""
+    get_emb = getattr(model, "get_input_embeddings", None)
+    if not callable(get_emb):
+        return False
+    emb = get_emb()
+    if emb is None:
+        return False
+    head_w = lm_head.weight
+    head_ptr = (
+        head_w.untyped_storage().data_ptr() if type(head_w.data) is torch.Tensor and head_w.numel() > 0 else None
+    )
+    emb_params = emb.parameters() if isinstance(emb, nn.Module) else (getattr(emb, "weight", None),)
+    for emb_w in emb_params:
+        if emb_w is None:
+            continue
+        if emb_w is head_w:
+            return True
+        if (
+            head_ptr is not None
+            and type(emb_w.data) is torch.Tensor
+            and emb_w.numel() > 0
+            and emb_w.untyped_storage().data_ptr() == head_ptr
+        ):
+            return True
+    return False
+
+
+def _resolve_fp8_lm_head(
+    model: nn.Module,
+    lm_head: nn.Linear,
+    hidden_states: torch.Tensor,
+) -> FrozenFP8PackedBase | None:
+    """Lazily quantize an untied frozen BF16/FP16 ``lm_head`` to row-wise FP8 via ``packed_lora`` lifecycle hooks."""
+    if _shares_input_embeddings(model, lm_head):
+        return None
+    packed_info = resolve_packable_projections(model, _PACKED_LM_HEAD_ATTR, (lm_head,), hidden_states)
+    if packed_info is not None and isinstance(packed_info[0], FrozenFP8PackedBase):
+        return packed_info[0]
+    if lm_head.weight.numel() == 0:
+        restore_packed_base_weights(model, _PACKED_LM_HEAD_ATTR)
+    return None
 
 
 def _is_zero_logits_to_keep(value: object) -> bool:
@@ -157,6 +208,7 @@ def apply_muse_glimmer_head_patch() -> None:
         num_items_in_batch = bound.arguments.get("num_items_in_batch", extra_kwargs.get("num_items_in_batch"))
 
         if last_hidden_state.is_cuda and last_hidden_state.dtype in _FUSED_DTYPES:
+            fp8_base = _resolve_fp8_lm_head(self, lm_head, last_hidden_state)
             loss, token_accuracy = fused_muse_head_loss(
                 last_hidden_state,
                 lm_head.weight,
@@ -166,6 +218,8 @@ def apply_muse_glimmer_head_patch() -> None:
                 softcap=transform.softcap,
                 num_items_in_batch=num_items_in_batch,
                 sparse_compaction=muse_glimmer_sparse_head_enabled(),
+                fp8_weight=fp8_base.fp8_weight if fp8_base is not None else None,
+                fp8_bwd_mode=fp8_base.mode if fp8_base is not None else None,
             )
             return _build_output(
                 output_cls,

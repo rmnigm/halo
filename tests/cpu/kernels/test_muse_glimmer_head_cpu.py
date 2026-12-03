@@ -13,18 +13,28 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import triton
+from peft.utils.other import ModulesToSaveWrapper
 from transformers.models.muse_glimmer import modeling_muse_glimmer
 
 from halo.kernels import muse_glimmer_head
+from halo.kernels.frozen_lora_linear import FrozenFP8Weight
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.kernels.muse_glimmer_head import (
     _SPARSE_COMPACTION_MIN_TOKENS,
     _TARGET_LOGITS_BYTES,
     _resolve_chunk_mem_const,
+    _resolve_fp8_chunk_size,
     fused_muse_head_loss,
 )
+from halo.models import packed_lora
 from halo.models.families import muse_glimmer_head as muse_glimmer_head_family
-from halo.models.families.muse_glimmer_head import _can_fuse_lm_head, apply_muse_glimmer_head_patch
+from halo.models.families.muse_glimmer_head import (
+    _PACKED_LM_HEAD_ATTR,
+    _can_fuse_lm_head,
+    _resolve_fp8_lm_head,
+    apply_muse_glimmer_head_patch,
+)
+from halo.models.packed_lora import FrozenFP8PackedBase, restore_all_packed_base_weights
 from tests.common.tiny_models import TINY_DENSE_FAMILIES, tiny_family_model
 
 _RELEASE_VOCAB = 202_048
@@ -336,7 +346,9 @@ def test_head_patch_falls_back_on_non_default_ignore_index_or_label_smoothing():
         cls.forward = stub_original
         apply_muse_glimmer_head_patch()
 
+        stub_hidden = torch.zeros(1, 8, model.config.text_config.hidden_size)
         with (
+            patch.object(model.model, "forward", return_value=SimpleNamespace(last_hidden_state=stub_hidden)),
             patch.object(muse_glimmer_head_family, "_can_fuse_lm_head", return_value=True),
             patch.object(torch.Tensor, "is_cuda", True),
             patch.object(muse_glimmer_head_family, "fused_muse_head_loss", side_effect=stub_fused),
@@ -355,6 +367,179 @@ def test_head_patch_falls_back_on_non_default_ignore_index_or_label_smoothing():
             )
     finally:
         cls.forward = orig_forward
+
+
+def test_resolve_fp8_chunk_size_bounds_single_and_multi_chunk_memory():
+    """At release ``V=202,048`` BF16, single-chunk runs up to 2048 tokens (``d_logits`` freed before ``w_col``), and
+    multi-chunk caps ``logits + dy_fp8`` to 1024 tokens so peak stays strictly below the BF16 head."""
+    assert _resolve_fp8_chunk_size(1, _RELEASE_VOCAB, 2, needs_fp8_bwd=True) == 1
+    assert _resolve_fp8_chunk_size(2048, _RELEASE_VOCAB, 2, needs_fp8_bwd=True) == 2048
+    assert _resolve_fp8_chunk_size(4095, _RELEASE_VOCAB, 2, needs_fp8_bwd=True) == 1024
+    assert _resolve_fp8_chunk_size(8191, _RELEASE_VOCAB, 2, needs_fp8_bwd=True) == 1024
+    assert _resolve_fp8_chunk_size(4095, _RELEASE_VOCAB, 2, needs_fp8_bwd=False) == 2048
+
+
+@pytest.mark.parametrize("bwd_mode", ["fp8_bwd", "bf16_bwd"])
+def test_frozen_fp8_muse_head_loss_cpu_parity_chunking_and_all_masked(bwd_mode):
+    """Frozen FP8 ``fused_muse_head_loss`` matches the FP32 reference across multi-chunk tokens, softcap,
+    ``output_multiplier``, sparse compaction, and all-masked batches."""
+    torch.manual_seed(17)
+    batch, seq, hidden, vocab = 1, 140, 32, 64
+    output_multiplier = 0.25
+    softcap = 5.0
+
+    base_h = torch.randn(batch, seq, hidden, dtype=torch.bfloat16) * 1.5
+    base_w = torch.randn(vocab, hidden, dtype=torch.bfloat16) * 0.4
+    labels = torch.randint(0, vocab, (batch, seq), dtype=torch.long)
+    with torch.no_grad():
+        top_ids = ((base_h[:, :-1, :].float() * output_multiplier) @ base_w.float().T).argmax(dim=-1)
+    pos = torch.arange(seq - 1)
+    labels[:, 1:] = torch.where(pos % 3 == 0, top_ids, labels[:, 1:])
+    labels[:, 1:] = torch.where(pos % 2 == 0, torch.full_like(labels[:, 1:], LABEL_IGNORE_INDEX), labels[:, 1:])
+
+    shift_targets = labels[:, 1:].reshape(-1)
+    valid_mask = shift_targets != LABEL_IGNORE_INDEX
+    valid_count = int(valid_mask.sum().item())
+
+    ref_h = base_h.float().clone().requires_grad_(True)
+    ref_logits = softcap * torch.tanh(F.linear(ref_h[:, :-1, :] * output_multiplier, base_w.float()) / softcap)
+    ref_loss = F.cross_entropy(
+        ref_logits.reshape(-1, vocab), shift_targets, ignore_index=LABEL_IGNORE_INDEX, reduction="sum"
+    ) / float(valid_count)
+    ref_loss.backward()
+    ref_acc = ((ref_logits.detach().reshape(-1, vocab).argmax(dim=-1) == shift_targets) & valid_mask).sum().float() / (
+        float(valid_count)
+    )
+
+    fp8_w = FrozenFP8Weight.from_tensor(base_w)
+    empty_w = torch.empty((0,), dtype=torch.bfloat16)
+    # Force multi-chunk execution on small vocab (chunk_size=16).
+    with patch.object(muse_glimmer_head, "_resolve_fp8_chunk_size", return_value=16):
+        h = base_h.clone().requires_grad_(True)
+        loss, acc = fused_muse_head_loss(
+            h,
+            empty_w,
+            labels,
+            output_multiplier=output_multiplier,
+            softcap=softcap,
+            sparse_compaction=True,
+            fp8_weight=fp8_w,
+            fp8_bwd_mode=bwd_mode,
+        )
+        loss.backward()
+
+    assert abs(loss.item() - ref_loss.item()) <= 5e-2 * max(abs(ref_loss.item()), 1.0)
+    assert abs(acc.item() - ref_acc.item()) <= 5e-2
+    assert torch.count_nonzero(h.grad[:, -1, :]) == 0
+    rel_dx = (h.grad[:, :-1, :].float() - ref_h.grad[:, :-1, :]).norm() / ref_h.grad[:, :-1, :].norm()
+    assert rel_dx.item() < 0.08, (bwd_mode, rel_dx.item())
+
+    # All-masked batch without sparse compaction stays finite with zero loss/acc/grad.
+    all_ignored = torch.full_like(labels, LABEL_IGNORE_INDEX)
+    h_ign = base_h.clone().requires_grad_(True)
+    loss_ign, acc_ign = fused_muse_head_loss(
+        h_ign,
+        empty_w,
+        all_ignored,
+        output_multiplier=output_multiplier,
+        softcap=softcap,
+        sparse_compaction=False,
+        fp8_weight=fp8_w,
+        fp8_bwd_mode=bwd_mode,
+    )
+    loss_ign.backward()
+    assert torch.isfinite(loss_ign) and loss_ign.item() == 0.0
+    assert torch.isfinite(acc_ign) and acc_ign.item() == 0.0
+    assert torch.count_nonzero(h_ign.grad) == 0
+
+
+def test_resolve_fp8_lm_head_quantizes_restores_and_skips_tied_or_trainable():
+    """``_resolve_fp8_lm_head`` quantizes untied frozen BF16 ``lm_head`` (freeing BF16 storage), preserves
+    ``state_dict`` and fallback ``lm_head(x)``, restores via ``restore_all_packed_base_weights``, and skips tied or
+    trainable heads."""
+    torch.manual_seed(23)
+    model = tiny_family_model(TINY_DENSE_FAMILIES["muse_glimmer"]).bfloat16().train()
+    orig_w = model.lm_head.weight.detach().clone()
+    x = torch.randn(1, 4, model.config.text_config.hidden_size, dtype=torch.bfloat16)
+
+    orig_resolve = packed_lora.resolve_packable_projections
+
+    def _cpu_resolve(owner, cache_attr, projs, inp, **kwargs):
+        return orig_resolve(owner, cache_attr, projs, inp, require_cuda=False, fp8_mode="fp8_bwd")
+
+    with patch.object(muse_glimmer_head_family, "resolve_packable_projections", side_effect=_cpu_resolve):
+        # Trainable lm_head stays BF16.
+        assert model.lm_head.weight.requires_grad
+        assert _resolve_fp8_lm_head(model, model.lm_head, x) is None
+        assert model.lm_head.weight.shape == orig_w.shape
+
+        # Frozen untied lm_head quantizes to FrozenFP8PackedBase and frees BF16 storage.
+        model.lm_head.weight.requires_grad_(False)
+        fp8_base = _resolve_fp8_lm_head(model, model.lm_head, x)
+        assert isinstance(fp8_base, FrozenFP8PackedBase)
+        assert getattr(model, _PACKED_LM_HEAD_ATTR) is fp8_base
+        assert model.lm_head.weight.numel() == 0
+
+        # state_dict() and direct fallback lm_head(x) dequantize seamlessly while quantized.
+        sd_w = model.state_dict()["lm_head.weight"]
+        assert sd_w.shape == orig_w.shape and sd_w.dtype == torch.bfloat16
+        assert (sd_w.float() - orig_w.float()).norm() / orig_w.float().norm() < 0.05
+        y_fallback = model.lm_head(x)
+        y_ref = F.linear(x.float(), orig_w.float())
+        assert (y_fallback.float() - y_ref).norm() / y_ref.norm() < 0.05
+
+        # restore_all_packed_base_weights restores BF16 weight and cleans up cache/hooks.
+        assert restore_all_packed_base_weights(model) == 1
+        assert model.lm_head.weight.shape == orig_w.shape
+        assert not hasattr(model, _PACKED_LM_HEAD_ATTR)
+
+        # Tied embeddings are never quantized.
+        model.lm_head.weight = model.get_input_embeddings().weight
+        model.lm_head.weight.requires_grad_(False)
+        assert _resolve_fp8_lm_head(model, model.lm_head, x) is None
+        assert model.lm_head.weight.numel() > 0
+
+        # PEFT ModulesToSaveWrapper around input embeddings whose original_module.weight is tied to lm_head.weight.
+        emb = model.get_input_embeddings()
+        wrapped_emb = ModulesToSaveWrapper(emb, adapter_name="default")
+        model.set_input_embeddings(wrapped_emb)
+        assert wrapped_emb.original_module.weight is model.lm_head.weight
+        assert _resolve_fp8_lm_head(model, model.lm_head, x) is None
+        assert wrapped_emb.original_module.weight.numel() > 0
+
+
+def test_frozen_fp8_muse_head_loss_fp16_grad_scaler_no_overflow_on_ignored_tokens():
+    """FP16 backward with ``GradScaler`` scale ``65536.0`` (> ``fp16.max=65504``) multiplies in FP32 so ignored rows
+    stay ``0.0`` rather than ``0.0 * inf = NaN``."""
+    torch.manual_seed(31)
+    hidden, vocab = 32, 64
+    base_h = torch.randn(1, 16, hidden, dtype=torch.float16) * 0.5
+    base_w = torch.randn(vocab, hidden, dtype=torch.float16) * 0.1
+    labels = torch.randint(0, vocab, (1, 16), dtype=torch.long)
+    labels[:, 1::2] = LABEL_IGNORE_INDEX
+
+    fp8_w = FrozenFP8Weight.from_tensor(base_w)
+    empty_w = torch.empty((0,), dtype=torch.float16)
+    h = base_h.clone().requires_grad_(True)
+    loss, _ = fused_muse_head_loss(
+        h,
+        empty_w,
+        labels,
+        output_multiplier=0.25,
+        softcap=5.0,
+        num_items_in_batch=1,
+        sparse_compaction=False,
+        fp8_weight=fp8_w,
+        fp8_bwd_mode="fp8_bwd",
+    )
+    (loss * 65536.0).backward()
+
+    assert h.grad is not None and h.grad.dtype == torch.float16
+    assert torch.isfinite(h.grad).all(), "FP16 GradScaler 65536.0 produced inf/NaN gradients"
+    assert torch.count_nonzero(h.grad[:, -1, :]) == 0
+    # Shifted targets at even indices of shift_targets (labels[:, 1::2]) are ignored -> zero grad at h[:, 0::2].
+    assert torch.count_nonzero(h.grad[:, 0:-1:2, :]) == 0
+    assert h.grad.abs().max().item() > 0.0
 
 
 if __name__ == "__main__":

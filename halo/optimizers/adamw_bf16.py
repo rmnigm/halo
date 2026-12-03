@@ -337,17 +337,11 @@ def _tensors_per_launch(device: torch.device) -> int:
     return 1
 
 
-def _fused_adam_bf16_step(updates: Sequence[_FusedUpdate], grad_scale: Tensor | None, skip: Tensor | None) -> None:
-    """Step non-empty ``updates``, at most :func:`_tensors_per_launch` sharing a group key, in one kernel launch."""
-    index, hparams, num_programs = _launch_tables(updates)
-    device = updates[0].tensors[0].device
-    # A pageable copy would synchronize the stream at the step's head.
-    index = index.pin_memory().to(device, non_blocking=True)
-    hparams = hparams.pin_memory().to(device, non_blocking=True)
-    _launch_fused(updates, index, hparams, num_programs, grad_scale, skip, _tensors_per_launch(device))
-
-
 def _launch_signature(updates: Sequence[_FusedUpdate]) -> tuple | None:
+    """Stable ``(p, exp_avg, exp_avg_sq, numel)`` layout key; still validates every role's contiguity and alignment."""
+    first = updates[0].tensors
+    b0, b1, b2, b3 = (t.data_ptr() for t in first)
+    s0, s1, s2, s3 = (t.element_size() for t in first)
     entries = []
     for u in updates:
         t0, t1, t2, t3 = u.tensors
@@ -362,7 +356,10 @@ def _launch_signature(updates: Sequence[_FusedUpdate]) -> tuple | None:
             or not t3.is_contiguous()
         ):
             return None
-        entries.append((t0.data_ptr(), t1.data_ptr(), t2.data_ptr(), t3.data_ptr(), n))
+        p0, p1, p2, p3 = t0.data_ptr(), t1.data_ptr(), t2.data_ptr(), t3.data_ptr()
+        if (p0 - b0) % s0 or (p1 - b1) % s1 or (p2 - b2) % s2 or (p3 - b3) % s3:
+            return None
+        entries.append((p0, p2, p3, n))
     return tuple(entries)
 
 
@@ -373,8 +370,8 @@ def _fused_adam_bf16_step_cached(
     cache: dict[tuple, tuple[tuple, Tensor, Tensor, int]],
     cache_key: tuple,
 ) -> None:
-    """Like :func:`_fused_adam_bf16_step`, reusing device-resident static ``(index, hparams, num_programs)`` tables
-    when every tensor's ``(data_ptr, numel)`` signature is unchanged across steps, updating only seeds and hparams."""
+    """Step non-empty ``updates`` in one kernel launch, reusing device-resident ``(index, hparams, num_programs)``
+    tables when stable ``(p, exp_avg, exp_avg_sq)`` addresses match and refreshing seeds, grad offsets, and hparams."""
     device = updates[0].tensors[0].device
     stream_key = torch.cuda.current_stream(device).cuda_stream if device.type == "cuda" else 0
     full_key = (cache_key, stream_key)
@@ -382,8 +379,14 @@ def _fused_adam_bf16_step_cached(
     cached = cache.get(full_key) if sig is not None else None
     if cached is not None and cached[0] == sig:
         _, index_dev, hparams_dev, num_programs = cached
+        grad_base = updates[0].tensors[1].data_ptr()
+        grad_size = updates[0].tensors[1].element_size()
         seeds_cpu = torch.tensor([u.seed for u in updates], dtype=torch.int64).pin_memory()
+        grad_offs_cpu = torch.tensor(
+            [(u.tensors[1].data_ptr() - grad_base) // grad_size for u in updates], dtype=torch.int64
+        ).pin_memory()
         index_dev[_ROW_SEED.value].copy_(seeds_cpu, non_blocking=True)
+        index_dev[_ROW_GRAD.value].copy_(grad_offs_cpu, non_blocking=True)
         h0 = updates[0].hparams
         if all(u.hparams is h0 or u.hparams == h0 for u in updates):
             h_col = torch.tensor(h0, dtype=torch.float32).pin_memory().to(device, non_blocking=True).unsqueeze(1)
@@ -395,6 +398,7 @@ def _fused_adam_bf16_step_cached(
             hparams_dev.copy_(h_mat_cpu, non_blocking=True)
     else:
         index, hparams, num_programs = _launch_tables(updates)
+        # A pageable copy would synchronize the stream at the step's head.
         index_dev = index.pin_memory().to(device, non_blocking=True)
         hparams_dev = hparams.pin_memory().to(device, non_blocking=True)
         if sig is not None:

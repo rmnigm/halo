@@ -13,7 +13,7 @@ import torch
 from transformers import AutoModel, AutoModelForCausalLM, AutoModelForImageTextToText
 from transformers.utils import is_flash_attn_2_available
 
-from halo.hardware import is_blackwell_gpu, is_hopper_gpu, supports_flash_attention
+from halo.hardware import is_blackwell_gpu, is_hopper_gpu, is_sm120_gpu, supports_flash_attention
 from halo.kernels.jit_cache import ensure_fa4_kernel_cache_env
 from halo.models.attention.gpt_oss_sinks import (
     RESOLVED_SINKS_RESET_ATTR,
@@ -102,9 +102,28 @@ def _flash_build_imports(attn_impl: str) -> bool:
     return True
 
 
+def _sm120_fa2_usable() -> bool:
+    """True when ``flash_attention_2`` imports cleanly on SM120; warns and falls back to FA4 if broken."""
+    try:
+        flash_kernel("flash_attention_2")
+    except ImportError:
+        return False
+    except Exception as e:
+        if is_global_main_process():
+            logger.warning(
+                f"flash_attn IS present on SM120 but unusable ({type(e).__name__}: {e}); falling back to "
+                "FlashAttention-4. Repair the flash_attn install to regain native SM120 FlashAttention-2."
+            )
+        return False
+    return True
+
+
 def preferred_flash_impl(*, allow_fa4: bool = True) -> str:
-    """By GPU architecture alone; whether its build imports is each caller's own probe."""
+    """By GPU architecture (plus FA2 importability on SM120, where FA4's SM120 path lacks local sliding-window
+    support and trails native SM120 FA2); whether a higher-tier build imports is each caller's own probe."""
     if allow_fa4 and is_blackwell_gpu():
+        if is_sm120_gpu() and _sm120_fa2_usable():
+            return "flash_attention_2"
         return "flash_attention_4"
     if is_hopper_gpu():
         return "flash_attention_3"
@@ -417,6 +436,22 @@ def resolve_attn_implementation(
     deterministic FA4 on multi-document rows depend on the rows, so the scripts' requests apply them."""
     pinned = attn_implementation
     attn_implementation = attn_implementation or _detect_attention_impl()
+
+    # On SM120 auto-detection picks FA2, which drops live attention sinks; route live-sink configs to flex_attention
+    # before select_supported_attn_implementation refuses FA2.
+    if (
+        pinned is None
+        and attn_implementation == "flash_attention_2"
+        and is_sm120_gpu()
+        and uses_gpt_oss_sinks(model_config)
+        and sinks_policy.live
+    ):
+        if is_global_main_process():
+            logger.info(
+                "SM120 auto-detected flash_attention_2 drops live attention sinks; selecting "
+                "attn_implementation='flex_attention' instead."
+            )
+        attn_implementation = "flex_attention"
 
     if dtype == torch.float32 and is_flash_attn_implementation(attn_implementation):
         # flex carries the sinks SDPA drops and the softcap it refuses.

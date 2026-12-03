@@ -10,11 +10,12 @@ import torch.nn as nn
 from accelerate import Accelerator
 from accelerate.state import AcceleratorState
 from datasets import Dataset
+from peft import LoraConfig, get_peft_model
 from transformers import Qwen3Config, Qwen3ForCausalLM
 from trl import SFTConfig
 
 from halo.optimizers.adamw_bf16 import AdamWBF16
-from halo.trainers.distributed_trainer import DistributedTrainerMixin
+from halo.trainers.distributed_trainer import DistributedTrainerMixin, _model_is_training_tree
 from halo.trainers.parallelism.grad_clipping import (
     clip_coefficient,
     local_grad_norm_sq,
@@ -490,6 +491,54 @@ def test_evaluate_with_zero_batches_and_optimized_module_rerun_model_train():
     assert compiled.training and not inner.training
     host2.training_step(compiled, {})
     assert inner.training and child_train_calls == before + 3
+
+
+def test_model_is_training_tree_is_shallow_and_detects_eval_across_wrappers(monkeypatch):
+    """``_model_is_training_tree`` never walks submodules via ``modules()``/``named_modules()``, yet catches
+    ``.eval()`` on outer wrappers, inner ``PreTrainedModel``, backbone, and ``PeftModel``."""
+    base = Qwen3ForCausalLM(
+        Qwen3Config(
+            hidden_size=32,
+            intermediate_size=64,
+            num_hidden_layers=2,
+            num_attention_heads=4,
+            num_key_value_heads=2,
+            head_dim=8,
+            vocab_size=64,
+        )
+    )
+    peft_model = get_peft_model(base, LoraConfig(r=4, target_modules=["q_proj"]))
+
+    class _OuterWrapper(nn.Module):
+        def __init__(self, inner: nn.Module):
+            super().__init__()
+            self.module = inner
+
+    wrapped = _OuterWrapper(peft_model)
+
+    def _forbid_walk(self, *args, **kwargs):
+        raise AssertionError("submodule tree walk must not be invoked by _model_is_training_tree")
+
+    monkeypatch.setattr(nn.Module, "modules", _forbid_walk)
+    monkeypatch.setattr(nn.Module, "named_modules", _forbid_walk)
+
+    assert _model_is_training_tree(wrapped) is True
+    assert _model_is_training_tree(peft_model) is True
+    assert _model_is_training_tree(base) is True
+
+    # Eval on any wrapper level (outer, PeftModel, LoraModel, PreTrainedModel, backbone) returns False.
+    for target in (wrapped, peft_model, peft_model.base_model, base, base.model):
+        target.training = False
+        assert _model_is_training_tree(wrapped) is False
+        target.training = True
+        assert _model_is_training_tree(wrapped) is True
+
+    # Wrapper depth exceeding _MAX_WRAPPER_WALK (16 nested .module wrappers over .eval()) fails closed (False).
+    deep: nn.Module = nn.Linear(4, 4).eval()
+    for _ in range(16):
+        deep = _OuterWrapper(deep)
+        deep.training = True
+    assert _model_is_training_tree(deep) is False
 
 
 if __name__ == "__main__":

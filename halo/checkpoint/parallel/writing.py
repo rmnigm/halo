@@ -32,6 +32,7 @@ from halo.models.introspection.config_access import ties_word_embeddings
 from halo.models.introspection.module_tree import DECODER_LAYER_LIST_ATTRS
 from halo.models.introspection.param_roles import persistent_buffers
 from halo.models.mtp.head import mtp_trunk_copy_keys
+from halo.models.packed_lora import restore_all_packed_base_weights
 from halo.runtime.collectives import combine_across_ranks
 from halo.runtime.consensus import DeferredRankFailure, barrier_on_exit
 from halo.runtime.dtensor import gather_full_tensors
@@ -91,6 +92,7 @@ def saveable_items(
     """``items`` when given, else the parameter + persistent-buffer walk a gathered save writes."""
     if items is not None:
         return items
+    restore_all_packed_base_weights(model)
     return itertools.chain(
         ((name, param.data) for name, param in model.named_parameters()),
         persistent_buffers(model),
@@ -115,6 +117,8 @@ def chunked_saveable_tensors(
     """COLLECTIVE: :func:`saveable_items` and the GptOss sinks, gathered in conversion-closed chunks, kept only where
     ``retain``. The plan is name-only, so every rank builds the same one, and the writer's RAM peaks at one layer plus
     its staged parts. ``fold`` derives each saved value (an out-of-place LoRA fold) inside its chunk's gather."""
+    if items is None:
+        restore_all_packed_base_weights(model)
     pairs = list(saveable_items(model, items))
     # The sinks FA2 dropped join the walk in their own layer's chunk, so every rank builds the same chunk sequence.
     present = {name for name, _tensor in pairs}

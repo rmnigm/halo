@@ -214,7 +214,7 @@ def configure_balancing_and_build_callbacks(
     generate_callback=None,
     max_seq_len: int | None = None,
     packed_rows: bool = False,
-    multimodal_rows: bool = False,
+    multimodal_rows: bool | None = None,
     teacher_is_student_checkpoint: bool = False,
 ) -> list:
     """COLLECTIVE. Configure MoE balancing for ``context.trainer_cls``'s loss and weight-sync capabilities, then build
@@ -249,7 +249,7 @@ def configure_balancing_and_build_callbacks(
                 context.parallelism_config,
                 context.trainer_cls,
                 packed_rows=packed_rows,
-                multimodal_rows=multimodal_rows,
+                multimodal_rows=bool(multimodal_rows),
             )
         )
     return callbacks

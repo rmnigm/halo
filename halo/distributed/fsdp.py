@@ -35,6 +35,7 @@ from halo.models.introspection.module_tree import (
 from halo.models.introspection.param_roles import FP32_INTERLAYER_RESIDUAL_ATTR, fp32_pinned_names
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.mtp.head import find_mtp_head
+from halo.models.packed_lora import FSDP_WRAPPED_ATTR
 from halo.runtime.collectives import nccl_safe_broadcast
 from halo.runtime.dtensor import to_local
 from halo.runtime.ranks import is_global_main_process
@@ -361,6 +362,9 @@ def apply_fsdp2_per_layer(
             reshard_after_forward=reshard_after_forward,
             **({"ignored_params": scoped} if scoped else {}),
         )
+        for root in modules:
+            for descendant in root.modules():
+                setattr(descendant, FSDP_WRAPPED_ATTR, True)
 
     layers = decoder_layers(underlying_model)
     if layers is None:

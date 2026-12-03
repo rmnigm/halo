@@ -1,6 +1,6 @@
 """Fused Triton kernels for Muse Glimmer's decoder layers: centered RMSNorm, post-norm residual add, sandwich
 post-norm + add + pre-norm, fused QK-norm + RoPE with head-first store, and attention sigmoid gating. Every kernel
-uses 64-bit offsets with no atomics and falls back to eager PyTorch off CUDA or in fp64."""
+uses 64-bit offsets with no atomics and falls back to eager PyTorch off CUDA, in fp64, or above single-block width."""
 
 from __future__ import annotations
 
@@ -28,11 +28,8 @@ except ImportError:
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 # Single-pass register-resident column ceiling; Muse Glimmer's hidden_size=6656 rounds to 8192.
 _MAX_SINGLE_BLOCK = 8192
-_LOOP_BLOCK = 2048
 # Deterministic partial-reduction groups for trainable norm weight gradients (no fp32 atomics).
 _DW_GROUPS = 256
-# Chunk size for weight-grad reduction when hidden_size exceeds _MAX_SINGLE_BLOCK.
-_WEIGHT_GRAD_ROWS = 4096
 _SIGMOID_BLOCK = 1024
 
 
@@ -72,9 +69,7 @@ def _require_norm_shapes(x: torch.Tensor, weight: torch.Tensor, name: str) -> No
     if x.ndim < 1:
         raise ValueError(f"{name}: input must have at least 1 dimension, got shape {tuple(x.shape)}")
     if weight.ndim != 1 or weight.shape[0] != x.shape[-1]:
-        raise ValueError(
-            f"{name}: weight shape {tuple(weight.shape)} does not match input last dim {x.shape[-1]}"
-        )
+        raise ValueError(f"{name}: weight shape {tuple(weight.shape)} does not match input last dim {x.shape[-1]}")
     if weight.device != x.device:
         raise ValueError(f"{name}: weight on {weight.device} does not match input on {x.device}")
 
@@ -86,12 +81,10 @@ def _require_matching(a: torch.Tensor, b: torch.Tensor, name_a: str, name_b: str
         raise ValueError(f"{name_a} on {a.device} does not match {name_b} on {b.device}")
 
 
-def _norm_launch_config(n_cols: int) -> tuple[int, bool, int]:
-    if n_cols <= _MAX_SINGLE_BLOCK:
-        block = max(triton.next_power_of_2(max(n_cols, 1)), 64)
-        num_warps = 4 if block <= 1024 else (8 if block <= 4096 else 16)
-        return block, True, num_warps
-    return _LOOP_BLOCK, False, 8
+def _norm_launch_config(n_cols: int) -> tuple[int, int]:
+    block = max(triton.next_power_of_2(max(n_cols, 1)), 64)
+    num_warps = 4 if block <= 1024 else (8 if block <= 4096 else 16)
+    return block, num_warps
 
 
 def _qk_launch_config(head_dim: int, has_rope: bool) -> tuple[int, int, int]:
@@ -110,21 +103,8 @@ def _rotate_half(x: torch.Tensor) -> torch.Tensor:
     return torch.cat((-x[..., half:], x[..., :half]), dim=-1)
 
 
-def _chunked_weight_grad(
-    grad: torch.Tensor, x: torch.Tensor, rstd: torch.Tensor, weight_dtype: torch.dtype
-) -> torch.Tensor:
-    """Chunked fp32 weight gradient for widths above ``_MAX_SINGLE_BLOCK``."""
-    n_rows, n_cols = x.shape
-    dw = torch.zeros(n_cols, device=x.device, dtype=torch.float32)
-    for start in range(0, n_rows, _WEIGHT_GRAD_ROWS):
-        stop = start + _WEIGHT_GRAD_ROWS
-        x_hat = x[start:stop].float() * rstd[start:stop].unsqueeze(-1)
-        dw += (grad[start:stop].float() * x_hat).sum(dim=0)
-    return dw.to(weight_dtype)
-
-
 # --------------------------------------------------------------------------------------------------------------------
-# M3a: Centered RMSNorm
+# Centered RMSNorm
 # --------------------------------------------------------------------------------------------------------------------
 
 
@@ -139,39 +119,21 @@ def _centered_rms_norm_fwd_kernel(
     stride_y,
     eps,
     BLOCK_N: tl.constexpr,
-    SINGLE_BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     x_row = x_ptr + row * stride_x
     y_row = y_ptr + row * stride_y
     out_dtype = y_ptr.dtype.element_ty
 
-    if SINGLE_BLOCK:
-        cols = tl.arange(0, BLOCK_N)
-        mask = cols < n_cols
-        x = tl.load(x_row + cols, mask=mask, other=0.0).to(tl.float32)
-        mean_sq = tl.sum(x * x, axis=0) / n_cols
-        rstd = tl.rsqrt(mean_sq + eps)
-        tl.store(rstd_ptr + row, rstd)
-        w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-        y = (x * rstd) * (1.0 + w)
-        tl.store(y_row + cols, y.to(out_dtype), mask=mask)
-    else:
-        sq_acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
-        for start in range(0, n_cols, BLOCK_N):
-            cols = start + tl.arange(0, BLOCK_N)
-            mask = cols < n_cols
-            x = tl.load(x_row + cols, mask=mask, other=0.0).to(tl.float32)
-            sq_acc += x * x
-        rstd = tl.rsqrt(tl.sum(sq_acc, axis=0) / n_cols + eps)
-        tl.store(rstd_ptr + row, rstd)
-        for start in range(0, n_cols, BLOCK_N):
-            cols = start + tl.arange(0, BLOCK_N)
-            mask = cols < n_cols
-            x = tl.load(x_row + cols, mask=mask, other=0.0).to(tl.float32)
-            w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-            y = (x * rstd) * (1.0 + w)
-            tl.store(y_row + cols, y.to(out_dtype), mask=mask)
+    cols = tl.arange(0, BLOCK_N)
+    mask = cols < n_cols
+    x = tl.load(x_row + cols, mask=mask, other=0.0).to(tl.float32)
+    mean_sq = tl.sum(x * x, axis=0) / n_cols
+    rstd = tl.rsqrt(mean_sq + eps)
+    tl.store(rstd_ptr + row, rstd)
+    w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    y = (x * rstd) * (1.0 + w)
+    tl.store(y_row + cols, y.to(out_dtype), mask=mask)
 
 
 @_triton_jit(do_not_specialize=["n_cols", "stride_dy", "stride_x", "stride_dx"])
@@ -186,7 +148,6 @@ def _centered_rms_norm_bwd_dx_kernel(
     stride_x,
     stride_dx,
     BLOCK_N: tl.constexpr,
-    SINGLE_BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     dy_row = dy_ptr + row * stride_dy
@@ -195,37 +156,16 @@ def _centered_rms_norm_bwd_dx_kernel(
     dx_dtype = dx_ptr.dtype.element_ty
     rstd = tl.load(rstd_ptr + row)
 
-    if SINGLE_BLOCK:
-        cols = tl.arange(0, BLOCK_N)
-        mask = cols < n_cols
-        dy = tl.load(dy_row + cols, mask=mask, other=0.0).to(tl.float32)
-        x = tl.load(x_row + cols, mask=mask, other=0.0).to(tl.float32)
-        w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-        m = dy * (1.0 + w)
-        x_hat = x * rstd
-        c = tl.sum(m * x_hat, axis=0) / n_cols
-        dx = rstd * (m - x_hat * c)
-        tl.store(dx_row + cols, dx.to(dx_dtype), mask=mask)
-    else:
-        dot_acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
-        for start in range(0, n_cols, BLOCK_N):
-            cols = start + tl.arange(0, BLOCK_N)
-            mask = cols < n_cols
-            dy = tl.load(dy_row + cols, mask=mask, other=0.0).to(tl.float32)
-            x = tl.load(x_row + cols, mask=mask, other=0.0).to(tl.float32)
-            w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-            dot_acc += dy * (1.0 + w) * (x * rstd)
-        c = tl.sum(dot_acc, axis=0) / n_cols
-        for start in range(0, n_cols, BLOCK_N):
-            cols = start + tl.arange(0, BLOCK_N)
-            mask = cols < n_cols
-            dy = tl.load(dy_row + cols, mask=mask, other=0.0).to(tl.float32)
-            x = tl.load(x_row + cols, mask=mask, other=0.0).to(tl.float32)
-            w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-            m = dy * (1.0 + w)
-            x_hat = x * rstd
-            dx = rstd * (m - x_hat * c)
-            tl.store(dx_row + cols, dx.to(dx_dtype), mask=mask)
+    cols = tl.arange(0, BLOCK_N)
+    mask = cols < n_cols
+    dy = tl.load(dy_row + cols, mask=mask, other=0.0).to(tl.float32)
+    x = tl.load(x_row + cols, mask=mask, other=0.0).to(tl.float32)
+    w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    m = dy * (1.0 + w)
+    x_hat = x * rstd
+    c = tl.sum(m * x_hat, axis=0) / n_cols
+    dx = rstd * (m - x_hat * c)
+    tl.store(dx_row + cols, dx.to(dx_dtype), mask=mask)
 
 
 @_triton_jit(do_not_specialize=["n_rows", "n_cols", "num_groups", "stride_dy", "stride_x", "stride_dx", "stride_pdw"])
@@ -287,11 +227,11 @@ def _centered_rms_norm_bwd_cuda(
     if not need_dx and not need_dw:
         return None, None
 
-    block, single_block, num_warps = _norm_launch_config(n_cols)
+    block, num_warps = _norm_launch_config(n_cols)
     dx = torch.empty_like(x_2d, memory_format=torch.contiguous_format) if need_dx else None
     dw = None
 
-    if need_dw and single_block:
+    if need_dw:
         num_groups = min(n_rows, _DW_GROUPS)
         partial_dw = torch.empty((num_groups, n_cols), device=x_2d.device, dtype=torch.float32)
         dx_buf = dx if dx is not None else x_2d
@@ -315,23 +255,19 @@ def _centered_rms_norm_bwd_cuda(
         )
         dw = partial_dw.sum(dim=0).to(weight.dtype)
     else:
-        if need_dx:
-            _centered_rms_norm_bwd_dx_kernel[(n_rows,)](
-                dy_2d,
-                x_2d,
-                weight,
-                rstd,
-                dx,
-                n_cols,
-                dy_2d.stride(0),
-                x_2d.stride(0),
-                dx.stride(0),
-                BLOCK_N=block,
-                SINGLE_BLOCK=single_block,
-                num_warps=num_warps,
-            )
-        if need_dw:
-            dw = _chunked_weight_grad(dy_2d, x_2d, rstd, weight.dtype)
+        _centered_rms_norm_bwd_dx_kernel[(n_rows,)](
+            dy_2d,
+            x_2d,
+            weight,
+            rstd,
+            dx,
+            n_cols,
+            dy_2d.stride(0),
+            x_2d.stride(0),
+            dx.stride(0),
+            BLOCK_N=block,
+            num_warps=num_warps,
+        )
     return dx, dw
 
 
@@ -350,7 +286,7 @@ class _CenteredRMSNorm(torch.autograd.Function):
 
         y_2d = torch.empty((n_rows, n_cols), device=x.device, dtype=x.dtype)
         rstd = torch.empty((n_rows,), device=x.device, dtype=torch.float32)
-        block, single_block, num_warps = _norm_launch_config(n_cols)
+        block, num_warps = _norm_launch_config(n_cols)
         _centered_rms_norm_fwd_kernel[(n_rows,)](
             x_2d,
             w,
@@ -361,7 +297,6 @@ class _CenteredRMSNorm(torch.autograd.Function):
             y_2d.stride(0),
             float(eps),
             BLOCK_N=block,
-            SINGLE_BLOCK=single_block,
             num_warps=num_warps,
         )
         ctx.save_for_backward(x_2d, w, rstd)
@@ -397,13 +332,13 @@ def centered_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torc
     """``((x.float() * rstd) * (1 + weight.float())).to(x.dtype)``, Gemma-2 style. Backward never mutates ``grad_out``
     and skips weight-gradient reduction when ``weight`` is frozen."""
     _require_norm_shapes(x, weight, "centered_rms_norm")
-    if _can_run_triton(x, weight):
+    if _can_run_triton(x, weight) and x.shape[-1] <= _MAX_SINGLE_BLOCK:
         return _CenteredRMSNorm.apply(x, weight, float(eps))
     return _centered_rms_norm_eager(x, weight, float(eps))
 
 
 # --------------------------------------------------------------------------------------------------------------------
-# M3a: Fused Post-Norm + Residual Add
+# Fused Post-Norm + Residual Add
 # --------------------------------------------------------------------------------------------------------------------
 
 
@@ -420,7 +355,6 @@ def _fused_post_norm_add_fwd_kernel(
     stride_h,
     eps,
     BLOCK_N: tl.constexpr,
-    SINGLE_BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     s_row = s_ptr + row * stride_s
@@ -429,33 +363,15 @@ def _fused_post_norm_add_fwd_kernel(
     s_dtype = s_ptr.dtype.element_ty
     h_dtype = h_ptr.dtype.element_ty
 
-    if SINGLE_BLOCK:
-        cols = tl.arange(0, BLOCK_N)
-        mask = cols < n_cols
-        s = tl.load(s_row + cols, mask=mask, other=0.0).to(tl.float32)
-        rstd = tl.rsqrt(tl.sum(s * s, axis=0) / n_cols + eps)
-        tl.store(rstd_ptr + row, rstd)
-        w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-        norm_s = ((s * rstd) * (1.0 + w)).to(s_dtype).to(tl.float32)
-        r = tl.load(r_row + cols, mask=mask, other=0.0).to(tl.float32)
-        tl.store(h_row + cols, (r + norm_s).to(h_dtype), mask=mask)
-    else:
-        sq_acc = tl.zeros((BLOCK_N,), dtype=tl.float32)
-        for start in range(0, n_cols, BLOCK_N):
-            cols = start + tl.arange(0, BLOCK_N)
-            mask = cols < n_cols
-            s = tl.load(s_row + cols, mask=mask, other=0.0).to(tl.float32)
-            sq_acc += s * s
-        rstd = tl.rsqrt(tl.sum(sq_acc, axis=0) / n_cols + eps)
-        tl.store(rstd_ptr + row, rstd)
-        for start in range(0, n_cols, BLOCK_N):
-            cols = start + tl.arange(0, BLOCK_N)
-            mask = cols < n_cols
-            s = tl.load(s_row + cols, mask=mask, other=0.0).to(tl.float32)
-            w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-            norm_s = ((s * rstd) * (1.0 + w)).to(s_dtype).to(tl.float32)
-            r = tl.load(r_row + cols, mask=mask, other=0.0).to(tl.float32)
-            tl.store(h_row + cols, (r + norm_s).to(h_dtype), mask=mask)
+    cols = tl.arange(0, BLOCK_N)
+    mask = cols < n_cols
+    s = tl.load(s_row + cols, mask=mask, other=0.0).to(tl.float32)
+    rstd = tl.rsqrt(tl.sum(s * s, axis=0) / n_cols + eps)
+    tl.store(rstd_ptr + row, rstd)
+    w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    norm_s = ((s * rstd) * (1.0 + w)).to(s_dtype).to(tl.float32)
+    r = tl.load(r_row + cols, mask=mask, other=0.0).to(tl.float32)
+    tl.store(h_row + cols, (r + norm_s).to(h_dtype), mask=mask)
 
 
 class _FusedPostNormAdd(torch.autograd.Function):
@@ -477,7 +393,7 @@ class _FusedPostNormAdd(torch.autograd.Function):
 
         h_2d = torch.empty((n_rows, n_cols), device=sublayer_out.device, dtype=out_dtype)
         rstd = torch.empty((n_rows,), device=sublayer_out.device, dtype=torch.float32)
-        block, single_block, num_warps = _norm_launch_config(n_cols)
+        block, num_warps = _norm_launch_config(n_cols)
         _fused_post_norm_add_fwd_kernel[(n_rows,)](
             s_2d,
             r_2d,
@@ -490,7 +406,6 @@ class _FusedPostNormAdd(torch.autograd.Function):
             h_2d.stride(0),
             float(eps_post),
             BLOCK_N=block,
-            SINGLE_BLOCK=single_block,
             num_warps=num_warps,
         )
         ctx.save_for_backward(s_2d, w, rstd)
@@ -523,13 +438,13 @@ def fused_post_norm_add(
     """Single-pass ``residual + centered_rms_norm(sublayer_out, w_post, eps_post)``."""
     _require_matching(sublayer_out, residual, "sublayer_out", "residual")
     _require_norm_shapes(sublayer_out, w_post, "fused_post_norm_add")
-    if _can_run_triton(sublayer_out, residual, w_post):
+    if _can_run_triton(sublayer_out, residual, w_post) and sublayer_out.shape[-1] <= _MAX_SINGLE_BLOCK:
         return _FusedPostNormAdd.apply(sublayer_out, residual, w_post, float(eps_post))
     return residual + _centered_rms_norm_eager(sublayer_out, w_post, float(eps_post))
 
 
 # --------------------------------------------------------------------------------------------------------------------
-# M3a: Fused Sandwich Post-Norm + Residual Add + Pre-Norm
+# Fused Sandwich Post-Norm + Residual Add + Pre-Norm
 # --------------------------------------------------------------------------------------------------------------------
 
 
@@ -551,7 +466,6 @@ def _fused_post_norm_add_pre_norm_fwd_kernel(
     eps_post,
     eps_pre,
     BLOCK_N: tl.constexpr,
-    SINGLE_BLOCK: tl.constexpr,
 ):
     row = tl.program_id(0).to(tl.int64)
     s_row = s_ptr + row * stride_s
@@ -561,61 +475,26 @@ def _fused_post_norm_add_pre_norm_fwd_kernel(
     s_dtype = s_ptr.dtype.element_ty
     h_dtype = h_ptr.dtype.element_ty
 
-    if SINGLE_BLOCK:
-        cols = tl.arange(0, BLOCK_N)
-        mask = cols < n_cols
-        s = tl.load(s_row + cols, mask=mask, other=0.0).to(tl.float32)
-        rstd_post = tl.rsqrt(tl.sum(s * s, axis=0) / n_cols + eps_post)
-        tl.store(rstd_post_ptr + row, rstd_post)
-        w_post = tl.load(w_post_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-        norm_s = ((s * rstd_post) * (1.0 + w_post)).to(s_dtype).to(tl.float32)
-        r = tl.load(r_row + cols, mask=mask, other=0.0).to(tl.float32)
-        h_rounded = (r + norm_s).to(h_dtype)
-        tl.store(h_row + cols, h_rounded, mask=mask)
-        # Keep the exact rounded h_mid in registers for pre-norm so forward matches two separate calls.
-        h_f32 = tl.where(mask, h_rounded.to(tl.float32), 0.0)
-        rstd_pre = tl.rsqrt(tl.sum(h_f32 * h_f32, axis=0) / n_cols + eps_pre)
-        tl.store(rstd_pre_ptr + row, rstd_pre)
-        w_pre = tl.load(w_pre_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-        pre = (h_f32 * rstd_pre) * (1.0 + w_pre)
-        tl.store(p_row + cols, pre.to(h_dtype), mask=mask)
-    else:
-        sq_post = tl.zeros((BLOCK_N,), dtype=tl.float32)
-        for start in range(0, n_cols, BLOCK_N):
-            cols = start + tl.arange(0, BLOCK_N)
-            mask = cols < n_cols
-            s = tl.load(s_row + cols, mask=mask, other=0.0).to(tl.float32)
-            sq_post += s * s
-        rstd_post = tl.rsqrt(tl.sum(sq_post, axis=0) / n_cols + eps_post)
-        tl.store(rstd_post_ptr + row, rstd_post)
-
-        sq_pre = tl.zeros((BLOCK_N,), dtype=tl.float32)
-        for start in range(0, n_cols, BLOCK_N):
-            cols = start + tl.arange(0, BLOCK_N)
-            mask = cols < n_cols
-            s = tl.load(s_row + cols, mask=mask, other=0.0).to(tl.float32)
-            w_post = tl.load(w_post_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-            norm_s = ((s * rstd_post) * (1.0 + w_post)).to(s_dtype).to(tl.float32)
-            r = tl.load(r_row + cols, mask=mask, other=0.0).to(tl.float32)
-            h_rounded = (r + norm_s).to(h_dtype)
-            tl.store(h_row + cols, h_rounded, mask=mask)
-            h_f32 = tl.where(mask, h_rounded.to(tl.float32), 0.0)
-            sq_pre += h_f32 * h_f32
-        rstd_pre = tl.rsqrt(tl.sum(sq_pre, axis=0) / n_cols + eps_pre)
-        tl.store(rstd_pre_ptr + row, rstd_pre)
-
-        for start in range(0, n_cols, BLOCK_N):
-            cols = start + tl.arange(0, BLOCK_N)
-            mask = cols < n_cols
-            h_f32 = tl.load(h_row + cols, mask=mask, other=0.0).to(tl.float32)
-            w_pre = tl.load(w_pre_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-            pre = (h_f32 * rstd_pre) * (1.0 + w_pre)
-            tl.store(p_row + cols, pre.to(h_dtype), mask=mask)
+    cols = tl.arange(0, BLOCK_N)
+    mask = cols < n_cols
+    s = tl.load(s_row + cols, mask=mask, other=0.0).to(tl.float32)
+    rstd_post = tl.rsqrt(tl.sum(s * s, axis=0) / n_cols + eps_post)
+    tl.store(rstd_post_ptr + row, rstd_post)
+    w_post = tl.load(w_post_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    norm_s = ((s * rstd_post) * (1.0 + w_post)).to(s_dtype).to(tl.float32)
+    r = tl.load(r_row + cols, mask=mask, other=0.0).to(tl.float32)
+    h_rounded = (r + norm_s).to(h_dtype)
+    tl.store(h_row + cols, h_rounded, mask=mask)
+    # Keep the exact rounded h_mid in registers for pre-norm so forward matches two separate calls.
+    h_f32 = tl.where(mask, h_rounded.to(tl.float32), 0.0)
+    rstd_pre = tl.rsqrt(tl.sum(h_f32 * h_f32, axis=0) / n_cols + eps_pre)
+    tl.store(rstd_pre_ptr + row, rstd_pre)
+    w_pre = tl.load(w_pre_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    pre = (h_f32 * rstd_pre) * (1.0 + w_pre)
+    tl.store(p_row + cols, pre.to(h_dtype), mask=mask)
 
 
-@_triton_jit(
-    do_not_specialize=["n_cols", "stride_dh", "stride_dp", "stride_s", "stride_h", "stride_ds", "stride_dr"]
-)
+@_triton_jit(do_not_specialize=["n_cols", "stride_dh", "stride_dp", "stride_s", "stride_h", "stride_ds", "stride_dr"])
 def _fused_post_norm_add_pre_norm_bwd_dx_kernel(
     dh_ptr,
     dp_ptr,
@@ -635,7 +514,6 @@ def _fused_post_norm_add_pre_norm_bwd_dx_kernel(
     stride_ds,
     stride_dr,
     BLOCK_N: tl.constexpr,
-    SINGLE_BLOCK: tl.constexpr,
     COMPUTE_DS: tl.constexpr,
     COMPUTE_DR: tl.constexpr,
 ):
@@ -651,70 +529,28 @@ def _fused_post_norm_add_pre_norm_bwd_dx_kernel(
     rstd_pre = tl.load(rstd_pre_ptr + row)
     rstd_post = tl.load(rstd_post_ptr + row)
 
-    if SINGLE_BLOCK:
-        cols = tl.arange(0, BLOCK_N)
-        mask = cols < n_cols
-        dp = tl.load(dp_row + cols, mask=mask, other=0.0).to(tl.float32)
-        h = tl.load(h_row + cols, mask=mask, other=0.0).to(tl.float32)
-        w_pre = tl.load(w_pre_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-        m_pre = dp * (1.0 + w_pre)
-        h_hat = h * rstd_pre
-        c_pre = tl.sum(m_pre * h_hat, axis=0) / n_cols
-        d_pre_in = rstd_pre * (m_pre - h_hat * c_pre)
+    cols = tl.arange(0, BLOCK_N)
+    mask = cols < n_cols
+    dp = tl.load(dp_row + cols, mask=mask, other=0.0).to(tl.float32)
+    h = tl.load(h_row + cols, mask=mask, other=0.0).to(tl.float32)
+    w_pre = tl.load(w_pre_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+    m_pre = dp * (1.0 + w_pre)
+    h_hat = h * rstd_pre
+    c_pre = tl.sum(m_pre * h_hat, axis=0) / n_cols
+    d_pre_in = rstd_pre * (m_pre - h_hat * c_pre)
 
-        dh = tl.load(dh_row + cols, mask=mask, other=0.0).to(tl.float32)
-        dh_total = dh + d_pre_in
-        if COMPUTE_DR:
-            tl.store(dr_row + cols, dh_total.to(dr_dtype), mask=mask)
-        if COMPUTE_DS:
-            s = tl.load(s_row + cols, mask=mask, other=0.0).to(tl.float32)
-            w_post = tl.load(w_post_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-            m_post = dh_total * (1.0 + w_post)
-            s_hat = s * rstd_post
-            c_post = tl.sum(m_post * s_hat, axis=0) / n_cols
-            ds = rstd_post * (m_post - s_hat * c_post)
-            tl.store(ds_row + cols, ds.to(ds_dtype), mask=mask)
-    else:
-        dot_pre = tl.zeros((BLOCK_N,), dtype=tl.float32)
-        for start in range(0, n_cols, BLOCK_N):
-            cols = start + tl.arange(0, BLOCK_N)
-            mask = cols < n_cols
-            dp = tl.load(dp_row + cols, mask=mask, other=0.0).to(tl.float32)
-            h = tl.load(h_row + cols, mask=mask, other=0.0).to(tl.float32)
-            w_pre = tl.load(w_pre_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-            dot_pre += dp * (1.0 + w_pre) * (h * rstd_pre)
-        c_pre = tl.sum(dot_pre, axis=0) / n_cols
-
-        dot_post = tl.zeros((BLOCK_N,), dtype=tl.float32)
-        for start in range(0, n_cols, BLOCK_N):
-            cols = start + tl.arange(0, BLOCK_N)
-            mask = cols < n_cols
-            dp = tl.load(dp_row + cols, mask=mask, other=0.0).to(tl.float32)
-            h = tl.load(h_row + cols, mask=mask, other=0.0).to(tl.float32)
-            w_pre = tl.load(w_pre_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-            dh = tl.load(dh_row + cols, mask=mask, other=0.0).to(tl.float32)
-            m_pre = dp * (1.0 + w_pre)
-            h_hat = h * rstd_pre
-            dh_total = dh + rstd_pre * (m_pre - h_hat * c_pre)
-            # Always write dh_total into dr_row (guaranteed allocated on the looped path) for pass 3.
-            tl.store(dr_row + cols, dh_total.to(dr_dtype), mask=mask)
-            if COMPUTE_DS:
-                s = tl.load(s_row + cols, mask=mask, other=0.0).to(tl.float32)
-                w_post = tl.load(w_post_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-                dot_post += dh_total * (1.0 + w_post) * (s * rstd_post)
-
-        if COMPUTE_DS:
-            c_post = tl.sum(dot_post, axis=0) / n_cols
-            for start in range(0, n_cols, BLOCK_N):
-                cols = start + tl.arange(0, BLOCK_N)
-                mask = cols < n_cols
-                dh_total = tl.load(dr_row + cols, mask=mask, other=0.0).to(tl.float32)
-                s = tl.load(s_row + cols, mask=mask, other=0.0).to(tl.float32)
-                w_post = tl.load(w_post_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-                m_post = dh_total * (1.0 + w_post)
-                s_hat = s * rstd_post
-                ds = rstd_post * (m_post - s_hat * c_post)
-                tl.store(ds_row + cols, ds.to(ds_dtype), mask=mask)
+    dh = tl.load(dh_row + cols, mask=mask, other=0.0).to(tl.float32)
+    dh_total = dh + d_pre_in
+    if COMPUTE_DR:
+        tl.store(dr_row + cols, dh_total.to(dr_dtype), mask=mask)
+    if COMPUTE_DS:
+        s = tl.load(s_row + cols, mask=mask, other=0.0).to(tl.float32)
+        w_post = tl.load(w_post_ptr + cols, mask=mask, other=0.0).to(tl.float32)
+        m_post = dh_total * (1.0 + w_post)
+        s_hat = s * rstd_post
+        c_post = tl.sum(m_post * s_hat, axis=0) / n_cols
+        ds = rstd_post * (m_post - s_hat * c_post)
+        tl.store(ds_row + cols, ds.to(ds_dtype), mask=mask)
 
 
 @_triton_jit(
@@ -835,7 +671,7 @@ class _FusedPostNormAddPreNorm(torch.autograd.Function):
         p_2d = torch.empty((n_rows, n_cols), device=sublayer_out.device, dtype=out_dtype)
         rstd_post = torch.empty((n_rows,), device=sublayer_out.device, dtype=torch.float32)
         rstd_pre = torch.empty((n_rows,), device=sublayer_out.device, dtype=torch.float32)
-        block, single_block, num_warps = _norm_launch_config(n_cols)
+        block, num_warps = _norm_launch_config(n_cols)
         _fused_post_norm_add_pre_norm_fwd_kernel[(n_rows,)](
             s_2d,
             r_2d,
@@ -853,7 +689,6 @@ class _FusedPostNormAddPreNorm(torch.autograd.Function):
             float(eps_post),
             float(eps_pre),
             BLOCK_N=block,
-            SINGLE_BLOCK=single_block,
             num_warps=num_warps,
         )
         ctx.save_for_backward(s_2d, h_2d, wp, wpr, rstd_post, rstd_pre)
@@ -884,16 +719,15 @@ class _FusedPostNormAddPreNorm(torch.autograd.Function):
         dh_2d = _as_2d(grad_h_mid) if grad_h_mid is not None else torch.zeros_like(h_2d)
         dp_2d = _as_2d(grad_pre_normed) if grad_pre_normed is not None else torch.zeros_like(h_2d)
 
-        block, single_block, num_warps = _norm_launch_config(n_cols)
+        block, num_warps = _norm_launch_config(n_cols)
         ds_2d = torch.empty_like(s_2d, memory_format=torch.contiguous_format) if need_ds else None
-        # The looped path stores dh_total into dr_2d between passes; always allocate it when not single_block.
-        alloc_dr = need_dr or (not single_block and (need_ds or need_dw_post))
-        dr_dtype = ctx.res_dtype if single_block else torch.float32
-        dr_2d = torch.empty((n_rows, n_cols), device=s_2d.device, dtype=dr_dtype) if alloc_dr else None
+        dr_2d = torch.empty((n_rows, n_cols), device=s_2d.device, dtype=ctx.res_dtype) if need_dr else None
+        ds_buf = ds_2d if ds_2d is not None else s_2d
+        dr_buf = dr_2d if dr_2d is not None else h_2d
         dw_post = None
         dw_pre = None
 
-        if (need_dw_post or need_dw_pre) and single_block:
+        if need_dw_post or need_dw_pre:
             num_groups = min(n_rows, _DW_GROUPS)
             pdw_post = (
                 torch.empty((num_groups, n_cols), device=s_2d.device, dtype=torch.float32) if need_dw_post else None
@@ -901,8 +735,6 @@ class _FusedPostNormAddPreNorm(torch.autograd.Function):
             pdw_pre = (
                 torch.empty((num_groups, n_cols), device=s_2d.device, dtype=torch.float32) if need_dw_pre else None
             )
-            ds_buf = ds_2d if ds_2d is not None else s_2d
-            dr_buf = dr_2d if dr_2d is not None else h_2d
             pdw_post_buf = pdw_post if pdw_post is not None else pdw_pre
             pdw_pre_buf = pdw_pre if pdw_pre is not None else pdw_post
             _fused_post_norm_add_pre_norm_bwd_dx_dw_kernel[(num_groups,)](
@@ -940,40 +772,32 @@ class _FusedPostNormAddPreNorm(torch.autograd.Function):
             if pdw_pre is not None:
                 dw_pre = pdw_pre.sum(dim=0).to(w_pre.dtype)
         else:
-            ds_buf = ds_2d if ds_2d is not None else s_2d
-            dr_buf = dr_2d if dr_2d is not None else h_2d
-            if need_ds or alloc_dr:
-                _fused_post_norm_add_pre_norm_bwd_dx_kernel[(n_rows,)](
-                    dh_2d,
-                    dp_2d,
-                    s_2d,
-                    h_2d,
-                    w_post,
-                    w_pre,
-                    rstd_post,
-                    rstd_pre,
-                    ds_buf,
-                    dr_buf,
-                    n_cols,
-                    dh_2d.stride(0),
-                    dp_2d.stride(0),
-                    s_2d.stride(0),
-                    h_2d.stride(0),
-                    ds_buf.stride(0),
-                    dr_buf.stride(0),
-                    BLOCK_N=block,
-                    SINGLE_BLOCK=single_block,
-                    COMPUTE_DS=need_ds,
-                    COMPUTE_DR=alloc_dr,
-                    num_warps=num_warps,
-                )
-            if need_dw_pre:
-                dw_pre = _chunked_weight_grad(dp_2d, h_2d, rstd_pre, w_pre.dtype)
-            if need_dw_post:
-                dw_post = _chunked_weight_grad(dr_buf, s_2d, rstd_post, w_post.dtype)
+            _fused_post_norm_add_pre_norm_bwd_dx_kernel[(n_rows,)](
+                dh_2d,
+                dp_2d,
+                s_2d,
+                h_2d,
+                w_post,
+                w_pre,
+                rstd_post,
+                rstd_pre,
+                ds_buf,
+                dr_buf,
+                n_cols,
+                dh_2d.stride(0),
+                dp_2d.stride(0),
+                s_2d.stride(0),
+                h_2d.stride(0),
+                ds_buf.stride(0),
+                dr_buf.stride(0),
+                BLOCK_N=block,
+                COMPUTE_DS=need_ds,
+                COMPUTE_DR=need_dr,
+                num_warps=num_warps,
+            )
 
         ds = ds_2d.view(ctx.shape) if ds_2d is not None else None
-        dr = dr_2d.to(ctx.res_dtype).view(ctx.shape) if need_dr and dr_2d is not None else None
+        dr = dr_2d.view(ctx.shape) if dr_2d is not None else None
         return ds, dr, dw_post, None, dw_pre, None
 
 
@@ -990,17 +814,15 @@ def fused_post_norm_add_pre_norm(
     _require_matching(sublayer_out, residual, "sublayer_out", "residual")
     _require_norm_shapes(sublayer_out, w_post, "fused_post_norm_add_pre_norm (w_post)")
     _require_norm_shapes(sublayer_out, w_pre, "fused_post_norm_add_pre_norm (w_pre)")
-    if _can_run_triton(sublayer_out, residual, w_post, w_pre):
-        return _FusedPostNormAddPreNorm.apply(
-            sublayer_out, residual, w_post, float(eps_post), w_pre, float(eps_pre)
-        )
+    if _can_run_triton(sublayer_out, residual, w_post, w_pre) and sublayer_out.shape[-1] <= _MAX_SINGLE_BLOCK:
+        return _FusedPostNormAddPreNorm.apply(sublayer_out, residual, w_post, float(eps_post), w_pre, float(eps_pre))
     h_mid = residual + _centered_rms_norm_eager(sublayer_out, w_post, float(eps_post))
     pre_normed = _centered_rms_norm_eager(h_mid, w_pre, float(eps_pre))
     return h_mid, pre_normed
 
 
 # --------------------------------------------------------------------------------------------------------------------
-# M3c: Fused Weightless QK-Norm + Q-Scale + Optional RoPE + Head-First Transpose
+# Fused Weightless QK-Norm + Q-Scale + Optional RoPE + Head-First Transpose
 # --------------------------------------------------------------------------------------------------------------------
 
 
@@ -1534,7 +1356,7 @@ def qk_norm_rope(
 
 
 # --------------------------------------------------------------------------------------------------------------------
-# M3d: Fused Sigmoid Output Gate Multiply
+# Fused Sigmoid Output Gate Multiply
 # --------------------------------------------------------------------------------------------------------------------
 
 
@@ -1711,6 +1533,10 @@ def _model_cuda_dtypes(model: nn.Module) -> tuple[torch.device | None, torch.dty
     return device, hidden_dtype, norm_dtype or hidden_dtype
 
 
+def _device_supports_bf16(device: torch.device) -> bool:
+    return device.type == "cuda" and torch.cuda.is_bf16_supported()
+
+
 def warm_muse_glimmer_kernels(model: nn.Module) -> None:
     """Pre-compile every Muse Glimmer Triton kernel (forward and backward, frozen and trainable norm weights, RoPE
     and NoPE) for ``model``'s CUDA device, dtype and geometry so nothing compiles mid-step. Rank-local."""
@@ -1723,6 +1549,11 @@ def warm_muse_glimmer_kernels(model: nn.Module) -> None:
     if device is None or dtype is None or norm_dtype is None:
         return
 
+    # Under fp32_non_ep_params, parameters live in fp32 while bf16 autocast feeds bf16 activations to these kernels.
+    warmup_dtypes = [dtype]
+    if dtype == torch.float32 and _device_supports_bf16(device):
+        warmup_dtypes.append(torch.bfloat16)
+
     hidden_size = int(getattr(text_config, "hidden_size", 0) or 0)
     head_dim = int(getattr(text_config, "head_dim", 0) or 0)
     num_q_heads = int(getattr(text_config, "num_attention_heads", 0) or 0)
@@ -1732,57 +1563,64 @@ def warm_muse_glimmer_kernels(model: nn.Module) -> None:
     post_eps = float(getattr(text_config, "post_norm_eps", 1e-8))
     qk_scale = float(getattr(text_config, "qk_scale_factor", 1.0))
 
-    if hidden_size > 0 and muse_glimmer_fused_norms_enabled():
-        # Warm both frozen (LoRA) and trainable (full SFT) backward paths because PEFT freezes weights after load,
-        # plus COMPUTE_DR=False for layer 0 whose residual comes straight from a frozen embedding table.
-        for weight_grad in (False, True):
-            x = torch.zeros((2, hidden_size), device=device, dtype=dtype, requires_grad=True)
-            res = torch.zeros((2, hidden_size), device=device, dtype=dtype, requires_grad=True)
-            res_frozen = torch.zeros((2, hidden_size), device=device, dtype=dtype, requires_grad=False)
-            w_post = torch.zeros((hidden_size,), device=device, dtype=norm_dtype, requires_grad=weight_grad)
-            w_pre = torch.zeros((hidden_size,), device=device, dtype=norm_dtype, requires_grad=weight_grad)
-            inputs = (x, w_post) if weight_grad else (x,)
+    for active_dtype in warmup_dtypes:
+        if 0 < hidden_size <= _MAX_SINGLE_BLOCK and muse_glimmer_fused_norms_enabled():
+            # Warm both frozen (LoRA) and trainable (full SFT) backward paths because PEFT freezes weights after load,
+            # plus COMPUTE_DR=False for layer 0 whose residual comes straight from a frozen embedding table.
+            for weight_grad in (False, True):
+                x = torch.zeros((2, hidden_size), device=device, dtype=active_dtype, requires_grad=True)
+                res = torch.zeros((2, hidden_size), device=device, dtype=active_dtype, requires_grad=True)
+                res_frozen = torch.zeros((2, hidden_size), device=device, dtype=active_dtype, requires_grad=False)
+                w_post = torch.zeros((hidden_size,), device=device, dtype=norm_dtype, requires_grad=weight_grad)
+                w_pre = torch.zeros((hidden_size,), device=device, dtype=norm_dtype, requires_grad=weight_grad)
+                inputs = (x, w_post) if weight_grad else (x,)
 
-            y = centered_rms_norm(x, w_post, rms_eps)
-            torch.autograd.grad(y, inputs, torch.ones_like(y))
+                y = centered_rms_norm(x, w_post, rms_eps)
+                torch.autograd.grad(y, inputs, torch.ones_like(y))
 
-            h = fused_post_norm_add(x, res, w_post, post_eps)
-            torch.autograd.grad(h, (x, res, w_post) if weight_grad else (x, res), torch.ones_like(h))
+                h = fused_post_norm_add(x, res, w_post, post_eps)
+                torch.autograd.grad(h, (x, res, w_post) if weight_grad else (x, res), torch.ones_like(h))
 
-            h_mid, pre = fused_post_norm_add_pre_norm(x, res, w_post, post_eps, w_pre, rms_eps)
-            grad_targets = (x, res, w_post, w_pre) if weight_grad else (x, res)
-            torch.autograd.grad((h_mid, pre), grad_targets, (torch.ones_like(h_mid), torch.ones_like(pre)))
+                h_mid, pre = fused_post_norm_add_pre_norm(x, res, w_post, post_eps, w_pre, rms_eps)
+                grad_targets = (x, res, w_post, w_pre) if weight_grad else (x, res)
+                torch.autograd.grad((h_mid, pre), grad_targets, (torch.ones_like(h_mid), torch.ones_like(pre)))
 
-            h_mid_fr, pre_fr = fused_post_norm_add_pre_norm(x, res_frozen, w_post, post_eps, w_pre, rms_eps)
-            fr_targets = (x, w_post, w_pre) if weight_grad else (x,)
-            torch.autograd.grad((h_mid_fr, pre_fr), fr_targets, (torch.ones_like(h_mid_fr), torch.ones_like(pre_fr)))
+                h_mid_fr, pre_fr = fused_post_norm_add_pre_norm(x, res_frozen, w_post, post_eps, w_pre, rms_eps)
+                fr_targets = (x, w_post, w_pre) if weight_grad else (x,)
+                torch.autograd.grad(
+                    (h_mid_fr, pre_fr), fr_targets, (torch.ones_like(h_mid_fr), torch.ones_like(pre_fr))
+                )
 
-    if head_dim > 0 and num_q_heads > 0 and num_kv_heads > 0 and muse_glimmer_fused_attn_enabled():
-        q = torch.zeros((1, 2, num_q_heads, head_dim), device=device, dtype=dtype, requires_grad=True)
-        k = torch.zeros((1, 2, num_kv_heads, head_dim), device=device, dtype=dtype, requires_grad=True)
-        cos = torch.ones((1, 2, head_dim), device=device, dtype=dtype)
-        sin = torch.zeros((1, 2, head_dim), device=device, dtype=dtype)
-        # Warm both RoPE (39 sliding layers) and NoPE (13 full layers), in both BHSD and BSHD output layouts.
-        for head_first in (True, False):
-            for c, s in ((cos, sin), (None, None)):
-                oq, ok = qk_norm_rope(q, k, c, s, rms_eps, qk_scale, head_first=head_first)
-                torch.autograd.grad((oq, ok), (q, k), (torch.ones_like(oq), torch.ones_like(ok)))
+        if head_dim > 0 and num_q_heads > 0 and num_kv_heads > 0 and muse_glimmer_fused_attn_enabled():
+            q = torch.zeros((1, 2, num_q_heads, head_dim), device=device, dtype=active_dtype, requires_grad=True)
+            k = torch.zeros((1, 2, num_kv_heads, head_dim), device=device, dtype=active_dtype, requires_grad=True)
+            cos = torch.ones((1, 2, head_dim), device=device, dtype=active_dtype)
+            sin = torch.zeros((1, 2, head_dim), device=device, dtype=active_dtype)
+            # Warm both RoPE (39 sliding layers) and NoPE (13 full layers), in both BHSD and BSHD output layouts.
+            for head_first in (True, False):
+                for c, s in ((cos, sin), (None, None)):
+                    oq, ok = qk_norm_rope(q, k, c, s, rms_eps, qk_scale, head_first=head_first)
+                    torch.autograd.grad((oq, ok), (q, k), (torch.ones_like(oq), torch.ones_like(ok)))
 
-        attn_out = torch.zeros((1, 2, num_q_heads * head_dim), device=device, dtype=dtype, requires_grad=True)
-        gate = torch.zeros((1, 2, num_q_heads * head_dim), device=device, dtype=dtype, requires_grad=True)
-        gated = sigmoid_mul(attn_out, gate)
-        torch.autograd.grad(gated, (attn_out, gate), torch.ones_like(gated))
+            attn_out = torch.zeros(
+                (1, 2, num_q_heads * head_dim), device=device, dtype=active_dtype, requires_grad=True
+            )
+            gate = torch.zeros((1, 2, num_q_heads * head_dim), device=device, dtype=active_dtype, requires_grad=True)
+            gated = sigmoid_mul(attn_out, gate)
+            torch.autograd.grad(gated, (attn_out, gate), torch.ones_like(gated))
 
-        # Layer 0 with unfrozen LoRA on o_proj/q/k/v and frozen embed_tokens + gate_proj triggers COMPUTE_DG=False.
-        gate_frozen = torch.zeros((1, 2, num_q_heads * head_dim), device=device, dtype=dtype, requires_grad=False)
-        gated_fr = sigmoid_mul(attn_out, gate_frozen)
-        torch.autograd.grad(gated_fr, (attn_out,), torch.ones_like(gated_fr))
+            # Layer 0 with unfrozen LoRA on o_proj/q/k/v and frozen embed_tokens + gate_proj triggers COMPUTE_DG=False.
+            gate_frozen = torch.zeros(
+                (1, 2, num_q_heads * head_dim), device=device, dtype=active_dtype, requires_grad=False
+            )
+            gated_fr = sigmoid_mul(attn_out, gate_frozen)
+            torch.autograd.grad(gated_fr, (attn_out,), torch.ones_like(gated_fr))
 
-    if intermediate_size > 0 and muse_glimmer_fused_mlp_enabled():
-        gate = torch.zeros((2, intermediate_size), device=device, dtype=dtype, requires_grad=True)
-        up = torch.zeros((2, intermediate_size), device=device, dtype=dtype, requires_grad=True)
-        out = GluCombine.silu()(gate, up)
-        torch.autograd.grad(out, (gate, up), torch.ones_like(out))
-        gate_up = torch.zeros((2, 2 * intermediate_size), device=device, dtype=dtype, requires_grad=True)
-        packed_out = GluCombine.silu().packed(gate_up)
-        torch.autograd.grad(packed_out, (gate_up,), torch.ones_like(packed_out))
+        if intermediate_size > 0 and muse_glimmer_fused_mlp_enabled():
+            gate = torch.zeros((2, intermediate_size), device=device, dtype=active_dtype, requires_grad=True)
+            up = torch.zeros((2, intermediate_size), device=device, dtype=active_dtype, requires_grad=True)
+            out = GluCombine.silu()(gate, up)
+            torch.autograd.grad(out, (gate, up), torch.ones_like(out))
+            gate_up = torch.zeros((2, 2 * intermediate_size), device=device, dtype=active_dtype, requires_grad=True)
+            packed_out = GluCombine.silu().packed(gate_up)
+            torch.autograd.grad(packed_out, (gate_up,), torch.ones_like(packed_out))

@@ -53,7 +53,7 @@ def _is_selective_gc_eligible(
     *,
     packed_rows: bool,
     max_tokens: int,
-    multimodal_rows: bool,
+    multimodal_rows: bool | None,
     trainer_cls: type | None,
 ) -> bool:
     if not selective_gc_enabled():
@@ -91,7 +91,7 @@ def build_run_callbacks(
     generate_callback: TrainerCallback | None = None,
     max_seq_len: int | None = None,
     packed_rows: bool = False,
-    multimodal_rows: bool = False,
+    multimodal_rows: bool | None = None,
     trainer_cls: type | None = None,
 ) -> list[TrainerCallback | type[TrainerCallback]]:
     """The callbacks ``args`` enable, in roster order. Runs no collective. Enabling the efficiency callback sets
@@ -163,7 +163,8 @@ def build_run_callbacks(
     base_model = base_transformers_model(model)
     if (
         offload_unused_vision_enabled()
-        and not multimodal_rows
+        and multimodal_rows is False
+        and not getattr(trainer_cls, "SYNCS_TO_EXTERNAL_GENERATOR", False)
         and generate_callback is None
         and isinstance(base_model, torch.nn.Module)
         and media_module_names(base_model)
@@ -184,7 +185,6 @@ def build_run_callbacks(
         callbacks.append(
             SelectiveCheckpointingCallback(
                 max_tokens=max_tokens,
-                packed_rows=packed_rows,
             )
         )
     return callbacks

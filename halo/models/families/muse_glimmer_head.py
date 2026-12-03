@@ -32,6 +32,8 @@ _HEAD_ONLY_ARGS = frozenset(
         "skip_logits",
         "return_token_accuracy",
         "use_token_scaling",
+        "ignore_index",
+        "label_smoothing",
     }
 )
 
@@ -45,6 +47,8 @@ def _can_fuse_lm_head(lm_head: nn.Module | None) -> bool:
         and type(lm_head.weight.data) is torch.Tensor
         and not lm_head._forward_hooks
         and not lm_head._forward_pre_hooks
+        and not lm_head._backward_hooks
+        and not lm_head._backward_pre_hooks
         and lm_head.weight.is_cuda
         and lm_head.weight.dtype in _FUSED_DTYPES
     )
@@ -123,12 +127,16 @@ def apply_muse_glimmer_head_patch() -> None:
         logits_to_keep = bound.arguments.get("logits_to_keep", extra_kwargs.get("logits_to_keep", 0))
         return_dict = bound.arguments.get("return_dict", extra_kwargs.get("return_dict"))
         use_token_scaling = bound.arguments.get("use_token_scaling", extra_kwargs.get("use_token_scaling", False))
+        ignore_index = bound.arguments.get("ignore_index", extra_kwargs.get("ignore_index", -100))
+        label_smoothing = bound.arguments.get("label_smoothing", extra_kwargs.get("label_smoothing", 0.0))
         if (
             skip_logits is False
             or not _is_zero_logits_to_keep(logits_to_keep)
             or return_dict is False
             or (return_dict is None and not getattr(self.config, "use_return_dict", True))
             or use_token_scaling
+            or ignore_index != -100
+            or label_smoothing != 0
         ):
             return original_forward(self, *args, **kwargs)
 

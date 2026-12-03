@@ -7,7 +7,7 @@ import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import timedelta
-from typing import TypeGuard, overload
+from typing import Literal, TypeGuard, get_args, overload
 
 logger = logging.getLogger(__name__)
 
@@ -23,6 +23,10 @@ DEFAULT_STORE_TIMEOUT_HOURS = 4
 DEFAULT_FS_PROBE_TIMEOUT_SECONDS = 60
 # Default device memory fraction selective gradient checkpointing may fill on dense runs.
 DEFAULT_SELECTIVE_GC_BUDGET_FRACTION = 0.90
+
+FrozenFP8BaseMode = Literal["off", "bf16_bwd", "fp8_bwd"]
+FROZEN_FP8_BASE_MODES: tuple[str, ...] = get_args(FrozenFP8BaseMode)
+DEFAULT_FROZEN_FP8_BASE_MODE: FrozenFP8BaseMode = "fp8_bwd"
 
 # Per name, as some flags are read on every call.
 _warned_flags: set[str] = set()
@@ -191,7 +195,7 @@ def muse_glimmer_fused_head_enabled() -> bool:
 
 
 def muse_glimmer_sparse_head_enabled() -> bool:
-    """Compact supervised tokens before Muse Glimmer's fused head GEMM on frozen heads at >= 2048 positions."""
+    """Compact supervised tokens before Muse Glimmer's fused head GEMM on frozen heads at >= 128 positions."""
     return env_flag("HALO_MUSE_GLIMMER_SPARSE_HEAD", default=True)
 
 
@@ -230,3 +234,21 @@ def muse_glimmer_fused_mlp_enabled() -> bool:
 def muse_glimmer_fused_attn_enabled() -> bool:
     """Whether Muse Glimmer's attention runs fused QK-norm/RoPE and sigmoid output gating on CUDA."""
     return env_flag("HALO_MUSE_GLIMMER_FUSED_ATTN", True)
+
+
+def frozen_fp8_base_mode() -> FrozenFP8BaseMode:
+    """Row-wise FP8 E4M3 mode for frozen packed/standalone LoRA base weights (``off``, ``bf16_bwd``, ``fp8_bwd``);
+    invalid values warn once and fall back to ``fp8_bwd``."""
+    raw = env_str("HALO_FROZEN_FP8_BASE")
+    if not _is_set(raw):
+        return DEFAULT_FROZEN_FP8_BASE_MODE
+    value = raw.strip().lower()
+    if value in FROZEN_FP8_BASE_MODES:
+        return value  # type: ignore[return-value]
+    if "HALO_FROZEN_FP8_BASE" not in _warned_flags:
+        _warned_flags.add("HALO_FROZEN_FP8_BASE")
+        logger.warning(
+            f"Ignoring invalid HALO_FROZEN_FP8_BASE={raw!r} "
+            f"(expected one of {', '.join(FROZEN_FP8_BASE_MODES)}); using {DEFAULT_FROZEN_FP8_BASE_MODE!r}."
+        )
+    return DEFAULT_FROZEN_FP8_BASE_MODE

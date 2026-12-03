@@ -45,7 +45,7 @@ def _empty_cuda_cache() -> None:
         torch.cuda.empty_cache()
 
 
-def _install_restore_hook(module: nn.Module) -> RemovableHandle:
+def _install_restore_hook(module: nn.Module, on_restored: list[bool]) -> RemovableHandle:
     """One-shot pre-hook returning an offloaded submodule to the first CUDA input's device if invoked."""
     handle_box: list[RemovableHandle] = []
 
@@ -54,6 +54,7 @@ def _install_restore_hook(module: nn.Module) -> RemovableHandle:
         if device is None:
             return
         target.to(device)
+        on_restored[0] = True
         for handle in handle_box:
             handle.remove()
         handle_box.clear()
@@ -77,11 +78,13 @@ def _module_cuda_bytes(module: nn.Module) -> int:
 
 
 class UnusedMediaOffloadCallback(TrainerCallback):
-    """Move frozen unused media towers and projectors to CPU at train begin and restore them lazily on call."""
+    """Move frozen unused media towers and projectors to CPU at train begin, restore lazily on call, and restore
+    any still-offloaded modules at train end."""
 
     def __init__(self) -> None:
         self.offloaded_modules: list[str] = []
         self._handles: list[RemovableHandle] = []
+        self._offloaded_records: list[tuple[nn.Module, torch.device, RemovableHandle, list[bool]]] = []
 
     def on_train_begin(self, args, state, control, model=None, **kwargs):
         if model is None:
@@ -97,9 +100,13 @@ class UnusedMediaOffloadCallback(TrainerCallback):
             submodule = base.get_submodule(name)
             if not _is_offloadable_media_module(submodule):
                 continue
+            orig_device = next(submodule.parameters()).device
             freed_bytes += _module_cuda_bytes(submodule)
             submodule.to("cpu")
-            self._handles.append(_install_restore_hook(submodule))
+            restored_flag = [False]
+            handle = _install_restore_hook(submodule, restored_flag)
+            self._handles.append(handle)
+            self._offloaded_records.append((submodule, orig_device, handle, restored_flag))
             self.offloaded_modules.append(name)
             newly_offloaded.append(name)
         if newly_offloaded:
@@ -109,3 +116,15 @@ class UnusedMediaOffloadCallback(TrainerCallback):
                     f"Offloaded unused frozen media modules {newly_offloaded} to CPU "
                     f"(freed {freed_bytes / 2**30:.2f} GiB)"
                 )
+
+    def on_train_end(self, args, state, control, model=None, **kwargs):
+        if not self._offloaded_records:
+            return
+        for submodule, orig_device, handle, restored_flag in self._offloaded_records:
+            handle.remove()
+            if not restored_flag[0]:
+                submodule.to(orig_device)
+                restored_flag[0] = True
+        self._offloaded_records.clear()
+        self._handles.clear()
+        self.offloaded_modules.clear()

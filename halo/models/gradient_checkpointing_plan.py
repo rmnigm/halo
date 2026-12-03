@@ -29,7 +29,7 @@ PLAN_OFF_REMEDY = (
 class StepMemory:
     """Bytes. ``head_phase_peak`` is the peak before the first backward recompute, ``backward_peak`` before the
     optimizer step; ``layer_recompute_bytes`` is what one layer's recompute leaves allocated (its uncheckpointed saved
-    set) and ``non_torch_bytes`` the memory outside the allocator (CUDA context, DeepEP and NCCL buffers)."""
+    set), and ``non_torch_bytes`` the memory outside the allocator (CUDA context, DeepEP and NCCL buffers)."""
 
     peak: int
     head_phase_peak: int
@@ -210,16 +210,6 @@ def plan_budget_bytes(step: StepMemory, total_device_bytes: int, ep_group_size: 
     return plan_budget_bytes_for_fraction(step, total_device_bytes, fraction)
 
 
-def resolve_checkpointed_layer_count(step: StepMemory, num_layers: int, budget_bytes: int) -> tuple[int, int]:
-    """Smallest checkpointed layer count in ``0..num_layers`` whose predicted peak fits ``budget_bytes``, with that
-    prediction; falls back to full checkpointing when no count fits."""
-    for count in range(num_layers):
-        predicted = predict_peak_for_count(step, num_layers, count)
-        if predicted <= budget_bytes:
-            return count, predicted
-    return num_layers, predict_peak_for_count(step, num_layers, num_layers)
-
-
 def select_checkpointed_layer_indices(
     num_layers: int, checkpointed_count: int, layer_types: Sequence[str] | None = None
 ) -> set[int]:
@@ -235,8 +225,7 @@ def select_checkpointed_layer_indices(
         sliding = [i for i, kind in enumerate(layer_types) if kind == "sliding_attention"]
         other = [i for i, kind in enumerate(layer_types) if kind not in ("sliding_attention", "full_attention")]
         full = [i for i, kind in enumerate(layer_types) if kind == "full_attention"]
-        ordered = [*sliding, *other, *full]
-        return set(ordered[:checkpointed_count])
+        return set([*sliding, *other, *full][:checkpointed_count])
     return set(range(checkpointed_count))
 
 

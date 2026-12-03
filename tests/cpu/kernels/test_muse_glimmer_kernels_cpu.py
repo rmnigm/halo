@@ -29,6 +29,7 @@ from halo.env import (
     selective_gc_budget_fraction,
 )
 from halo.kernels import muse_glimmer as muse_glimmer_kernels
+from halo.kernels.frozen_lora_linear import PackedLinearWithLoRA
 from halo.kernels.muse_glimmer import (
     centered_rms_norm,
     fused_post_norm_add,
@@ -39,6 +40,11 @@ from halo.kernels.muse_glimmer import (
 )
 from halo.kernels.muse_glimmer_head import _SPARSE_COMPACTION_MIN_TOKENS
 from halo.models.families import muse_glimmer as muse_glimmer_family
+from halo.models.packed_lora import (
+    forward_packed_projections,
+    is_fsdp_module,
+    resolve_packable_projections,
+)
 from tests.common.tiny_models import TINY_DENSE_FAMILIES, tiny_family_model
 
 
@@ -288,21 +294,19 @@ def test_packed_linear_with_lora_gradcheck_and_edge_shapes():
     wb1 = torch.randn(5, 3, dtype=torch.float64, requires_grad=True)
     specs = ((0, 4, 2.0), (4, 5, 0.75))
 
-    out = muse_glimmer_family._PackedLinearWithLoRA.apply(x, packed_w, specs, a0, wb0, a1, wb1)
+    out = PackedLinearWithLoRA.apply(x, packed_w, specs, a0, wb0, a1, wb1)
     expected_base = torch.nn.functional.linear(x, packed_w)
     expected_lora = torch.cat([2.0 * (a0 @ wb0.t()), 0.75 * (a1 @ wb1.t())], dim=-1)
     torch.testing.assert_close(out, expected_base + expected_lora, atol=1e-12, rtol=1e-12)
     assert torch.autograd.gradcheck(
-        lambda x_, a0_, wb0_, a1_, wb1_: muse_glimmer_family._PackedLinearWithLoRA.apply(
-            x_, packed_w, specs, a0_, wb0_, a1_, wb1_
-        ),
+        lambda x_, a0_, wb0_, a1_, wb1_: PackedLinearWithLoRA.apply(x_, packed_w, specs, a0_, wb0_, a1_, wb1_),
         (x, a0, wb0, a1, wb1),
     )
 
     # 1D and 0-token inputs.
     x1d = torch.randn(6, dtype=torch.float64, requires_grad=True)
     a1d = torch.randn(2, dtype=torch.float64, requires_grad=True)
-    out1d = muse_glimmer_family._PackedLinearWithLoRA.apply(x1d, packed_w, ((0, 4, 1.5),), a1d, wb0.detach())
+    out1d = PackedLinearWithLoRA.apply(x1d, packed_w, ((0, 4, 1.5),), a1d, wb0.detach())
     assert out1d.shape == (9,)
     out1d.sum().backward()
     assert x1d.grad.shape == (6,) and a1d.grad.shape == (2,)
@@ -310,7 +314,7 @@ def test_packed_linear_with_lora_gradcheck_and_edge_shapes():
     x0 = torch.empty(2, 0, 6, dtype=torch.float64, requires_grad=True)
     a0_empty = torch.empty(2, 0, 2, dtype=torch.float64, requires_grad=True)
     wb0_empty = torch.randn(4, 2, dtype=torch.float64, requires_grad=True)
-    out0 = muse_glimmer_family._PackedLinearWithLoRA.apply(x0, packed_w, ((0, 4, 1.5),), a0_empty, wb0_empty)
+    out0 = PackedLinearWithLoRA.apply(x0, packed_w, ((0, 4, 1.5),), a0_empty, wb0_empty)
     assert out0.shape == (2, 0, 9)
     out0.sum().backward()
     assert torch.equal(wb0_empty.grad, torch.zeros_like(wb0_empty))
@@ -333,7 +337,7 @@ def test_zero_copy_packing_plain_and_lora_parity(tmp_path, lora_dropout):
 
     x = torch.randn(2, 6, base_model.config.text_config.hidden_size, dtype=torch.float32, requires_grad=True)
     mlp_projs = (mlp_plain.gate_proj, mlp_plain.up_proj)
-    packed_mlp_w, mlp_dims, mlp_flags = muse_glimmer_family._resolve_packable_projections(
+    packed_mlp_w, mlp_dims, mlp_flags = resolve_packable_projections(
         mlp_plain, muse_glimmer_family._PACKED_MLP_ATTR, mlp_projs, x, require_cuda=False
     )
     assert mlp_plain._halo_packed_gate_up_w is packed_mlp_w
@@ -343,17 +347,17 @@ def test_zero_copy_packing_plain_and_lora_parity(tmp_path, lora_dropout):
     for k, v in mlp_plain.state_dict().items():
         assert torch.equal(v, ref_mlp_sd[k])
 
-    gate_up = muse_glimmer_family._forward_packed_projections(x, packed_mlp_w, mlp_projs, mlp_dims, mlp_flags)
+    gate_up = forward_packed_projections(x, packed_mlp_w, mlp_projs, mlp_dims, mlp_flags)
     ref_gate_up = torch.cat([layer0.mlp.gate_proj(x), layer0.mlp.up_proj(x)], dim=-1)
     torch.testing.assert_close(gate_up, ref_gate_up, atol=1e-5, rtol=1e-5)
 
     attn_projs = (attn_plain.q_proj, attn_plain.k_proj, attn_plain.v_proj, attn_plain.gate_proj)
-    packed_attn_w, attn_dims, attn_flags = muse_glimmer_family._resolve_packable_projections(
+    packed_attn_w, attn_dims, attn_flags = resolve_packable_projections(
         attn_plain, muse_glimmer_family._PACKED_ATTN_ATTR, attn_projs, x, require_cuda=False
     )
     assert attn_plain._halo_packed_qkvg_w is packed_attn_w
     assert _unique_storage_bytes(attn_plain, (packed_attn_w,)) == attn_bytes_before
-    qkvg = muse_glimmer_family._forward_packed_projections(x, packed_attn_w, attn_projs, attn_dims, attn_flags)
+    qkvg = forward_packed_projections(x, packed_attn_w, attn_projs, attn_dims, attn_flags)
     ref_qkvg = torch.cat(
         [
             layer0.self_attn.q_proj(x),
@@ -369,9 +373,7 @@ def test_zero_copy_packing_plain_and_lora_parity(tmp_path, lora_dropout):
     save_model = copy.deepcopy(base_model)
     save_mlp = save_model.model.language_model.layers[0].mlp
     save_projs = (save_mlp.gate_proj, save_mlp.up_proj)
-    muse_glimmer_family._resolve_packable_projections(
-        save_mlp, muse_glimmer_family._PACKED_MLP_ATTR, save_projs, x, require_cuda=False
-    )
+    resolve_packable_projections(save_mlp, muse_glimmer_family._PACKED_MLP_ATTR, save_projs, x, require_cuda=False)
     save_dir = tmp_path / "packed_save"
     save_model.save_pretrained(save_dir)
     reloaded = type(save_model).from_pretrained(save_dir)
@@ -398,13 +400,19 @@ def test_zero_copy_packing_plain_and_lora_parity(tmp_path, lora_dropout):
     for module_name in ("mlp", "self_attn"):
         mod = getattr(peft_model.base_model.model.model.language_model.layers[0], module_name)
         ref_mod = getattr(ref_peft.base_model.model.model.language_model.layers[0], module_name)
-        projs = (mod.gate_proj, mod.up_proj) if module_name == "mlp" else (mod.q_proj, mod.k_proj, mod.v_proj, mod.gate_proj)
+        projs = (
+            (mod.gate_proj, mod.up_proj)
+            if module_name == "mlp"
+            else (mod.q_proj, mod.k_proj, mod.v_proj, mod.gate_proj)
+        )
         ref_projs = (
             (ref_mod.gate_proj, ref_mod.up_proj)
             if module_name == "mlp"
             else (ref_mod.q_proj, ref_mod.k_proj, ref_mod.v_proj, ref_mod.gate_proj)
         )
-        cache_attr = muse_glimmer_family._PACKED_MLP_ATTR if module_name == "mlp" else muse_glimmer_family._PACKED_ATTN_ATTR
+        cache_attr = (
+            muse_glimmer_family._PACKED_MLP_ATTR if module_name == "mlp" else muse_glimmer_family._PACKED_ATTN_ATTR
+        )
 
         bytes_before = _unique_storage_bytes(mod)
         sd_before = {k: v.clone() for k, v in mod.state_dict().items()}
@@ -418,16 +426,14 @@ def test_zero_copy_packing_plain_and_lora_parity(tmp_path, lora_dropout):
         ref_out.backward(cot)
 
         torch.manual_seed(1234)
-        packed_info = muse_glimmer_family._resolve_packable_projections(
-            mod, cache_attr, projs, x_pack, require_cuda=False
-        )
+        packed_info = resolve_packable_projections(mod, cache_attr, projs, x_pack, require_cuda=False)
         assert packed_info is not None
         packed_w, out_dims, is_lora_flags = packed_info
         assert _unique_storage_bytes(mod, (packed_w,)) == bytes_before
         for k, v in mod.state_dict().items():
             assert torch.equal(v, sd_before[k])
 
-        pack_out = muse_glimmer_family._forward_packed_projections(x_pack, packed_w, projs, out_dims, is_lora_flags)
+        pack_out = forward_packed_projections(x_pack, packed_w, projs, out_dims, is_lora_flags)
         pack_out.backward(cot)
 
         torch.testing.assert_close(pack_out, ref_out, atol=1e-5, rtol=1e-5)
@@ -463,15 +469,12 @@ def test_zero_copy_packing_guards_and_fallbacks():
     # Trainable base weight is refused.
     mlp.gate_proj.base_layer.weight.requires_grad_(True)
     assert (
-        muse_glimmer_family._resolve_packable_projections(
-            mlp, muse_glimmer_family._PACKED_MLP_ATTR, projs, x, require_cuda=False
-        )
-        is None
+        resolve_packable_projections(mlp, muse_glimmer_family._PACKED_MLP_ATTR, projs, x, require_cuda=False) is None
     )
     mlp.gate_proj.base_layer.weight.requires_grad_(False)
 
     # Pack once, then verify guards invalidate cleanly.
-    packed_w, out_dims, is_lora_flags = muse_glimmer_family._resolve_packable_projections(
+    packed_w, out_dims, is_lora_flags = resolve_packable_projections(
         mlp, muse_glimmer_family._PACKED_MLP_ATTR, projs, x, require_cuda=False
     )
     assert packed_w is mlp._halo_packed_gate_up_w
@@ -480,9 +483,7 @@ def test_zero_copy_packing_guards_and_fallbacks():
     hook = mlp.gate_proj.register_forward_hook(lambda *_a: None)
     try:
         assert (
-            muse_glimmer_family._resolve_packable_projections(
-                mlp, muse_glimmer_family._PACKED_MLP_ATTR, projs, x, require_cuda=False
-            )
+            resolve_packable_projections(mlp, muse_glimmer_family._PACKED_MLP_ATTR, projs, x, require_cuda=False)
             is None
         )
     finally:
@@ -492,9 +493,7 @@ def test_zero_copy_packing_guards_and_fallbacks():
     mlp.gate_proj.merge()
     try:
         assert (
-            muse_glimmer_family._resolve_packable_projections(
-                mlp, muse_glimmer_family._PACKED_MLP_ATTR, projs, x, require_cuda=False
-            )
+            resolve_packable_projections(mlp, muse_glimmer_family._PACKED_MLP_ATTR, projs, x, require_cuda=False)
             is None
         )
     finally:
@@ -503,9 +502,7 @@ def test_zero_copy_packing_guards_and_fallbacks():
     mlp.gate_proj.enable_adapters(False)
     try:
         assert (
-            muse_glimmer_family._resolve_packable_projections(
-                mlp, muse_glimmer_family._PACKED_MLP_ATTR, projs, x, require_cuda=False
-            )
+            resolve_packable_projections(mlp, muse_glimmer_family._PACKED_MLP_ATTR, projs, x, require_cuda=False)
             is None
         )
     finally:
@@ -514,8 +511,13 @@ def test_zero_copy_packing_guards_and_fallbacks():
     # Weight cast/reallocation invalidates stale packed tensor and repacks on new dtype.
     mlp_fp16 = copy.deepcopy(mlp).half()
     x_fp16 = x.half()
-    repacked_w, _, _ = muse_glimmer_family._resolve_packable_projections(
-        mlp_fp16, muse_glimmer_family._PACKED_MLP_ATTR, (mlp_fp16.gate_proj, mlp_fp16.up_proj), x_fp16, require_cuda=False
+    repacked_w, _, _ = resolve_packable_projections(
+        mlp_fp16,
+        muse_glimmer_family._PACKED_MLP_ATTR,
+        (mlp_fp16.gate_proj, mlp_fp16.up_proj),
+        x_fp16,
+        require_cuda=False,
+        fp8_mode="off",
     )
     assert repacked_w.dtype == torch.float16
     assert repacked_w.data_ptr() != packed_w.data_ptr()
@@ -528,11 +530,11 @@ def test_zero_copy_packing_guards_and_fallbacks():
     ).train()
     mlp_bias = peft_bias.base_model.model.model.language_model.layers[0].mlp
     bias_projs = (mlp_bias.gate_proj, mlp_bias.up_proj)
-    bw, bdims, bflags = muse_glimmer_family._resolve_packable_projections(
+    bw, bdims, bflags = resolve_packable_projections(
         mlp_bias, muse_glimmer_family._PACKED_MLP_ATTR, bias_projs, x, require_cuda=False
     )
     torch.testing.assert_close(
-        muse_glimmer_family._forward_packed_projections(x, bw, bias_projs, bdims, bflags),
+        forward_packed_projections(x, bw, bias_projs, bdims, bflags),
         torch.cat([mlp_bias.gate_proj(x), mlp_bias.up_proj(x)], dim=-1),
         atol=1e-5,
         rtol=1e-5,
@@ -558,11 +560,11 @@ def test_packed_weights_safetensors_merge_and_apply_cleanup(tmp_path):
         layer0.self_attn.v_proj,
         layer0.self_attn.gate_proj,
     )
-    packed_mlp, _, _ = muse_glimmer_family._resolve_packable_projections(
-        layer0.mlp, muse_glimmer_family._PACKED_MLP_ATTR, mlp_projs, x_bf16, require_cuda=False
+    packed_mlp, _, _ = resolve_packable_projections(
+        layer0.mlp, muse_glimmer_family._PACKED_MLP_ATTR, mlp_projs, x_bf16, require_cuda=False, fp8_mode="off"
     )
-    packed_attn, _, _ = muse_glimmer_family._resolve_packable_projections(
-        layer0.self_attn, muse_glimmer_family._PACKED_ATTN_ATTR, attn_projs, x_bf16, require_cuda=False
+    packed_attn, _, _ = resolve_packable_projections(
+        layer0.self_attn, muse_glimmer_family._PACKED_ATTN_ATTR, attn_projs, x_bf16, require_cuda=False, fp8_mode="off"
     )
     sd = base_model.state_dict()
     mlp_ptrs = {
@@ -594,10 +596,10 @@ def test_packed_weights_safetensors_merge_and_apply_cleanup(tmp_path):
     assert not hasattr(layer0.self_attn, muse_glimmer_family._PACKED_ATTN_ATTR)
 
     x_fp32 = x_bf16.float()
-    muse_glimmer_family._resolve_packable_projections(
+    resolve_packable_projections(
         layer0.mlp, muse_glimmer_family._PACKED_MLP_ATTR, mlp_projs, x_fp32, require_cuda=False
     )
-    muse_glimmer_family._resolve_packable_projections(
+    resolve_packable_projections(
         layer0.self_attn, muse_glimmer_family._PACKED_ATTN_ATTR, attn_projs, x_fp32, require_cuda=False
     )
     assert hasattr(layer0.mlp, muse_glimmer_family._PACKED_MLP_ATTR)
@@ -625,14 +627,14 @@ def test_packed_weights_safetensors_merge_and_apply_cleanup(tmp_path):
                 param.normal_(std=0.05)
 
     peft_layer0 = peft_model.base_model.model.model.language_model.layers[0]
-    muse_glimmer_family._resolve_packable_projections(
+    resolve_packable_projections(
         peft_layer0.mlp,
         muse_glimmer_family._PACKED_MLP_ATTR,
         (peft_layer0.mlp.gate_proj, peft_layer0.mlp.up_proj),
         x_fp32,
         require_cuda=False,
     )
-    muse_glimmer_family._resolve_packable_projections(
+    resolve_packable_projections(
         peft_layer0.self_attn,
         muse_glimmer_family._PACKED_ATTN_ATTR,
         (
@@ -697,10 +699,10 @@ def test_packed_multi_adapter_preserves_input_dtype_parity():
         ref_out.backward(cot)
 
         projs = (mlp.gate_proj, mlp.up_proj)
-        packed_w, out_dims, is_lora_flags = muse_glimmer_family._resolve_packable_projections(
-            mlp, muse_glimmer_family._PACKED_MLP_ATTR, projs, x_pack, require_cuda=False
+        packed_w, out_dims, is_lora_flags = resolve_packable_projections(
+            mlp, muse_glimmer_family._PACKED_MLP_ATTR, projs, x_pack, require_cuda=False, fp8_mode="off"
         )
-        pack_out = muse_glimmer_family._forward_packed_projections(x_pack, packed_w, projs, out_dims, is_lora_flags)
+        pack_out = forward_packed_projections(x_pack, packed_w, projs, out_dims, is_lora_flags)
         pack_out.backward(cot)
 
         torch.testing.assert_close(pack_out, ref_out, atol=5e-2, rtol=2e-2)
@@ -727,12 +729,10 @@ def test_packed_multi_adapter_preserves_input_dtype_parity():
     ref_fp32_out = torch.cat([ref_fp32_mlp.gate_proj(x_fp32_ref), ref_fp32_mlp.up_proj(x_fp32_ref)], dim=-1)
     ref_fp32_out.backward(cot_fp32)
     projs_fp32 = (fp32_mlp.gate_proj, fp32_mlp.up_proj)
-    pw_fp32, dims_fp32, flags_fp32 = muse_glimmer_family._resolve_packable_projections(
+    pw_fp32, dims_fp32, flags_fp32 = resolve_packable_projections(
         fp32_mlp, muse_glimmer_family._PACKED_MLP_ATTR, projs_fp32, x_fp32_pack, require_cuda=False
     )
-    pack_fp32_out = muse_glimmer_family._forward_packed_projections(
-        x_fp32_pack, pw_fp32, projs_fp32, dims_fp32, flags_fp32
-    )
+    pack_fp32_out = forward_packed_projections(x_fp32_pack, pw_fp32, projs_fp32, dims_fp32, flags_fp32)
     pack_fp32_out.backward(cot_fp32)
     torch.testing.assert_close(pack_fp32_out, ref_fp32_out, atol=1e-5, rtol=1e-5)
     torch.testing.assert_close(x_fp32_pack.grad, x_fp32_ref.grad, atol=1e-5, rtol=1e-5)
@@ -740,9 +740,7 @@ def test_packed_multi_adapter_preserves_input_dtype_parity():
     for proj in projs_fp32:
         proj.set_adapter(["adapter_bf16", "adapter_fp32"])
     x_fp32_order2 = x_fp32_ref.detach().clone().requires_grad_(True)
-    out_order2 = muse_glimmer_family._forward_packed_projections(
-        x_fp32_order2, pw_fp32, projs_fp32, dims_fp32, flags_fp32
-    )
+    out_order2 = forward_packed_projections(x_fp32_order2, pw_fp32, projs_fp32, dims_fp32, flags_fp32)
     expected_parts = []
     for proj in projs_fp32:
         res = proj.base_layer(x_fp32_order2)
@@ -765,9 +763,9 @@ def test_resolve_packable_projections_rejects_fsdp2_module():
     # 1. Owner itself wrapped as FSDPModule.
     fsdp_owner = copy.deepcopy(mlp)
     fsdp_owner.__class__ = type("FSDPMuseGlimmerTextMLP", (FSDPModule, type(fsdp_owner)), {})
-    assert muse_glimmer_family._is_fsdp_module(fsdp_owner)
+    assert is_fsdp_module(fsdp_owner)
     assert (
-        muse_glimmer_family._resolve_packable_projections(
+        resolve_packable_projections(
             fsdp_owner,
             muse_glimmer_family._PACKED_MLP_ATTR,
             (fsdp_owner.gate_proj, fsdp_owner.up_proj),
@@ -780,9 +778,9 @@ def test_resolve_packable_projections_rejects_fsdp2_module():
     # 2. Child projection wrapped as FSDPModule (not nn.Linear exact type, and _is_fsdp_module True).
     fsdp_proj = copy.deepcopy(mlp)
     fsdp_proj.gate_proj.__class__ = type("FSDPLinear", (FSDPModule, type(fsdp_proj.gate_proj)), {})
-    assert muse_glimmer_family._is_fsdp_module(fsdp_proj.gate_proj)
+    assert is_fsdp_module(fsdp_proj.gate_proj)
     assert (
-        muse_glimmer_family._resolve_packable_projections(
+        resolve_packable_projections(
             fsdp_proj,
             muse_glimmer_family._PACKED_MLP_ATTR,
             (fsdp_proj.gate_proj, fsdp_proj.up_proj),
@@ -953,7 +951,7 @@ def test_env_helpers_default_on_and_toggle():
             assert reader() is True
 
     assert DEFAULT_SELECTIVE_GC_BUDGET_FRACTION == 0.90
-    assert _SPARSE_COMPACTION_MIN_TOKENS == 2048
+    assert _SPARSE_COMPACTION_MIN_TOKENS == 128
     with env_pinned("HALO_SELECTIVE_GC_BUDGET_FRACTION", ""):
         assert selective_gc_budget_fraction() == 0.90
     with env_pinned("HALO_SELECTIVE_GC_BUDGET_FRACTION", "0.85"):
@@ -961,6 +959,83 @@ def test_env_helpers_default_on_and_toggle():
     for bad in ("1.5", "0"):
         with env_pinned("HALO_SELECTIVE_GC_BUDGET_FRACTION", bad):
             assert selective_gc_budget_fraction() == 0.90
+
+
+def test_attention_patch_falls_back_when_qk_norm_has_hooks():
+    cls = modeling_muse_glimmer.MuseGlimmerTextAttention
+    orig_forward = cls.forward
+    called_original: list[bool] = []
+    called_qk_rope: list[bool] = []
+    try:
+        model = tiny_family_model(TINY_DENSE_FAMILIES["muse_glimmer"]).train().float()
+        attn = model.model.language_model.layers[0].self_attn
+        hidden_size = model.config.text_config.hidden_size
+        head_dim = model.config.text_config.head_dim
+
+        def stub_original(self, hidden_states, position_embeddings=None, attention_mask=None, **kwargs):
+            called_original.append(True)
+            return hidden_states, None
+
+        cls.forward = stub_original
+        muse_glimmer_family._patch_attention()
+
+        x = torch.randn(1, 4, hidden_size, dtype=torch.float32)
+        cos = torch.ones(1, 4, head_dim, dtype=torch.float32)
+        sin = torch.zeros(1, 4, head_dim, dtype=torch.float32)
+
+        def stub_qk_rope(q, k, *args, **kwargs):
+            called_qk_rope.append(True)
+            return q.transpose(1, 2), k.transpose(1, 2)
+
+        with (
+            patch.object(torch.Tensor, "is_cuda", True),
+            patch.object(muse_glimmer_family, "qk_norm_rope", side_effect=stub_qk_rope),
+            patch.object(muse_glimmer_family, "sigmoid_mul", side_effect=lambda a, g: a),
+            patch.object(muse_glimmer_family, "resolve_packable_projections", return_value=None),
+            patch.object(muse_glimmer_family, "run_packed_projection", return_value=None),
+        ):
+            attn(x, position_embeddings=(cos, sin), attention_mask=None)
+            assert len(called_qk_rope) == 1 and not called_original
+
+            handle = attn.qk_norm.register_forward_hook(lambda *_a: None)
+            try:
+                attn(x, position_embeddings=(cos, sin), attention_mask=None)
+            finally:
+                handle.remove()
+            assert len(called_qk_rope) == 1 and len(called_original) == 1
+    finally:
+        cls.forward = orig_forward
+
+
+def test_warm_muse_glimmer_kernels_warms_bf16_alongside_fp32_params(monkeypatch):
+    model = tiny_family_model(TINY_DENSE_FAMILIES["muse_glimmer"]).float()
+    seen_dtypes: set[torch.dtype] = set()
+
+    def spy_centered(x, weight, eps):
+        seen_dtypes.add(x.dtype)
+        return x * (1.0 + weight.to(x.dtype))
+
+    monkeypatch.setattr(muse_glimmer_kernels, "_HAS_TRITON", True)
+    monkeypatch.setattr(muse_glimmer_kernels, "_device_supports_bf16", lambda _dev: True)
+    monkeypatch.setattr(
+        muse_glimmer_kernels,
+        "_model_cuda_dtypes",
+        lambda _m: (torch.device("cpu"), torch.float32, torch.float32),
+    )
+    monkeypatch.setattr(muse_glimmer_kernels, "centered_rms_norm", spy_centered)
+    monkeypatch.setattr(muse_glimmer_kernels, "fused_post_norm_add", lambda x, r, w, e: x + r + w.to(x.dtype))
+    monkeypatch.setattr(
+        muse_glimmer_kernels,
+        "fused_post_norm_add_pre_norm",
+        lambda x, r, wp, ep, wpr, epr: (x + r + wp.to(x.dtype), x + wpr.to(x.dtype)),
+    )
+    with (
+        patch.object(torch.cuda, "is_available", return_value=True),
+        env_pinned("HALO_MUSE_GLIMMER_FUSED_ATTN", "0"),
+        env_pinned("HALO_MUSE_GLIMMER_FUSED_MLP", "0"),
+    ):
+        warm_muse_glimmer_kernels(model)
+    assert seen_dtypes == {torch.float32, torch.bfloat16}
 
 
 if __name__ == "__main__":

@@ -38,6 +38,7 @@ from halo.models.moe.balancing import (
 )
 from halo.models.moe.config_fields import has_routed_experts
 from halo.models.moe.family_specs import find_moe_family_spec, moe_family_spellings
+from halo.models.packed_lora import restore_all_packed_base_weights
 from halo.models.peft_adapters import LoraFolds, adapted_tied_embeddings, lora_fold_targets
 from halo.runtime.collectives import collective_side_stream
 from halo.runtime.consensus import DeferredRankFailure, barrier_on_exit
@@ -69,6 +70,7 @@ def _dense_params(
 ) -> Iterator[tuple[str, torch.nn.Parameter]]:
     """All but the EP experts and the hand-sliced TP shards, which are not DTensors and go gathered through the
     drain."""
+    restore_all_packed_base_weights(model)
     hand_sliced = hand_sliced_suffixes(model)
     for name, param in model.named_parameters():
         expert = any(
@@ -583,6 +585,7 @@ def gather_and_send_weights(
     ``precision="fp8_block"`` quantizes the selected weights after the adapters are folded."""
     # Read the shards the optimizer steps, not the unsharded copies a forward can leave registered.
     reshard_fsdp2_modules(model)
+    restore_all_packed_base_weights(model)
     guard = DeferredRankFailure("weight-sync push to the rollout engine")
     peft = is_peft_model(model)
     # Live EP layers, not has_ep_group: ep_size==1 is still EP-wrapped.

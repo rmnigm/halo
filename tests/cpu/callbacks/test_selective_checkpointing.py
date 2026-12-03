@@ -13,6 +13,7 @@ from transformers.modeling_layers import GradientCheckpointingLayer
 from halo.callbacks.factory import build_run_callbacks
 from halo.callbacks.gradient_checkpointing_plan import MemoryReader
 from halo.callbacks.selective_checkpointing import (
+    FP8_COL_CACHE_SAFETY_RESERVE_BYTES,
     SelectiveCheckpointingCallback,
     _predict_selective_peak,
     _resolve_selective_checkpointed_layers,
@@ -24,10 +25,10 @@ from halo.models.gradient_checkpointing_plan import (
     plan_budget_bytes_for_fraction,
     plan_layers,
     predict_peak_for_count,
-    resolve_checkpointed_layer_count,
     scale_step_memory_for_max_tokens,
     select_checkpointed_layer_indices,
 )
+from halo.models.packed_lora import FrozenFP8PackedBase, resolve_packable_projections
 from tests.common.parallelism import make_parallelism_config
 
 _NO_PARALLELISM = make_parallelism_config(world_size=1, gpus_per_node=1)
@@ -92,17 +93,13 @@ def test_scale_step_memory_scales_activations_not_static_weights():
     assert scaled.reserved_peak == pytest.approx(62_200 * 1.1, abs=1)
 
 
-def test_resolve_checkpointed_layer_count_is_finer_than_every_n():
+def test_predict_peak_for_count_and_budget_fraction():
     step = _step_memory()
     # 10 layers, each uncheckpointed layer adds 100 bytes; k=0 saves 110 in backward.
     assert predict_peak_for_count(step, 10, 10) == 1000
     assert predict_peak_for_count(step, 10, 7) == 1300
     assert predict_peak_for_count(step, 10, 0) == 1900
 
-    assert resolve_checkpointed_layer_count(step, 10, 5000) == (0, 1900)
-    assert resolve_checkpointed_layer_count(step, 10, 1300) == (7, 1300)
-    assert resolve_checkpointed_layer_count(step, 10, 1350) == (7, 1300)
-    assert resolve_checkpointed_layer_count(step, 10, 500) == (10, 1000)
     assert plan_budget_bytes_for_fraction(_step_memory(reserved_peak=1250), 10_000, 0.85) == 6800
 
     with pytest.raises(ValueError, match="checkpointed_count"):
@@ -154,7 +151,6 @@ def test_selective_checkpointing_callback_measures_step_two_and_keeps_full_atten
     # Budget roomy enough for 0 checkpointed layers -> all 8 layers uncheckpointed (including full_attention 3 and 7).
     cb = SelectiveCheckpointingCallback(
         max_tokens=32,
-        packed_rows=False,
         budget_fraction=0.85,
         total_device_bytes=10**9,
         reader=reader,
@@ -363,7 +359,6 @@ def test_selective_checkpointing_callback_frees_two_layers_under_backward_domina
     # whereas _predict_selective_peak(count=6, unckpt={3,7}) = max(85_000 + 18_000, 100_000 + 9_000) = 109_000.
     cb = SelectiveCheckpointingCallback(
         max_tokens=16,
-        packed_rows=False,
         budget_fraction=1.0,
         total_device_bytes=110_000,
         reader=reader,
@@ -421,7 +416,6 @@ def test_selective_checkpointing_scales_packed_rows_when_measured_below_max_toke
 
     cb_packed_under = SelectiveCheckpointingCallback(
         max_tokens=4096,
-        packed_rows=True,
         budget_fraction=1.0,
         total_device_bytes=170_000,
         reader=reader,
@@ -438,7 +432,6 @@ def test_selective_checkpointing_scales_packed_rows_when_measured_below_max_toke
     # Constant-length packed run (measured == max_tokens) is an exact no-op and uses unscaled readings.
     cb_packed_full = SelectiveCheckpointingCallback(
         max_tokens=4096,
-        packed_rows=True,
         budget_fraction=1.0,
         total_device_bytes=170_000,
         reader=reader,
@@ -451,6 +444,124 @@ def test_selective_checkpointing_scales_packed_rows_when_measured_below_max_toke
     )
     cb_packed_full.on_step_end(None, SimpleNamespace(global_step=2), None, model=model)
     assert cb_packed_full.checkpointed_indices == set()
+
+
+def test_selective_checkpointing_fp8_col_cache_headroom_and_safety_reserve():
+    gib = 2**30
+    assert 2 * gib == FP8_COL_CACHE_SAFETY_RESERVE_BYTES
+    model = _tiny_qwen3(layers=8).bfloat16()
+    layers = plan_layers(model)
+
+    # Freeze MLP gate/up weights on layer 0 & 1 and pack into FP8 (layer 0 fp8_bwd, layer 1 bf16_bwd).
+    for idx, mode in ((0, "fp8_bwd"), (1, "bf16_bwd")):
+        mlp = layers[idx].mlp
+        for proj in (mlp.gate_proj, mlp.up_proj):
+            proj.weight.requires_grad_(False)
+        info = resolve_packable_projections(
+            mlp,
+            "_halo_packed_gate_up_w",
+            (mlp.gate_proj, mlp.up_proj),
+            torch.randn(1, 4, 64, dtype=torch.bfloat16),
+            require_cuda=False,
+            fp8_mode=mode,
+        )
+        assert info is not None and isinstance(info[0], FrozenFP8PackedBase)
+
+    fw0 = layers[0].mlp._halo_packed_gate_up_w.fp8_weight
+    fw1 = layers[1].mlp._halo_packed_gate_up_w.fp8_weight
+    fw0_bytes = fw0.w_fp8.numel() * fw0.w_fp8.element_size()
+
+    alloc = [10_000]
+    peak = [10_000]
+
+    def bump_alloc():
+        alloc[0] += 500
+        peak[0] = max(peak[0], alloc[0])
+        return alloc[0]
+
+    reader = MemoryReader(
+        allocated=bump_alloc,
+        peak=lambda: peak[0],
+        reserved_peak=lambda: peak[0],
+        reset_peak=lambda: peak.__setitem__(0, alloc[0]),
+        non_torch=lambda: 0,
+    )
+    ids = torch.randint(0, 256, (1, 16), generator=torch.Generator().manual_seed(1))
+
+    # Headroom > 2 GiB safety reserve + fw0_bytes: caches ONLY fp8_bwd (layer 0), NOT bf16_bwd (layer 1).
+    cb = SelectiveCheckpointingCallback(
+        max_tokens=16,
+        budget_fraction=1.0,
+        total_device_bytes=4 * gib,
+        reader=reader,
+    )
+    state = SimpleNamespace(global_step=0)
+    for step in (1, 2):
+        cb.on_step_begin(None, state, None, model=model)
+        model(input_ids=ids, labels=ids).loss.backward()
+        cb.on_pre_optimizer_step(None, state, None)
+        model.zero_grad(set_to_none=True)
+        state.global_step = step
+        cb.on_step_end(None, state, None, model=model)
+
+    assert cb.checkpointed_indices == set()
+    assert cb.cached_fp8_col_count == 1
+    assert fw0.w_col_cache is not None
+    assert fw1.w_col_cache is None
+
+    # Headroom below the 2 GiB safety reserve (even with 0 checkpointed layers) must NOT cache w_col.
+    fw0.clear_col_major_cache()
+    roomy_step = StepMemory(
+        peak=50_000,
+        head_phase_peak=45_000,
+        backward_peak=50_000,
+        layer_recompute_bytes=10_000,
+        layer_input_bytes=1_000,
+        reserved_peak=50_000,
+        non_torch_bytes=0,
+    )
+    predicted_zero = _predict_selective_peak(roomy_step, 8, set())
+    cb_under_reserve = SelectiveCheckpointingCallback(
+        max_tokens=16,
+        budget_fraction=1.0,
+        total_device_bytes=predicted_zero + FP8_COL_CACHE_SAFETY_RESERVE_BYTES + fw0_bytes - 1,
+        reader=reader,
+    )
+    cb_under_reserve._steps_begun = 2
+    cb_under_reserve._probe = SimpleNamespace(max_measured_tokens=16, baseline_bytes=40_000, close=lambda: roomy_step)
+    cb_under_reserve.on_step_end(None, SimpleNamespace(global_step=2), None, model=model)
+    assert cb_under_reserve.checkpointed_indices == set()
+    assert cb_under_reserve.cached_fp8_col_count == 0
+    assert fw0.w_col_cache is None
+
+    # Exactly 2 GiB safety reserve + fw0_bytes fits and caches layer 0.
+    cb_exact_reserve = SelectiveCheckpointingCallback(
+        max_tokens=16,
+        budget_fraction=1.0,
+        total_device_bytes=predicted_zero + FP8_COL_CACHE_SAFETY_RESERVE_BYTES + fw0_bytes,
+        reader=reader,
+    )
+    cb_exact_reserve._steps_begun = 2
+    cb_exact_reserve._probe = SimpleNamespace(max_measured_tokens=16, baseline_bytes=40_000, close=lambda: roomy_step)
+    cb_exact_reserve.on_step_end(None, SimpleNamespace(global_step=2), None, model=model)
+    assert cb_exact_reserve.checkpointed_indices == set()
+    assert cb_exact_reserve.cached_fp8_col_count == 1
+    assert fw0.w_col_cache is not None
+
+    # When budget forces any whole-layer checkpointing, FP8 w_col cache is NOT populated.
+    fw0.clear_col_major_cache()
+    cb_tight = SelectiveCheckpointingCallback(
+        max_tokens=16,
+        budget_fraction=1.0,
+        total_device_bytes=92_000,
+        reader=reader,
+    )
+    cb_tight._steps_begun = 2
+    cb_tight._probe = SimpleNamespace(max_measured_tokens=16, baseline_bytes=40_000, close=lambda: roomy_step)
+    cb_tight.on_step_end(None, SimpleNamespace(global_step=2), None, model=model)
+    assert cb_tight.checkpointed_indices
+    assert cb_tight.cached_fp8_col_count == 0
+    assert fw0.w_col_cache is None
 
 
 if __name__ == "__main__":

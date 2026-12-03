@@ -1589,5 +1589,111 @@ def test_dense_cache_invalidation_unshares_siblings_for_safetensors(tmp_path):
     assert torch.equal(attn.gate_proj.weight.data, fresh_gate)
 
 
+def test_x_source_activation_pruning_under_triton_interpreter():
+    """Verify ``PackedLinearWithFusedLoRA`` and ``FrozenFP8LinearWithFusedLoRA`` prune ``x_2d`` from
+    ``saved_tensors`` across all 3 ``x_source`` modes for both ``p=0.0`` and ``p=0.05`` while matching ``x_source=None``
+    gradients, and fall back safely when ``x_source`` is invalid or no ``lora_A`` requires grad."""
+    script = """
+import torch
+from halo.kernels import frozen_lora_linear as fl
+from halo.kernels.lora_dropout_linear import (
+    X_SRC_CENTERED_RMSNORM,
+    X_SRC_PACKED_SILU_MUL,
+    X_SRC_SIGMOID_MUL,
+)
+
+torch.manual_seed(17)
+m, k, n_out, rank = 19, 64, 64, 16
+w_base = torch.randn(n_out, k, dtype=torch.float32) * 0.1
+w_fp16 = w_base.half()
+fp8_w = fl.FrozenFP8Weight.from_tensor(w_fp16)
+specs = ((0, 32, 2.0), (32, 32, 0.5))
+
+h_f32 = torch.randn(m, k, dtype=torch.float32) * 0.5
+w_norm = torch.randn(k, dtype=torch.float32) * 0.2
+rstd = torch.rsqrt(h_f32.pow(2).mean(dim=-1) + 1e-5)
+x_rms = (h_f32 * rstd[:, None]) * (1.0 + w_norm[None, :])
+
+gate_up = torch.randn(m, 2 * k, dtype=torch.float32) * 0.5
+x_glu = gate_up[:, :k] * torch.sigmoid(gate_up[:, :k]) * gate_up[:, k:]
+
+attn_out = torch.randn(m, k, dtype=torch.float32) * 0.5
+qkvg = torch.randn(m, 2 * k + 16, dtype=torch.float32) * 0.5
+gate_strided = qkvg[:, k + 16 :]
+x_sig = attn_out * torch.sigmoid(gate_strided)
+
+# Use fp32 (PackedLinearWithFusedLoRA) and fp16 (FrozenFP8LinearWithFusedLoRA): Triton's CPU interpreter performs
+# real floating-point tl.dot on fp32/fp16 (it treats bf16 tl.dot operands as uint16).
+for use_fp8, dtype, tol in ((False, torch.float32, 1e-4), (True, torch.float16, 2e-2)):
+    for label, x_f32, x_src_f32 in (
+        ("rms", x_rms, (X_SRC_CENTERED_RMSNORM, h_f32, w_norm, rstd)),
+        ("glu", x_glu, (X_SRC_PACKED_SILU_MUL, gate_up)),
+        ("sig", x_sig, (X_SRC_SIGMOID_MUL, attn_out, gate_strided)),
+    ):
+        x_val = x_f32.to(dtype)
+        if label == "rms":
+            h_d = h_f32.to(dtype)
+            rstd_d = torch.rsqrt(h_d.float().pow(2).mean(dim=-1) + 1e-5)
+            x_val = ((h_d.float() * rstd_d[:, None]) * (1.0 + w_norm[None, :])).to(dtype)
+            x_src = (X_SRC_CENTERED_RMSNORM, h_d, w_norm, rstd_d)
+        elif label == "glu":
+            gu_d = gate_up.to(dtype)
+            x_val = (gu_d[:, :k].float() * torch.sigmoid(gu_d[:, :k].float()) * gu_d[:, k:].float()).to(dtype)
+            x_src = (X_SRC_PACKED_SILU_MUL, gu_d)
+        else:
+            a_d = attn_out.to(dtype)
+            g_d = qkvg.to(dtype)[:, k + 16 :]
+            x_val = (a_d.float() * torch.sigmoid(g_d.float())).to(dtype)
+            x_src = (X_SRC_SIGMOID_MUL, a_d, g_d)
+
+        wa0 = torch.randn(rank, k, dtype=dtype) * 0.1
+        wb0 = torch.randn(32, rank, dtype=dtype) * 0.1
+        wa1 = torch.randn(rank, k, dtype=dtype) * 0.1
+        wb1 = torch.randn(32, rank, dtype=dtype) * 0.1
+        cot = torch.randn(m, n_out, dtype=dtype)
+
+        for p in (0.0, 0.05):
+            def run_once(src):
+                x_in = x_val.clone().requires_grad_(True)
+                ws = [t.clone().requires_grad_(True) for t in (wa0, wb0, wa1, wb1)]
+                torch.manual_seed(321)
+                if use_fp8:
+                    args = (x_in, fp8_w, "fp8_bwd", specs, p, *ws) if src is None else (x_in, fp8_w, "fp8_bwd", specs, p, *ws, src)
+                    out = fl.FrozenFP8LinearWithFusedLoRA.apply(*args)
+                else:
+                    args = (x_in, w_base, specs, p, *ws) if src is None else (x_in, w_base, specs, p, *ws, src)
+                    out = fl.PackedLinearWithFusedLoRA.apply(*args)
+                saved_ptrs = {t.data_ptr() for t in out.grad_fn.saved_tensors}
+                out.backward(cot)
+                return out, x_in.data_ptr() in saved_ptrs, x_in.grad, [w.grad for w in ws]
+
+            out_ref, saved_ref, dx_ref, grads_ref = run_once(None)
+            out_src, saved_src, dx_src, grads_src = run_once(x_src)
+            assert saved_ref, f"{label} reference should save x_2d"
+            assert not saved_src, f"{label} x_source path unexpectedly saved x_2d!"
+            assert torch.equal(out_src, out_ref)
+            assert torch.equal(dx_src, dx_ref)
+            for idx, (g_s, g_r) in enumerate(zip(grads_src, grads_ref, strict=True)):
+                torch.testing.assert_close(g_s, g_r, atol=tol, rtol=tol)
+
+# Frozen lora_A saves neither x_2d nor x_source; invalid x_source shape falls back to saving x_2d.
+x_in = x_rms.clone().requires_grad_(True)
+wa_fr = torch.randn(rank, k, dtype=torch.float32, requires_grad=False)
+wb_tr = torch.randn(64, rank, dtype=torch.float32, requires_grad=True)
+out_fr = fl.PackedLinearWithFusedLoRA.apply(x_in, w_base, ((0, 64, 1.0),), 0.05, wa_fr, wb_tr, (X_SRC_CENTERED_RMSNORM, h_f32, w_norm, rstd))
+saved_ptrs_fr = {t.data_ptr() for t in out_fr.grad_fn.saved_tensors}
+assert x_in.data_ptr() not in saved_ptrs_fr and h_f32.data_ptr() not in saved_ptrs_fr
+
+wa_tr = torch.randn(rank, k, dtype=torch.float32, requires_grad=True)
+out_bad = fl.PackedLinearWithFusedLoRA.apply(x_in, w_base, ((0, 64, 1.0),), 0.05, wa_tr, wb_tr, (X_SRC_PACKED_SILU_MUL, h_f32))
+assert x_in.data_ptr() in {t.data_ptr() for t in out_bad.grad_fn.saved_tensors}
+out_bad.sum().backward()
+assert wa_tr.grad is not None
+"""
+    env = dict(os.environ, TRITON_INTERPRET="1", CUDA_VISIBLE_DEVICES="", PYTHONPATH=str(REPO_ROOT))
+    proc = subprocess.run([sys.executable, "-c", script], env=env, capture_output=True, text=True, check=False)
+    assert proc.returncode == 0, f"stdout:\n{proc.stdout}\nstderr:\n{proc.stderr}"
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

@@ -324,6 +324,172 @@ def test_sft_trainer_1gpu_dense_defers_clip_and_skips_nonfinite_steps(tmp_path):
     assert all(torch.isfinite(p).all() for p in trainer.model.parameters())
     assert [int(inner_opt.state[p]["step"]) for p in trainer.model.parameters() if p in inner_opt.state][0] == 3
     assert weights_before_poison, "step 3 poison ran"
+    # After train() returns, model has no leftover fast zero_grad or train overrides.
+    assert "zero_grad" not in trainer.model.__dict__
+    assert "train" not in trainer.model.__dict__
+
+
+def test_training_step_skips_redundant_train_walk_and_respects_eval_and_freeze():
+    """Verify Wave 4 outer-loop CPU guards:
+    1. ``training_step`` skips redundant ``model.train()`` walks once in training mode, and runs a full walk after
+       ``model.eval()`` or ``prediction_step()``.
+    2. ``_cached_clip_params`` respects live ``requires_grad`` flips without stale caching."""
+
+    class _Base:
+        def training_step(self, model, inputs, num_items_in_batch=None):
+            model.train()
+            return torch.tensor(0.0)
+
+        def prediction_step(self, model, inputs, prediction_loss_only=True, ignore_keys=None):
+            model.eval()
+            return (None, None, None)
+
+    class _Host(DistributedTrainerMixin, _Base):
+        def __init__(self, model):
+            self.model = model
+            self._pp_runner = None
+            self._trained_model_id = None
+            self._clip_all_params_cache = None
+            self._memory_margin_checked = True
+            self._window_modules = []
+            self._window_end_armed = True
+            self.accelerator = SimpleNamespace(sync_gradients=False)
+
+        def _accumulate_unmasked_output_tokens(self, *_a):
+            pass
+
+        def _extract_output_token_count(self, *_a):
+            return 0
+
+        def _accumulate_attention_flops(self, *_a):
+            pass
+
+        def _finish_fsdp2_backward(self, *_a):
+            pass
+
+    child_train_calls = 0
+
+    class _CountingLinear(nn.Linear):
+        def train(self, mode: bool = True):
+            nonlocal child_train_calls
+            child_train_calls += 1
+            return super().train(mode)
+
+    model = nn.Sequential(_CountingLinear(4, 4), _CountingLinear(4, 4))
+    host = _Host(model)
+
+    # First step walks children; second step skips the redundant walk.
+    host.training_step(model, {})
+    assert child_train_calls == 2 and model.training
+    host.training_step(model, {})
+    assert child_train_calls == 2
+
+    # Direct model.eval() triggers a full train() walk on the next training_step.
+    model.eval()
+    assert not model.training and child_train_calls == 4
+    host.training_step(model, {})
+    assert model.training and child_train_calls == 6
+    host.training_step(model, {})
+    assert child_train_calls == 6
+
+    # prediction_step() resets the cache too.
+    host.prediction_step(model, {})
+    assert child_train_calls == 8
+    host.training_step(model, {})
+    assert model.training and child_train_calls == 10
+
+    # _cached_clip_params reflects live requires_grad flips.
+    assert len(host._cached_clip_params(model)) == 4
+    model[0].weight.requires_grad_(False)
+    assert len(host._cached_clip_params(model)) == 3
+    model[0].weight.requires_grad_(True)
+    assert len(host._cached_clip_params(model)) == 4
+
+
+def test_evaluate_with_zero_batches_and_optimized_module_rerun_model_train():
+    """Verify P0 #2:
+    1. ``EvaluationMixin.evaluate()`` invalidates ``_trained_model_id`` even when 0 eval batches run (so
+       ``prediction_step`` is never called, e.g., empty eval split or ``on_evaluate`` callback).
+    2. An ``OptimizedModule`` (having ``_orig_mod``) never skips ``model.train()``."""
+
+    class _Base:
+        def training_step(self, model, inputs, num_items_in_batch=None):
+            model.train()
+            return torch.tensor(0.0)
+
+        def evaluate(self, *args, **kwargs):
+            # Simulate HF's evaluation_loop putting model.eval() with 0 batches (no prediction_step).
+            self.model.eval()
+            return {}
+
+    class _Host(DistributedTrainerMixin, _Base):
+        def __init__(self, model):
+            self.model = model
+            self.eval_dataset = []
+            self._pp_runner = None
+            self._trained_model_id = None
+            self._clip_all_params_cache = None
+            self._memory_margin_checked = True
+            self._window_modules = []
+            self._window_end_armed = True
+            self.accelerator = SimpleNamespace(sync_gradients=False)
+
+        def _needs_custom_accelerator(self):
+            return False
+
+        def _accumulate_unmasked_output_tokens(self, *_a):
+            pass
+
+        def _extract_output_token_count(self, *_a):
+            return 0
+
+        def _accumulate_attention_flops(self, *_a):
+            pass
+
+        def _finish_fsdp2_backward(self, *_a):
+            pass
+
+    child_train_calls = 0
+
+    class _CountingLinear(nn.Linear):
+        def train(self, mode: bool = True):
+            nonlocal child_train_calls
+            child_train_calls += 1
+            return super().train(mode)
+
+    # 1. Zero-batch evaluate() invalidates _trained_model_id even if root.training were flipped back externally.
+    model = nn.Sequential(_CountingLinear(4, 4))
+    host = _Host(model)
+    host.training_step(model, {})
+    assert child_train_calls == 1 and host._trained_model_id == id(model)
+    host.training_step(model, {})
+    assert child_train_calls == 1
+
+    host.evaluate()
+    assert host._trained_model_id is None
+    # Simulate a submodule stuck in eval while root.training was flipped back to True.
+    model.training = True
+    assert not model[0].training
+    host.training_step(model, {})
+    assert model[0].training and child_train_calls == 3
+
+    # 2. OptimizedModule (_orig_mod wrapper) always runs model.train() on every training_step.
+    class _FakeOptimizedModule(nn.Module):
+        def __init__(self, inner: nn.Module):
+            super().__init__()
+            self._orig_mod = inner
+
+    inner = nn.Sequential(_CountingLinear(4, 4))
+    compiled = _FakeOptimizedModule(inner)
+    host2 = _Host(compiled)
+    before = child_train_calls
+    host2.training_step(compiled, {})
+    assert host2._trained_model_id is None
+    assert child_train_calls == before + 1
+    inner.eval()
+    assert compiled.training and not inner.training
+    host2.training_step(compiled, {})
+    assert inner.training and child_train_calls == before + 3
 
 
 if __name__ == "__main__":

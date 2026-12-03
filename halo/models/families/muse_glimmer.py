@@ -21,12 +21,18 @@ from halo.env import (
     muse_glimmer_fused_norms_enabled,
 )
 from halo.kernels.frozen_lora_linear import warm_frozen_fp8_kernels
-from halo.kernels.fused_glu import GluCombine, is_silu_activation
-from halo.kernels.lora_dropout_linear import warm_lora_dropout_kernels
+from halo.kernels.fused_glu import GluCombine, fused_glu_enabled, is_silu_activation
+from halo.kernels.lora_dropout_linear import (
+    X_SRC_CENTERED_RMSNORM,
+    X_SRC_PACKED_SILU_MUL,
+    X_SRC_SIGMOID_MUL,
+    warm_lora_dropout_kernels,
+)
 from halo.kernels.muse_glimmer import (
+    _centered_rms_norm_with_rstd,
+    _fused_post_norm_add_pre_norm_with_rstd,
     centered_rms_norm,
     fused_post_norm_add,
-    fused_post_norm_add_pre_norm,
     qk_norm_rope,
     sigmoid_mul,
     warm_muse_glimmer_kernels,
@@ -51,6 +57,7 @@ _PACKED_MLP_ATTR = "_halo_packed_gate_up_w"
 _PACKED_DOWN_ATTR = "_halo_packed_down_w"
 _PACKED_ATTN_ATTR = "_halo_packed_qkvg_w"
 _PACKED_OUT_ATTR = "_halo_packed_o_w"
+_PENDING_X_SOURCE_ATTR = "_halo_pending_x_source"
 _MLP_CLASS_NAMES = ("MuseGlimmerTextMLP", "MuseGlimmerMLP")
 _SANDWICH_NORM_ATTRS = (
     "post_attention_layernorm",
@@ -149,18 +156,25 @@ def _patch_mlp() -> bool:
 
     @functools.wraps(original)
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        gate_up_x_source = self.__dict__.pop(_PENDING_X_SOURCE_ATTR, None)
         if muse_glimmer_fused_mlp_enabled() and x.is_cuda and x.dtype in _SUPPORTED_DTYPES:
             is_silu = getattr(self, _SILU_PROBE_ATTR, None)
             if is_silu is None:
                 is_silu = is_silu_activation(getattr(self, "act_fn", None))
                 setattr(self, _SILU_PROBE_ATTR, is_silu)
             if is_silu:
-                gate_up = run_packed_projection(self, _PACKED_MLP_ATTR, (self.gate_proj, self.up_proj), x)
+                gate_up = run_packed_projection(
+                    self, _PACKED_MLP_ATTR, (self.gate_proj, self.up_proj), x, x_source=gate_up_x_source
+                )
                 if gate_up is not None:
                     mlp_hidden = _SILU_GLU.packed(gate_up)
+                    down_x_source = (X_SRC_PACKED_SILU_MUL, gate_up) if fused_glu_enabled() else None
                 else:
                     mlp_hidden = _SILU_GLU(self.gate_proj(x), self.up_proj(x))
-                down_out = run_packed_projection(self, _PACKED_DOWN_ATTR, (self.down_proj,), mlp_hidden)
+                    down_x_source = None
+                down_out = run_packed_projection(
+                    self, _PACKED_DOWN_ATTR, (self.down_proj,), mlp_hidden, x_source=down_x_source
+                )
                 return down_out if down_out is not None else self.down_proj(mlp_hidden)
         return original(self, x)
 
@@ -250,6 +264,7 @@ def _patch_attention() -> bool:
         cache_position: torch.LongTensor | None = None,
         **kwargs,
     ):
+        qkvg_x_source = self.__dict__.pop(_PENDING_X_SOURCE_ATTR, None)
         can_fuse = (
             muse_glimmer_fused_attn_enabled()
             and hidden_states.is_cuda
@@ -288,7 +303,9 @@ def _patch_attention() -> bool:
         packed_info = resolve_packable_projections(self, _PACKED_ATTN_ATTR, projs, hidden_states)
         if packed_info is not None:
             packed_base, out_dims, is_lora_flags = packed_info
-            qkvg = forward_packed_projections(hidden_states, packed_base, projs, out_dims, is_lora_flags)
+            qkvg = forward_packed_projections(
+                hidden_states, packed_base, projs, out_dims, is_lora_flags, x_source=qkvg_x_source
+            )
             q_flat, k_flat, v_flat, gate = qkvg.split(out_dims, dim=-1)
             query_states = q_flat.view(hidden_shape)
             key_states = k_flat.view(hidden_shape)
@@ -328,10 +345,11 @@ def _patch_attention() -> bool:
                 **call_kwargs,
             )
 
-        attn_output = attn_output.reshape(*input_shape, -1)
-        attn_output = sigmoid_mul(attn_output, gate)
-        out_proj = run_packed_projection(self, _PACKED_OUT_ATTR, (self.o_proj,), attn_output)
-        attn_output = out_proj if out_proj is not None else self.o_proj(attn_output)
+        attn_raw = attn_output.reshape(*input_shape, -1)
+        attn_gated = sigmoid_mul(attn_raw, gate)
+        o_x_source = (X_SRC_SIGMOID_MUL, attn_raw, gate)
+        out_proj = run_packed_projection(self, _PACKED_OUT_ATTR, (self.o_proj,), attn_gated, x_source=o_x_source)
+        attn_output = out_proj if out_proj is not None else self.o_proj(attn_gated)
         return attn_output, attn_weights
 
     setattr(forward, _PATCHED_ATTR, True)
@@ -363,17 +381,54 @@ def run_sandwich_decoder_block(
     attn_kwargs: dict,
 ) -> torch.Tensor:
     """Execute one Gemma-2-style sandwich decoder block using ``fused_post_norm_add_pre_norm`` and
-    ``fused_post_norm_add``."""
+    ``fused_post_norm_add``, forwarding saved norm inputs as ``x_source`` to eliminate duplicate GEMM activations."""
     residual = hidden_states
-    hidden_states = layer.input_layernorm(hidden_states)
-    attn_out, _ = layer.self_attn(hidden_states=hidden_states, **attn_kwargs)
+    input_norm = layer.input_layernorm
+    qkvg_x_source = None
+    if _can_fuse_sandwich_norm(input_norm, residual.device) and not has_module_hooks(layer.self_attn):
+        hidden_states, input_rstd = _centered_rms_norm_with_rstd(
+            residual, input_norm.weight, _norm_epsilon(input_norm)
+        )
+        if (
+            input_rstd is not None
+            and "forward" not in layer.self_attn.__dict__
+            and getattr(type(layer.self_attn).forward, _PATCHED_ATTR, False)
+        ):
+            qkvg_x_source = (X_SRC_CENTERED_RMSNORM, residual, input_norm.weight, input_rstd)
+    else:
+        hidden_states = input_norm(hidden_states)
+
+    if qkvg_x_source is not None:
+        layer.self_attn.__dict__[_PENDING_X_SOURCE_ATTR] = qkvg_x_source
+        try:
+            attn_out, _ = layer.self_attn(hidden_states=hidden_states, **attn_kwargs)
+        finally:
+            layer.self_attn.__dict__.pop(_PENDING_X_SOURCE_ATTR, None)
+    else:
+        attn_out, _ = layer.self_attn(hidden_states=hidden_states, **attn_kwargs)
+
     post_attn = getattr(layer, post_attn_norm_attr)
     pre_mlp = getattr(layer, pre_mlp_norm_attr)
     post_mlp = getattr(layer, post_mlp_norm_attr)
-    h_mid, mlp_in = fused_post_norm_add_pre_norm(
+    h_mid, mlp_in, rstd_pre = _fused_post_norm_add_pre_norm_with_rstd(
         attn_out, residual, post_attn.weight, _norm_epsilon(post_attn), pre_mlp.weight, _norm_epsilon(pre_mlp)
     )
-    mlp_out = layer.mlp(mlp_in)
+    mlp_x_source = (
+        (X_SRC_CENTERED_RMSNORM, h_mid, pre_mlp.weight, rstd_pre)
+        if rstd_pre is not None
+        and not has_module_hooks(layer.mlp)
+        and "forward" not in layer.mlp.__dict__
+        and getattr(type(layer.mlp).forward, _PATCHED_ATTR, False)
+        else None
+    )
+    if mlp_x_source is not None:
+        layer.mlp.__dict__[_PENDING_X_SOURCE_ATTR] = mlp_x_source
+        try:
+            mlp_out = layer.mlp(mlp_in)
+        finally:
+            layer.mlp.__dict__.pop(_PENDING_X_SOURCE_ATTR, None)
+    else:
+        mlp_out = layer.mlp(mlp_in)
     return fused_post_norm_add(mlp_out, h_mid, post_mlp.weight, _norm_epsilon(post_mlp))
 
 

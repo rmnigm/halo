@@ -102,6 +102,7 @@ class EvaluationMixin:
         """COLLECTIVE. Swap the eval gather for the identity where ranks hold unequal batch counts, since the per-step
         ``gather_for_metrics`` deadlocks there; each rank scores its own shard and the logged metrics are rank 0's. A
         dict ``eval_dataset`` is measured split by split, when HF re-enters here for each."""
+        self._trained_model_id = None
         eval_dataset = kwargs.get("eval_dataset", args[0] if args else None)
         if isinstance(self.eval_dataset if eval_dataset is None else eval_dataset, dict):
             return super().evaluate(*args, **kwargs)
@@ -146,6 +147,7 @@ class EvaluationMixin:
     def evaluation_loop(self, *args, **kwargs):
         """Re-arm the DP-scoped gather unless suspended, since HF hands ``gather_function`` back to accelerate after
         every loop, then re-shard a pipeline stage the forward-only drives left gathered."""
+        self._trained_model_id = None
         if not self._dp_metric_gather_suspended:
             self.gather_function = self._dp_gather_for_metrics
         output = super().evaluation_loop(*args, **kwargs)

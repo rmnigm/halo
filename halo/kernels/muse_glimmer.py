@@ -108,7 +108,7 @@ def _rotate_half(x: torch.Tensor) -> torch.Tensor:
 # --------------------------------------------------------------------------------------------------------------------
 
 
-@_triton_jit(do_not_specialize=["n_cols", "stride_x", "stride_y"])
+@_triton_jit
 def _centered_rms_norm_fwd_kernel(
     x_ptr,
     w_ptr,
@@ -136,7 +136,7 @@ def _centered_rms_norm_fwd_kernel(
     tl.store(y_row + cols, y.to(out_dtype), mask=mask)
 
 
-@_triton_jit(do_not_specialize=["n_cols", "stride_dy", "stride_x", "stride_dx"])
+@_triton_jit
 def _centered_rms_norm_bwd_dx_kernel(
     dy_ptr,
     x_ptr,
@@ -168,7 +168,7 @@ def _centered_rms_norm_bwd_dx_kernel(
     tl.store(dx_row + cols, dx.to(dx_dtype), mask=mask)
 
 
-@_triton_jit(do_not_specialize=["n_rows", "n_cols", "num_groups", "stride_dy", "stride_x", "stride_dx", "stride_pdw"])
+@_triton_jit(do_not_specialize=["n_rows", "num_groups"])
 def _centered_rms_norm_bwd_dx_dw_kernel(
     dy_ptr,
     x_ptr,
@@ -273,16 +273,17 @@ def _centered_rms_norm_bwd_cuda(
 
 class _CenteredRMSNorm(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    def forward(ctx, x: torch.Tensor, weight: torch.Tensor, eps: float) -> tuple[torch.Tensor, torch.Tensor]:
         shape = x.shape
         x_2d = _as_2d(x)
         w = weight.contiguous()
         n_rows, n_cols = x_2d.shape
         if n_rows == 0:
             rstd = torch.empty((0,), device=x.device, dtype=torch.float32)
+            ctx.mark_non_differentiable(rstd)
             ctx.save_for_backward(x_2d, w, rstd)
             ctx.shape = shape
-            return torch.empty_like(x)
+            return torch.empty_like(x), rstd
 
         y_2d = torch.empty((n_rows, n_cols), device=x.device, dtype=x.dtype)
         rstd = torch.empty((n_rows,), device=x.device, dtype=torch.float32)
@@ -299,13 +300,14 @@ class _CenteredRMSNorm(torch.autograd.Function):
             BLOCK_N=block,
             num_warps=num_warps,
         )
+        ctx.mark_non_differentiable(rstd)
         ctx.save_for_backward(x_2d, w, rstd)
         ctx.shape = shape
-        return y_2d.view(shape)
+        return y_2d.view(shape), rstd
 
     @staticmethod
     @once_differentiable
-    def backward(ctx, grad_out: torch.Tensor):
+    def backward(ctx, grad_out: torch.Tensor, _grad_rstd: torch.Tensor | None = None):
         x_2d, w, rstd = ctx.saved_tensors
         dy_2d = _as_2d(grad_out)
         dx_2d, dw = _centered_rms_norm_bwd_cuda(
@@ -328,13 +330,20 @@ def _centered_rms_norm_eager(x: torch.Tensor, weight: torch.Tensor, eps: float) 
     return ((xf * rstd) * (1.0 + weight.to(wdtype))).to(dtype)
 
 
-def centered_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
-    """``((x.float() * rstd) * (1 + weight.float())).to(x.dtype)``, Gemma-2 style. Backward never mutates ``grad_out``
-    and skips weight-gradient reduction when ``weight`` is frozen."""
+def _centered_rms_norm_with_rstd(
+    x: torch.Tensor, weight: torch.Tensor, eps: float
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Like :func:`centered_rms_norm`, also returning the saved ``rstd`` when the fused Triton kernel ran."""
     _require_norm_shapes(x, weight, "centered_rms_norm")
     if _can_run_triton(x, weight) and x.shape[-1] <= _MAX_SINGLE_BLOCK:
         return _CenteredRMSNorm.apply(x, weight, float(eps))
-    return _centered_rms_norm_eager(x, weight, float(eps))
+    return _centered_rms_norm_eager(x, weight, float(eps)), None
+
+
+def centered_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
+    """``((x.float() * rstd) * (1 + weight.float())).to(x.dtype)``, Gemma-2 style. Backward never mutates ``grad_out``
+    and skips weight-gradient reduction when ``weight`` is frozen."""
+    return _centered_rms_norm_with_rstd(x, weight, eps)[0]
 
 
 # --------------------------------------------------------------------------------------------------------------------
@@ -342,7 +351,7 @@ def centered_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torc
 # --------------------------------------------------------------------------------------------------------------------
 
 
-@_triton_jit(do_not_specialize=["n_cols", "stride_s", "stride_r", "stride_h"])
+@_triton_jit
 def _fused_post_norm_add_fwd_kernel(
     s_ptr,
     r_ptr,
@@ -448,7 +457,7 @@ def fused_post_norm_add(
 # --------------------------------------------------------------------------------------------------------------------
 
 
-@_triton_jit(do_not_specialize=["n_cols", "stride_s", "stride_r", "stride_h", "stride_p"])
+@_triton_jit
 def _fused_post_norm_add_pre_norm_fwd_kernel(
     s_ptr,
     r_ptr,
@@ -494,7 +503,7 @@ def _fused_post_norm_add_pre_norm_fwd_kernel(
     tl.store(p_row + cols, pre.to(h_dtype), mask=mask)
 
 
-@_triton_jit(do_not_specialize=["n_cols", "stride_dh", "stride_dp", "stride_s", "stride_h", "stride_ds", "stride_dr"])
+@_triton_jit
 def _fused_post_norm_add_pre_norm_bwd_dx_kernel(
     dh_ptr,
     dp_ptr,
@@ -553,20 +562,7 @@ def _fused_post_norm_add_pre_norm_bwd_dx_kernel(
         tl.store(ds_row + cols, ds.to(ds_dtype), mask=mask)
 
 
-@_triton_jit(
-    do_not_specialize=[
-        "n_rows",
-        "n_cols",
-        "num_groups",
-        "stride_dh",
-        "stride_dp",
-        "stride_s",
-        "stride_h",
-        "stride_ds",
-        "stride_dr",
-        "stride_pdw",
-    ]
-)
+@_triton_jit(do_not_specialize=["n_rows", "num_groups"])
 def _fused_post_norm_add_pre_norm_bwd_dx_dw_kernel(
     dh_ptr,
     dp_ptr,
@@ -652,7 +648,7 @@ class _FusedPostNormAddPreNorm(torch.autograd.Function):
         eps_post: float,
         w_pre: torch.Tensor,
         eps_pre: float,
-    ) -> tuple[torch.Tensor, torch.Tensor]:
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         shape = sublayer_out.shape
         out_dtype = torch.promote_types(sublayer_out.dtype, residual.dtype)
         s_2d, r_2d = _as_2d(sublayer_out), _as_2d(residual)
@@ -662,10 +658,11 @@ class _FusedPostNormAddPreNorm(torch.autograd.Function):
             empty_h = torch.empty(shape, device=sublayer_out.device, dtype=out_dtype)
             empty_p = torch.empty(shape, device=sublayer_out.device, dtype=out_dtype)
             empty_r = torch.empty((0,), device=sublayer_out.device, dtype=torch.float32)
+            ctx.mark_non_differentiable(empty_r)
             ctx.save_for_backward(s_2d, empty_h.reshape(0, n_cols), wp, wpr, empty_r, empty_r)
             ctx.shape = shape
             ctx.res_dtype = residual.dtype
-            return empty_h, empty_p
+            return empty_h, empty_p, empty_r
 
         h_2d = torch.empty((n_rows, n_cols), device=sublayer_out.device, dtype=out_dtype)
         p_2d = torch.empty((n_rows, n_cols), device=sublayer_out.device, dtype=out_dtype)
@@ -691,14 +688,20 @@ class _FusedPostNormAddPreNorm(torch.autograd.Function):
             BLOCK_N=block,
             num_warps=num_warps,
         )
+        ctx.mark_non_differentiable(rstd_pre)
         ctx.save_for_backward(s_2d, h_2d, wp, wpr, rstd_post, rstd_pre)
         ctx.shape = shape
         ctx.res_dtype = residual.dtype
-        return h_2d.view(shape), p_2d.view(shape)
+        return h_2d.view(shape), p_2d.view(shape), rstd_pre
 
     @staticmethod
     @once_differentiable
-    def backward(ctx, grad_h_mid: torch.Tensor | None, grad_pre_normed: torch.Tensor | None):
+    def backward(
+        ctx,
+        grad_h_mid: torch.Tensor | None,
+        grad_pre_normed: torch.Tensor | None,
+        _grad_rstd_pre: torch.Tensor | None = None,
+    ):
         s_2d, h_2d, w_post, w_pre, rstd_post, rstd_pre = ctx.saved_tensors
         need_ds = ctx.needs_input_grad[0]
         need_dr = ctx.needs_input_grad[1]
@@ -801,6 +804,25 @@ class _FusedPostNormAddPreNorm(torch.autograd.Function):
         return ds, dr, dw_post, None, dw_pre, None
 
 
+def _fused_post_norm_add_pre_norm_with_rstd(
+    sublayer_out: torch.Tensor,
+    residual: torch.Tensor,
+    w_post: torch.Tensor,
+    eps_post: float,
+    w_pre: torch.Tensor,
+    eps_pre: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None]:
+    """Like :func:`fused_post_norm_add_pre_norm`, also returning the saved ``rstd_pre`` when Triton ran."""
+    _require_matching(sublayer_out, residual, "sublayer_out", "residual")
+    _require_norm_shapes(sublayer_out, w_post, "fused_post_norm_add_pre_norm (w_post)")
+    _require_norm_shapes(sublayer_out, w_pre, "fused_post_norm_add_pre_norm (w_pre)")
+    if _can_run_triton(sublayer_out, residual, w_post, w_pre) and sublayer_out.shape[-1] <= _MAX_SINGLE_BLOCK:
+        return _FusedPostNormAddPreNorm.apply(sublayer_out, residual, w_post, float(eps_post), w_pre, float(eps_pre))
+    h_mid = residual + _centered_rms_norm_eager(sublayer_out, w_post, float(eps_post))
+    pre_normed = _centered_rms_norm_eager(h_mid, w_pre, float(eps_pre))
+    return h_mid, pre_normed, None
+
+
 def fused_post_norm_add_pre_norm(
     sublayer_out: torch.Tensor,
     residual: torch.Tensor,
@@ -811,13 +833,9 @@ def fused_post_norm_add_pre_norm(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Single-pass ``h_mid = residual + centered_rms_norm(sublayer_out, w_post, eps_post)`` and
     ``pre_normed = centered_rms_norm(h_mid, w_pre, eps_pre)``."""
-    _require_matching(sublayer_out, residual, "sublayer_out", "residual")
-    _require_norm_shapes(sublayer_out, w_post, "fused_post_norm_add_pre_norm (w_post)")
-    _require_norm_shapes(sublayer_out, w_pre, "fused_post_norm_add_pre_norm (w_pre)")
-    if _can_run_triton(sublayer_out, residual, w_post, w_pre) and sublayer_out.shape[-1] <= _MAX_SINGLE_BLOCK:
-        return _FusedPostNormAddPreNorm.apply(sublayer_out, residual, w_post, float(eps_post), w_pre, float(eps_pre))
-    h_mid = residual + _centered_rms_norm_eager(sublayer_out, w_post, float(eps_post))
-    pre_normed = _centered_rms_norm_eager(h_mid, w_pre, float(eps_pre))
+    h_mid, pre_normed, _ = _fused_post_norm_add_pre_norm_with_rstd(
+        sublayer_out, residual, w_post, eps_post, w_pre, eps_pre
+    )
     return h_mid, pre_normed
 
 
@@ -826,30 +844,7 @@ def fused_post_norm_add_pre_norm(
 # --------------------------------------------------------------------------------------------------------------------
 
 
-@_triton_jit(
-    do_not_specialize=[
-        "S",
-        "H_q",
-        "H_k",
-        "D",
-        "stride_qb",
-        "stride_qs",
-        "stride_qh",
-        "stride_kb",
-        "stride_ks",
-        "stride_kh",
-        "stride_oqb",
-        "stride_oqh",
-        "stride_oqs",
-        "stride_okb",
-        "stride_okh",
-        "stride_oks",
-        "stride_cos_b",
-        "stride_cos_s",
-        "stride_sin_b",
-        "stride_sin_s",
-    ]
-)
+@_triton_jit(do_not_specialize=["S", "H_q", "H_k"])
 def _qk_norm_rope_fwd_kernel(
     q_ptr,
     k_ptr,
@@ -934,36 +929,7 @@ def _qk_norm_rope_fwd_kernel(
         tl.store(out_base + d, y.to(out_dtype), mask=mask)
 
 
-@_triton_jit(
-    do_not_specialize=[
-        "S",
-        "H_q",
-        "H_k",
-        "D",
-        "stride_qb",
-        "stride_qs",
-        "stride_qh",
-        "stride_kb",
-        "stride_ks",
-        "stride_kh",
-        "stride_doqb",
-        "stride_doqh",
-        "stride_doqs",
-        "stride_dokb",
-        "stride_dokh",
-        "stride_doks",
-        "stride_dqb",
-        "stride_dqs",
-        "stride_dqh",
-        "stride_dkb",
-        "stride_dks",
-        "stride_dkh",
-        "stride_cos_b",
-        "stride_cos_s",
-        "stride_sin_b",
-        "stride_sin_s",
-    ]
-)
+@_triton_jit(do_not_specialize=["S", "H_q", "H_k"])
 def _qk_norm_rope_bwd_kernel(
     doq_ptr,
     dok_ptr,
@@ -1360,7 +1326,7 @@ def qk_norm_rope(
 # --------------------------------------------------------------------------------------------------------------------
 
 
-@_triton_jit(do_not_specialize=["n_cols", "col_tiles", "stride_a", "stride_g", "stride_out"])
+@_triton_jit(do_not_specialize=["col_tiles"])
 def _sigmoid_mul_fwd_kernel(
     a_ptr,
     g_ptr,
@@ -1383,9 +1349,7 @@ def _sigmoid_mul_fwd_kernel(
     tl.store(out_ptr + row * stride_out + cols, out.to(out_ptr.dtype.element_ty), mask=mask)
 
 
-@_triton_jit(
-    do_not_specialize=["n_cols", "col_tiles", "stride_dout", "stride_a", "stride_g", "stride_da", "stride_dg"]
-)
+@_triton_jit(do_not_specialize=["col_tiles"])
 def _sigmoid_mul_bwd_kernel(
     dout_ptr,
     a_ptr,

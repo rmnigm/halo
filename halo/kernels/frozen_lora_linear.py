@@ -15,6 +15,14 @@ from torch.autograd.function import once_differentiable
 
 from halo.env import FrozenFP8BaseMode, frozen_fp8_base_mode
 from halo.kernels.lora_dropout_linear import (
+    _SUPPORTED_DTYPES as _LORA_SUPPORTED_DTYPES,
+)
+from halo.kernels.lora_dropout_linear import (
+    X_SRC_CENTERED_RMSNORM,
+    X_SRC_IDENTITY,
+    X_SRC_PACKED_SILU_MUL,
+    X_SRC_SIGMOID_MUL,
+    _is_plain_tensor,
     fused_add_dropout_lora_a_dx_,
     fused_dropout_lora_a_dwa,
     fused_dropout_lora_a_fwd,
@@ -86,7 +94,7 @@ def _max_nan_combine(a, b):
     return tl.maximum(a, b, propagate_nan=tl.PropagateNan.ALL)
 
 
-@_triton_jit(do_not_specialize=["n_cols", "stride_x", "stride_out"])
+@_triton_jit
 def _quantize_rowwise_fp8_kernel(
     x_ptr,
     out_ptr,
@@ -133,7 +141,7 @@ def _quantize_rowwise_fp8_kernel(
             tl.store(out_row + cols, q, mask=mask)
 
 
-@_triton_jit(do_not_specialize=["n_cols", "stride_dy", "stride_out"])
+@_triton_jit
 def _scale_and_quantize_rowwise_fp8_kernel(
     dy_ptr,
     w_scale_ptr,
@@ -208,7 +216,7 @@ def _transpose_fp8_kernel(
     tl.store(out_ptr + cols[:, None] * stride_out + rows[None, :], tile_t, mask=mask_t)
 
 
-@_triton_jit(do_not_specialize=["n_cols", "stride_w", "stride_out"])
+@_triton_jit
 def _dequant_rowwise_fp8_kernel(
     w_ptr,
     scale_ptr,
@@ -620,6 +628,97 @@ def _backward_lora_slices(
     return lora_grads
 
 
+def _try_view_2d_row_major(tensor: torch.Tensor) -> torch.Tensor | None:
+    """Zero-copy 2D view with ``stride(1) == 1``, or ``None`` if reshaping would allocate a copy."""
+    if tensor.ndim == 2 and tensor.stride(1) == 1:
+        return tensor
+    if tensor.ndim >= 1 and tensor.stride(-1) == 1:
+        try:
+            return tensor.view(-1, tensor.shape[-1])
+        except RuntimeError:
+            return None
+    return None
+
+
+def _prepare_x_source_for_save(
+    x_2d: torch.Tensor,
+    x_source: tuple | None,
+    use_triton: bool,
+) -> tuple[int, tuple[torch.Tensor, ...]]:
+    """Validate optional ``x_source`` for zero-extra-VRAM activation pruning; returns ``(X_SRC_IDENTITY, ())`` on any
+    unsupported shape/dtype/stride so callers safely fall back to saving ``x_2d``."""
+    if x_source is None or not use_triton or not isinstance(x_source, tuple) or len(x_source) < 2:
+        return X_SRC_IDENTITY, ()
+    m, k = x_2d.shape
+    if m == 0 or k == 0:
+        return X_SRC_IDENTITY, ()
+    device = x_2d.device
+    kind = x_source[0]
+    if kind == X_SRC_CENTERED_RMSNORM and len(x_source) == 4:
+        _, h, w, rstd = x_source
+        if (
+            isinstance(h, torch.Tensor)
+            and isinstance(w, torch.Tensor)
+            and isinstance(rstd, torch.Tensor)
+            and _is_plain_tensor(h)
+            and _is_plain_tensor(w)
+            and _is_plain_tensor(rstd)
+            and h.device == device
+            and w.device == device
+            and rstd.device == device
+            and h.dtype in _LORA_SUPPORTED_DTYPES
+            and w.dtype in _LORA_SUPPORTED_DTYPES
+            and rstd.dtype == torch.float32
+            and w.ndim == 1
+            and w.is_contiguous()
+            and w.shape[0] == k
+            and rstd.is_contiguous()
+            and rstd.numel() == m
+        ):
+            h_2d = _try_view_2d_row_major(h)
+            if h_2d is not None and h_2d.shape == (m, k):
+                return X_SRC_CENTERED_RMSNORM, (h_2d, w, rstd.view(m))
+    elif kind == X_SRC_PACKED_SILU_MUL and len(x_source) == 2:
+        (_, gate_up) = x_source
+        if (
+            isinstance(gate_up, torch.Tensor)
+            and _is_plain_tensor(gate_up)
+            and gate_up.device == device
+            and gate_up.dtype in _LORA_SUPPORTED_DTYPES
+        ):
+            gu_2d = _try_view_2d_row_major(gate_up)
+            if gu_2d is not None and gu_2d.shape == (m, 2 * k):
+                return X_SRC_PACKED_SILU_MUL, (gu_2d,)
+    elif kind == X_SRC_SIGMOID_MUL and len(x_source) == 3:
+        _, attn_out, gate = x_source
+        if (
+            isinstance(attn_out, torch.Tensor)
+            and isinstance(gate, torch.Tensor)
+            and _is_plain_tensor(attn_out)
+            and _is_plain_tensor(gate)
+            and attn_out.device == device
+            and gate.device == device
+            and attn_out.dtype in _LORA_SUPPORTED_DTYPES
+            and gate.dtype in _LORA_SUPPORTED_DTYPES
+        ):
+            a_2d = _try_view_2d_row_major(attn_out)
+            g_2d = _try_view_2d_row_major(gate)
+            if a_2d is not None and g_2d is not None and a_2d.shape == (m, k) and g_2d.shape == (m, k):
+                return X_SRC_SIGMOID_MUL, (a_2d, g_2d)
+    return X_SRC_IDENTITY, ()
+
+
+def _split_fused_lora_args(
+    lora_specs: tuple[tuple[int, int, float], ...],
+    rest: tuple,
+) -> tuple[tuple[torch.Tensor, ...], tuple | None, bool]:
+    """Accept optional trailing ``x_source`` after ``*lora_weights`` while keeping existing positional calls intact."""
+    n_w = 2 * len(lora_specs)
+    if len(rest) == n_w + 1 and (rest[-1] is None or isinstance(rest[-1], tuple)):
+        return rest[:-1], rest[-1], True
+    return rest, None, False
+
+
 def _forward_fused_lora_slices(
     x_2d: torch.Tensor,
     out_2d: torch.Tensor,
@@ -628,23 +727,27 @@ def _forward_fused_lora_slices(
     lora_weights: tuple[torch.Tensor, ...],
     saved_tensors: list[torch.Tensor],
     *,
-    x_requires_grad: bool,
+    needs_input_grad: tuple[bool, ...],
+    lora_arg_offset: int,
+    x_source: tuple | None = None,
 ) -> tuple[
     int | None,
+    int,
+    tuple[int, ...],
     list[tuple[int, int, float, int | None, int | None, int | None, torch.dtype, torch.dtype]],
     tuple[int, ...],
     bool,
 ]:
     """Compute grouped Philox ``dropout + lora_A`` and add ``scaling * h_a_i @ wb_i^T`` into ``out_2d`` slices without
-    saving ``x_drop`` or dropout masks. Accepts ``float32`` adapter weights on a ``bf16``/``fp16`` activation (as under
-    autocast) by casting the small adapter matrices to ``x_2d.dtype`` for compute and casting their grads back."""
+    saving ``x_drop`` or dropout masks. When ``x_source`` is provided and valid, saves the producer's already-saved
+    tensors instead of ``x_2d`` so ``x_2d`` is freed immediately after forward."""
     num_branches = len(lora_specs)
     if len(lora_weights) != 2 * num_branches:
         raise ValueError(
             f"Expected {2 * num_branches} LoRA weight tensors for {num_branches} slices, got {len(lora_weights)}"
         )
     if num_branches == 0:
-        return None, [], (), False
+        return None, X_SRC_IDENTITY, (), [], (), False
 
     eff_p = float(dropout_p)
     compute_dtype = x_2d.dtype
@@ -673,29 +776,40 @@ def _forward_fused_lora_slices(
             out_slice = out_2d.narrow(1, offset, length)
             torch.addmm(out_slice, h_a_i, wb_i.t(), beta=1.0, alpha=scaling, out=out_slice)
 
+    need_dx = needs_input_grad[0]
+    needs_wa = tuple(needs_input_grad[lora_arg_offset + 2 * i] for i in range(num_branches))
+    needs_wb = tuple(needs_input_grad[lora_arg_offset + 2 * i + 1] for i in range(num_branches))
     x_idx: int | None = None
-    if any(w_a.requires_grad for w_a in orig_was):
-        x_idx = len(saved_tensors)
-        saved_tensors.append(x_2d)
+    x_src_kind = X_SRC_IDENTITY
+    x_src_indices: tuple[int, ...] = ()
+    if any(needs_wa):
+        x_src_kind, x_src_tensors = _prepare_x_source_for_save(x_2d, x_source, use_triton)
+        if x_src_kind != X_SRC_IDENTITY:
+            start_idx = len(saved_tensors)
+            saved_tensors.extend(x_src_tensors)
+            x_src_indices = tuple(range(start_idx, start_idx + len(x_src_tensors)))
+        else:
+            x_idx = len(saved_tensors)
+            saved_tensors.append(x_2d)
 
     save_meta: list[tuple[int, int, float, int | None, int | None, int | None, torch.dtype, torch.dtype]] = []
-    for (offset, length, scaling), h_a_i, orig_wa, wa_i, orig_wb, wb_i in zip(
-        lora_specs, h_a_list, orig_was, w_a_list, orig_wbs, w_b_list, strict=True
+    for (offset, length, scaling), h_a_i, orig_wa, wa_i, orig_wb, wb_i, need_wa, need_wb in zip(
+        lora_specs, h_a_list, orig_was, w_a_list, orig_wbs, w_b_list, needs_wa, needs_wb, strict=True
     ):
         wa_idx: int | None = None
-        if x_requires_grad:
+        if need_dx:
             wa_idx = len(saved_tensors)
             saved_tensors.append(wa_i)
         wb_idx: int | None = None
-        if x_requires_grad or orig_wa.requires_grad:
+        if need_dx or need_wa:
             wb_idx = len(saved_tensors)
             saved_tensors.append(wb_i)
         ha_idx: int | None = None
-        if orig_wb.requires_grad:
+        if need_wb:
             ha_idx = len(saved_tensors)
             saved_tensors.append(h_a_i)
         save_meta.append((offset, length, scaling, wa_idx, wb_idx, ha_idx, orig_wa.dtype, orig_wb.dtype))
-    return x_idx, save_meta, seeds, use_triton
+    return x_idx, x_src_kind, x_src_indices, save_meta, seeds, use_triton
 
 
 def _backward_fused_lora_slices(
@@ -703,6 +817,8 @@ def _backward_fused_lora_slices(
     dx_base: torch.Tensor | None,
     saved: tuple[torch.Tensor, ...],
     x_idx: int | None,
+    x_src_kind: int,
+    x_src_indices: tuple[int, ...],
     save_meta: list[tuple[int, int, float, int | None, int | None, int | None, torch.dtype, torch.dtype]],
     dropout_p: float,
     seeds: tuple[int, ...],
@@ -710,17 +826,20 @@ def _backward_fused_lora_slices(
     needs_input_grad: tuple[bool, ...],
     lora_arg_offset: int,
 ) -> tuple[torch.Tensor | None, list[torch.Tensor | None]]:
-    """Compute fused ``(dW_A, dW_B)`` gradients and accumulate LoRA ``dx`` in-place into ``dx_base``."""
+    """Compute fused ``(dW_A, dW_B)`` gradients and accumulate LoRA ``dx`` in-place into ``dx_base``, folding
+    per-branch ``scaling`` directly into the Triton kernels / ``addmm`` to avoid elementwise ``d_ha * scaling``."""
     num_branches = len(save_meta)
     need_dx = dx_base is not None
     lora_grads: list[torch.Tensor | None] = [None] * (2 * num_branches)
     dwa_indices: list[int] = []
     dwa_dhas: list[torch.Tensor] = []
     dwa_seeds: list[int] = []
+    dwa_scalings: list[float] = []
     dwa_dtypes: list[torch.dtype] = []
     dx_dhas: list[torch.Tensor] = []
     dx_was: list[torch.Tensor] = []
     dx_seeds: list[int] = []
+    dx_scalings: list[float] = []
 
     for idx, (offset, length, scaling, wa_idx, wb_idx, ha_idx, wa_dtype, wb_dtype) in enumerate(save_meta):
         need_wa = needs_input_grad[lora_arg_offset + 2 * idx]
@@ -732,18 +851,18 @@ def _backward_fused_lora_slices(
             assert wb_idx is not None and g_slice is not None
             wb_i = saved[wb_idx]
             d_ha_i = torch.matmul(g_slice, wb_i)
-            if scaling != 1.0:
-                d_ha_i = d_ha_i * scaling
             if need_wa:
                 dwa_indices.append(idx)
                 dwa_dhas.append(d_ha_i)
                 dwa_seeds.append(seeds[idx])
+                dwa_scalings.append(scaling)
                 dwa_dtypes.append(wa_dtype)
             if need_dx:
                 assert wa_idx is not None
                 dx_dhas.append(d_ha_i)
                 dx_was.append(saved[wa_idx])
                 dx_seeds.append(seeds[idx])
+                dx_scalings.append(scaling)
 
         if need_wb:
             assert ha_idx is not None and g_slice is not None
@@ -756,12 +875,22 @@ def _backward_fused_lora_slices(
             lora_grads[2 * idx + 1] = dwb_i
 
     if dwa_indices:
-        assert x_idx is not None
-        x_2d = saved[x_idx]
-        if dropout_p > 0.0 and use_triton:
-            computed_dwa = fused_dropout_lora_a_dwa(x_2d, dwa_dhas, dropout_p, dwa_seeds)
+        if x_src_kind != X_SRC_IDENTITY:
+            x_src = (x_src_kind, *(saved[i] for i in x_src_indices))
+            computed_dwa = fused_dropout_lora_a_dwa(
+                None, dwa_dhas, dropout_p, dwa_seeds, scalings=dwa_scalings, x_source=x_src
+            )
         else:
-            computed_dwa = tuple(torch.mm(d_ha.t(), x_2d) for d_ha in dwa_dhas)
+            assert x_idx is not None
+            x_2d = saved[x_idx]
+            if dropout_p > 0.0 and use_triton:
+                computed_dwa = fused_dropout_lora_a_dwa(x_2d, dwa_dhas, dropout_p, dwa_seeds, scalings=dwa_scalings)
+            else:
+                computed_dwa_list: list[torch.Tensor] = []
+                for d_ha, s in zip(dwa_dhas, dwa_scalings, strict=True):
+                    mm = torch.mm(d_ha.t(), x_2d)
+                    computed_dwa_list.append(mm * s if s != 1.0 else mm)
+                computed_dwa = tuple(computed_dwa_list)
         for idx, grad_wa, wa_dtype in zip(dwa_indices, computed_dwa, dwa_dtypes, strict=True):
             lora_grads[2 * idx] = grad_wa if grad_wa.dtype == wa_dtype else grad_wa.to(wa_dtype)
 
@@ -769,11 +898,11 @@ def _backward_fused_lora_slices(
         if use_triton and (dropout_p > 0.0 or len(dx_dhas) > 1):
             if dx_base.stride(1) != 1:
                 dx_base = dx_base.contiguous()
-            fused_add_dropout_lora_a_dx_(dx_base, dx_dhas, dx_was, dropout_p, dx_seeds)
+            fused_add_dropout_lora_a_dx_(dx_base, dx_dhas, dx_was, dropout_p, dx_seeds, scalings=dx_scalings)
         else:
-            for d_ha_i, wa_i in zip(dx_dhas, dx_was, strict=True):
+            for d_ha_i, wa_i, s in zip(dx_dhas, dx_was, dx_scalings, strict=True):
                 if dx_base.shape[0] > 0 and d_ha_i.shape[1] > 0 and dx_base.shape[1] > 0:
-                    torch.addmm(dx_base, d_ha_i, wa_i, beta=1.0, alpha=1.0, out=dx_base)
+                    torch.addmm(dx_base, d_ha_i, wa_i, beta=1.0, alpha=s, out=dx_base)
 
     return dx_base, lora_grads
 
@@ -874,26 +1003,32 @@ class PackedLinearWithFusedLoRA(torch.autograd.Function):
         packed_w: torch.Tensor,
         lora_specs: tuple[tuple[int, int, float], ...],
         dropout_p: float,
-        *lora_weights: torch.Tensor,
+        *rest,
     ) -> torch.Tensor:
+        lora_weights, x_source, has_x_source_arg = _split_fused_lora_args(lora_specs, rest)
         x_shape = x.shape
         x_2d = _as_2d_row_major(x)
         out_2d = F.linear(x_2d, packed_w)
 
         saved_tensors: list[torch.Tensor] = [packed_w]
-        x_idx, save_meta, seeds, use_triton = _forward_fused_lora_slices(
+        x_idx, x_src_kind, x_src_indices, save_meta, seeds, use_triton = _forward_fused_lora_slices(
             x_2d,
             out_2d,
             lora_specs,
             dropout_p,
             lora_weights,
             saved_tensors,
-            x_requires_grad=x.requires_grad,
+            needs_input_grad=ctx.needs_input_grad,
+            lora_arg_offset=4,
+            x_source=x_source,
         )
 
         ctx.save_for_backward(*saved_tensors)
         ctx.x_shape = x_shape
         ctx.x_idx = x_idx
+        ctx.x_src_kind = x_src_kind
+        ctx.x_src_indices = x_src_indices
+        ctx.has_x_source_arg = has_x_source_arg
         ctx.save_meta = save_meta
         ctx.dropout_p = float(dropout_p)
         ctx.seeds = seeds
@@ -912,6 +1047,8 @@ class PackedLinearWithFusedLoRA(torch.autograd.Function):
             dx_base,
             saved,
             ctx.x_idx,
+            ctx.x_src_kind,
+            ctx.x_src_indices,
             ctx.save_meta,
             ctx.dropout_p,
             ctx.seeds,
@@ -920,6 +1057,8 @@ class PackedLinearWithFusedLoRA(torch.autograd.Function):
             lora_arg_offset=4,
         )
         dx = dx_base.view(ctx.x_shape) if dx_base is not None else None
+        if ctx.has_x_source_arg:
+            return dx, None, None, None, *lora_grads, None
         return dx, None, None, None, *lora_grads
 
 
@@ -935,8 +1074,9 @@ class FrozenFP8LinearWithFusedLoRA(torch.autograd.Function):
         bwd_mode: FrozenFP8BaseMode,
         lora_specs: tuple[tuple[int, int, float], ...],
         dropout_p: float,
-        *lora_weights: torch.Tensor,
+        *rest,
     ) -> torch.Tensor:
+        lora_weights, x_source, has_x_source_arg = _split_fused_lora_args(lora_specs, rest)
         x_shape = x.shape
         x_2d = _as_2d_row_major(x)
         if x_2d.shape[0] == 0:
@@ -945,14 +1085,16 @@ class FrozenFP8LinearWithFusedLoRA(torch.autograd.Function):
             out_2d = fp8_rowwise_forward(x_2d, fp8_weight)
 
         saved_tensors: list[torch.Tensor] = []
-        x_idx, save_meta, seeds, use_triton = _forward_fused_lora_slices(
+        x_idx, x_src_kind, x_src_indices, save_meta, seeds, use_triton = _forward_fused_lora_slices(
             x_2d,
             out_2d,
             lora_specs,
             dropout_p,
             lora_weights,
             saved_tensors,
-            x_requires_grad=x.requires_grad,
+            needs_input_grad=ctx.needs_input_grad,
+            lora_arg_offset=5,
+            x_source=x_source,
         )
 
         ctx.save_for_backward(*saved_tensors)
@@ -960,6 +1102,9 @@ class FrozenFP8LinearWithFusedLoRA(torch.autograd.Function):
         ctx.bwd_mode = bwd_mode
         ctx.x_shape = x_shape
         ctx.x_idx = x_idx
+        ctx.x_src_kind = x_src_kind
+        ctx.x_src_indices = x_src_indices
+        ctx.has_x_source_arg = has_x_source_arg
         ctx.save_meta = save_meta
         ctx.dropout_p = float(dropout_p)
         ctx.seeds = seeds
@@ -984,6 +1129,8 @@ class FrozenFP8LinearWithFusedLoRA(torch.autograd.Function):
             dx_base,
             saved,
             ctx.x_idx,
+            ctx.x_src_kind,
+            ctx.x_src_indices,
             ctx.save_meta,
             ctx.dropout_p,
             ctx.seeds,
@@ -992,6 +1139,8 @@ class FrozenFP8LinearWithFusedLoRA(torch.autograd.Function):
             lora_arg_offset=5,
         )
         dx = dx_base.view(ctx.x_shape) if dx_base is not None else None
+        if ctx.has_x_source_arg:
+            return dx, None, None, None, None, *lora_grads, None
         return dx, None, None, None, None, *lora_grads
 
 

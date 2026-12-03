@@ -46,7 +46,7 @@ from halo.models.introspection.config_access import (
     snapshot_config_fields,
 )
 from halo.models.introspection.context_window import bounded_row_length
-from halo.models.introspection.unwrapping import find_peft_model, unwrap_framework_wrappers
+from halo.models.introspection.unwrapping import base_transformers_model, find_peft_model, unwrap_framework_wrappers
 from halo.models.moe.config_fields import resolve_active_router_aux_loss_coef
 from halo.models.moe.router_logits import mark_router_logits_forced_off
 from halo.optimizers.registry import (
@@ -302,6 +302,8 @@ class DistributedTrainerMixin(
         self._device_mesh = None
         self._fsdp_wrapped = False
         self._param_id_caches = {}
+        self._clip_all_params_cache = None
+        self._trained_model_id = None
         self._window_modules = []
         self._window_end_armed = True
         self._warned_empty_labels = False
@@ -535,6 +537,8 @@ class DistributedTrainerMixin(
         config = self.parallelism_config
         # FSDP2 replaces managed Parameter objects, so an id memoized pre-wrap names a dead object.
         self._param_id_caches.clear()
+        self._clip_all_params_cache = None
+        self._trained_model_id = None
         self._install_grad_accum_window()
         self._install_ep_gradient_checkpointing()
         # The reference passes run under peft's disable_adapter(): it must drop the native expert adapters too,
@@ -626,6 +630,28 @@ class DistributedTrainerMixin(
         self._warn_once_on_thin_memory_margin()
         # HF sets sync_gradients before every training_step, so this is the window's last microbatch.
         self._set_window_end(self.accelerator.sync_gradients)
+        # HF's Trainer.training_step calls model.train() on every microbatch, recursively walking all modules even
+        # when already in training mode; skip the walk when root, unwrapped, and base models all stayed in train mode.
+        skip_train_walk = (
+            isinstance(model, nn.Module)
+            and getattr(self, "_trained_model_id", None) == id(model)
+            and not hasattr(model, "_orig_mod")
+            and model.training
+            and "train" not in model.__dict__
+            and type(model).train is nn.Module.train
+            and unwrap_framework_wrappers(model).training
+            and base_transformers_model(model).training
+        )
+        if skip_train_walk:
+
+            def _fast_train(mode: bool = True):
+                if mode:
+                    return model
+                model.__dict__.pop("train", None)
+                self._trained_model_id = None
+                return model.train(mode)
+
+            model.__dict__["train"] = _fast_train
         try:
             loss = super().training_step(model, inputs, num_items_in_batch)
         except torch.OutOfMemoryError as e:
@@ -637,6 +663,20 @@ class DistributedTrainerMixin(
                 f"context tearing down; diagnose this OOM, not those. {e}"
             )
             raise
+        finally:
+            if skip_train_walk:
+                model.__dict__.pop("train", None)
+        if isinstance(model, nn.Module):
+            self._trained_model_id = (
+                id(model)
+                if (
+                    not hasattr(model, "_orig_mod")
+                    and model.training
+                    and unwrap_framework_wrappers(model).training
+                    and base_transformers_model(model).training
+                )
+                else None
+            )
         self._finish_fsdp2_backward(model)
         if self.accelerator.sync_gradients:
             free_retired_ep_buffers()
@@ -660,6 +700,7 @@ class DistributedTrainerMixin(
 
     def prediction_step(self, model, inputs, prediction_loss_only=True, ignore_keys=None):
         """Under PP the eval step must run through the schedule (no rank holds the whole model)."""
+        self._trained_model_id = None
         if self._pp_runner is not None:
             return self._pp_prediction_step(inputs, prediction_loss_only)
         return super().prediction_step(model, inputs, prediction_loss_only, ignore_keys=ignore_keys)

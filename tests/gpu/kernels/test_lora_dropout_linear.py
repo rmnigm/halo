@@ -12,6 +12,9 @@ import triton.language as tl
 
 from halo.kernels import lora_dropout_linear as kernels
 from halo.kernels.lora_dropout_linear import (
+    X_SRC_CENTERED_RMSNORM,
+    X_SRC_PACKED_SILU_MUL,
+    X_SRC_SIGMOID_MUL,
     fused_add_dropout_lora_a_dx_,
     fused_dropout_lora_a_dwa,
     fused_dropout_lora_a_fwd,
@@ -34,6 +37,7 @@ _KERNEL_FUNCTIONS = (
     kernels._lora_dropout_fwd_kernel,
     kernels._lora_dropout_dwa_kernel,
     kernels._lora_dropout_dx_kernel,
+    kernels._grouped_split_reduce_cast_kernel,
 )
 
 
@@ -44,20 +48,23 @@ def _ref_philox_mask_kernel(
     K: tl.int32,
     seed: tl.int64,
     row_offset: tl.int64,
-    thresh_i32: tl.int32,
+    thresh_u16: tl.int32,
     BM: tl.constexpr,
     BK: tl.constexpr,
 ):
     rm = tl.program_id(0) * BM + tl.arange(0, BM)
     rk = tl.program_id(1) * BK + tl.arange(0, BK)
     mask = (rm[:, None] < M) & (rk[None, :] < K)
-    quad_stride = (K + 3) // 4
-    q = rk // 4
-    lane = rk % 4
-    offs = (rm[:, None].to(tl.int64) + row_offset) * quad_stride + q[None, :].to(tl.int64)
-    r0, r1, r2, r3 = tl.randint4x(seed, offs)
-    r = tl.where(lane[None, :] == 0, r0, tl.where(lane[None, :] == 1, r1, tl.where(lane[None, :] == 2, r2, r3)))
-    keep = (r.to(tl.int32, bitcast=True) >= thresh_i32).to(tl.float32)
+    oct_stride = (K + 7) // 8
+    o = rk // 8
+    lane = rk % 8
+    offs = (rm[:, None].to(tl.int64) + row_offset) * oct_stride + o[None, :].to(tl.int64)
+    r0, r1, r2, r3 = tl.randint4x(seed, offs, n_rounds=7)
+    r_pair = lane // 2
+    r = tl.where(r_pair[None, :] == 0, r0, tl.where(r_pair[None, :] == 1, r1, tl.where(r_pair[None, :] == 2, r2, r3)))
+    u = r.to(tl.uint32, bitcast=True)
+    u16 = tl.where((lane[None, :] & 1) == 0, u & 0xFFFF, u >> 16).to(tl.int32)
+    keep = (u16 >= thresh_u16).to(tl.float32)
     tl.store(out_ptr + rm[:, None].to(tl.int64) * K + rk[None, :], keep, mask=mask)
 
 
@@ -66,9 +73,9 @@ def _materialize_ref_mask(m: int, k: int, p: float, seed: int, *, row_offset: in
         return torch.ones((m, k), device="cuda", dtype=torch.float32)
     out = torch.empty((m, k), device="cuda", dtype=torch.float32)
     norm_seed = kernels._normalize_seed(seed)
-    thresh_i32 = kernels._dropout_thresh_i32(p)
+    thresh_u16 = kernels._dropout_thresh_u16(p)
     grid = (triton.cdiv(m, 64), triton.cdiv(k, 64))
-    _ref_philox_mask_kernel[grid](out, m, k, norm_seed, row_offset, thresh_i32, BM=64, BK=64)
+    _ref_philox_mask_kernel[grid](out, m, k, norm_seed, row_offset, thresh_u16, BM=64, BK=64)
     return out
 
 
@@ -268,11 +275,11 @@ def test_large_index_and_offset_overflow() -> None:
     assert abs(s_fwd - s_dx) / scale < 2e-2, f"large M*K fwd vs dx adjoint mismatch: {s_fwd} vs {s_dx}"
     del x, w, d_ha, h, dwa, dx
 
-    # 2. Synthetic row_offset pushing Philox quad offset > 2^32 (1_000_000 * 4992 = 4.99e9 > 2^32).
+    # 2. Synthetic row_offset pushing Philox octet offset > 2^32 (2_000_000 * 2496 = 4.99e9 > 2^32).
     m_s, k_s = 128, 19968
-    quad_stride_s = (k_s + 3) // 4
-    row_offset = 1_000_000
-    wrapped_offset = row_offset - ((1 << 32) // quad_stride_s)
+    oct_stride_s = (k_s + 7) // 8
+    row_offset = 2_000_000
+    wrapped_offset = row_offset - ((1 << 32) // oct_stride_s)
     m_hi = _materialize_ref_mask(m_s, k_s, 0.3, seed, row_offset=row_offset)
     m_lo = _materialize_ref_mask(m_s, k_s, 0.3, seed, row_offset=wrapped_offset)
     assert not torch.equal(m_hi, m_lo), "Philox offset > 2^32 wrapped modulo 2^32!"
@@ -290,6 +297,55 @@ def test_large_index_and_offset_overflow() -> None:
     _assert_close_rel(hs, F.linear(x_eff, ws), 1e-4, "offset>2^32 fwd")
     _assert_close_rel(dwas, dhas.T @ x_eff, 1e-4, "offset>2^32 dwa")
     _assert_close_rel(dxs, (dhas @ ws) * m_hi * inv_keep, 1e-4, "offset>2^32 dx")
+
+
+def test_grouped_split_reduce_cast_parity() -> None:
+    gen = torch.Generator(device="cuda").manual_seed(61)
+    for out_dtype, tol in DTYPE_TOLS:
+        for nb in (1, 2, 3):
+            shapes = ((4, 64, 6656), (4, 32, 6656), (4, 48, 6656))[:nb]
+            bufs = tuple(torch.randn(s, generator=gen, device="cuda", dtype=torch.float32) for s in shapes)
+            got = kernels._reduce_split_buffers(bufs, out_dtype)
+            for i, (g, b) in enumerate(zip(got, bufs, strict=True)):
+                ref = b.sum(dim=0).to(out_dtype)
+                _assert_close_rel(g, ref, tol, f"split_reduce[{out_dtype}, B={nb}, i={i}]")
+
+
+def test_x_transform_dwa_parity(dtype: torch.dtype, tol: float) -> None:
+    gen = torch.Generator(device="cuda").manual_seed(67)
+    m, k, rank = 1029, 4096, 64
+    for p in (0.0, 0.05):
+        for nb in (1, 2, 3):
+            d_has = [torch.randn(m, rank, generator=gen, device="cuda", dtype=dtype) * 0.3 for _ in range(nb)]
+            seeds = tuple(700001 + i for i in range(nb)) if p > 0.0 else (0,) * nb
+            scalings = (2.0, 0.5, 1.5)[:nb]
+
+            # 1. centered_rms_norm
+            h = torch.randn(m, k, generator=gen, device="cuda", dtype=dtype) * 0.5
+            w_norm = torch.randn(k, generator=gen, device="cuda", dtype=dtype) * 0.2
+            rstd = torch.rsqrt(h.float().pow(2).mean(dim=-1) + 1e-5)
+            x_rms = ((h.float() * rstd[:, None]) * (1.0 + w_norm.float()[None, :])).to(dtype)
+
+            # 2. packed_silu_mul
+            gate_up = torch.randn(m, 2 * k, generator=gen, device="cuda", dtype=dtype) * 0.5
+            g_h, u_h = gate_up[:, :k].float(), gate_up[:, k:].float()
+            x_glu = (g_h * torch.sigmoid(g_h) * u_h).to(dtype)
+
+            # 3. sigmoid_mul (strided gate slice)
+            attn_out = torch.randn(m, k, generator=gen, device="cuda", dtype=dtype) * 0.5
+            qkvg = torch.randn(m, 2 * k + 512, generator=gen, device="cuda", dtype=dtype) * 0.5
+            gate = qkvg[:, k + 512 :]
+            x_sig = (attn_out.float() * torch.sigmoid(gate.float())).to(dtype)
+
+            for name, x_src, x_ref in (
+                ("centered_rms", (X_SRC_CENTERED_RMSNORM, h, w_norm, rstd), x_rms),
+                ("packed_silu", (X_SRC_PACKED_SILU_MUL, gate_up), x_glu),
+                ("sigmoid_mul", (X_SRC_SIGMOID_MUL, attn_out, gate), x_sig),
+            ):
+                got = fused_dropout_lora_a_dwa(None, d_has, p, seeds, scalings=scalings, x_source=x_src)
+                ref = fused_dropout_lora_a_dwa(x_ref, d_has, p, seeds, scalings=scalings)
+                for i in range(nb):
+                    _assert_close_rel(got[i], ref[i], tol, f"x_transform[{name},{dtype},p={p},B={nb},i={i}]")
 
 
 def _compiled_binaries() -> int:
@@ -333,6 +389,27 @@ def test_warmup_prevents_mid_step_recompilation() -> None:
             seeds = tuple((1 << 50) + 17 * i + (m % 13) for i in range(nb)) if p > 0 else (0,) * nb
             fused_dropout_lora_a_fwd(x, ws, p, seeds)
             fused_dropout_lora_a_dwa(x, d_has, p, seeds)
+            fused_dropout_lora_a_dwa(
+                None,
+                d_has,
+                p,
+                seeds,
+                x_source=(
+                    X_SRC_CENTERED_RMSNORM,
+                    x,
+                    torch.zeros(k, device="cuda", dtype=torch.bfloat16),
+                    torch.ones(m, device="cuda", dtype=torch.float32),
+                ),
+            )
+            if nb == 1:
+                fused_dropout_lora_a_dwa(
+                    None,
+                    d_has,
+                    p,
+                    seeds,
+                    x_source=(X_SRC_PACKED_SILU_MUL, torch.zeros(m, 2 * k, device="cuda", dtype=torch.bfloat16)),
+                )
+                fused_dropout_lora_a_dwa(None, d_has, p, seeds, x_source=(X_SRC_SIGMOID_MUL, x, x))
             fused_add_dropout_lora_a_dx_(dx, d_has, ws, p, seeds)
 
     after_count = _compiled_binaries()
@@ -401,6 +478,8 @@ def run(ctx) -> dict:
             f"dropout_autograd[{dtype}]",
             lambda d=dtype, t=tol: test_dropout_mask_autograd_consistency(d, t),
         )
+        record_check(checks, f"x_transform_dwa[{dtype}]", lambda d=dtype, t=tol: test_x_transform_dwa_parity(d, t))
+    record_check(checks, "grouped_split_reduce_cast", test_grouped_split_reduce_cast_parity)
     record_check(checks, "bitwise_determinism", test_bitwise_determinism)
     record_check(checks, "statistical_distribution", test_statistical_distribution)
     record_check(checks, "large_index_overflow", test_large_index_and_offset_overflow)

@@ -9,11 +9,20 @@ from collections.abc import Callable
 import torch
 import torch.distributed as dist
 import torch.nn as nn
+from accelerate import DistributedType
 from torch.distributed.tensor import DTensor
 
 from halo.distributed.mesh import MeshDim, dp_group, mesh_dim_names, tp_group
 from halo.hardware import current_device
 from halo.trainers.parallelism.ep_layers import require_ep_config
+
+_DELEGATED_CLIP_DISTRIBUTED_TYPES = frozenset(
+    {
+        DistributedType.FSDP,
+        DistributedType.DEEPSPEED,
+        DistributedType.XLA,
+    }
+)
 
 
 def require_l2(norm_type, path: str) -> None:
@@ -174,6 +183,13 @@ class GradientClippingMixin:
         """COLLECTIVE. Each bucket reduces over the group that tiles its shards once. Every reduce is gated on config,
         never on which grads exist; under PP each is stage-scoped and the chain sum adds the disjoint stages."""
         device = current_device()
+        if (
+            self._ep_config is None
+            and self._device_mesh is None
+            and not self._fsdp_wrapped
+            and self._pp_chain_group is None
+        ):
+            return local_grad_norm_sq(local_grad_shards(params), device=device).sqrt()
         norm_sq = {
             name: local_grad_norm_sq(shards, device=device)
             for name, shards in self._bucket_grad_shards(params).items()
@@ -276,6 +292,30 @@ class GradientClippingMixin:
             f"Cannot pick an FSDP shard group from a {mesh.ndim}D mesh with dims {dim_names}: "
             f"expected a 1D full-shard mesh or a 2D HSDP mesh carrying {MeshDim.DP_SHARD!r}."
         )
+
+    def _cached_clip_params(self, model: nn.Module) -> list[nn.Parameter]:
+        cached = getattr(self, "_clip_all_params_cache", None)
+        if cached is None or cached[0] is not model:
+            all_params = tuple(model.parameters())
+            self._clip_all_params_cache = (model, all_params)
+        else:
+            all_params = cached[1]
+        return [p for p in all_params if p.requires_grad]
+
+    def _clip_grad_norm(self, model):
+        """Route clipping through the toolkit's accelerator clip using a cached parameter tuple (avoiding a full
+        ``model.modules()`` walk every step while respecting live ``requires_grad`` changes). Delegates to the base
+        Trainer under fp16 or framework-managed FSDP/DeepSpeed/XLA."""
+        dist_type = getattr(self.accelerator, "distributed_type", None)
+        if (
+            getattr(self.args, "fp16", False)
+            or getattr(self, "_accelerate_manages_fsdp", False)
+            or dist_type in _DELEGATED_CLIP_DISTRIBUTED_TYPES
+        ):
+            return super()._clip_grad_norm(model)
+        if self._has_mixed_mesh_grads(model):
+            return self._mixed_mesh_grad_norm(model, self.args.max_grad_norm)
+        return self.accelerator.clip_grad_norm_(self._cached_clip_params(model), self.args.max_grad_norm)
 
     def _has_mixed_mesh_grads(self, model) -> bool:
         """Always ``False``: HF would send mixed DTensor/plain gradients to its own per-mesh norm, bypassing the

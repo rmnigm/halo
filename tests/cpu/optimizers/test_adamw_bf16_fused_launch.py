@@ -585,5 +585,132 @@ def test_fused_first_step_matches_the_eager_step_interpreted():
     assert probe_findings(_FUSED_VS_EAGER_PROBE, _FIRST_STEP_MARKER) == []
 
 
+def test_static_launch_table_cache_hits_on_stable_ptrs_and_updates_seeds_and_hparams(monkeypatch, capability):
+    """When tensor pointers and sizes are stable across steps, ``_launch_tables`` is skipped on step 2+ while seeds
+    and step-dependent hparams (lr / bias corrections) are still updated accurately; moving a grad invalidates it."""
+    capability((12, 0))
+    monkeypatch.setattr(torch.Tensor, "pin_memory", lambda self: self)
+    table_builds = 0
+    orig_tables = adamw_bf16._launch_tables
+
+    def spy_tables(updates):
+        nonlocal table_builds
+        table_builds += 1
+        return orig_tables(updates)
+
+    seen: list[tuple[list[int], torch.Tensor]] = []
+    monkeypatch.setattr(adamw_bf16, "_launch_tables", spy_tables)
+    monkeypatch.setattr(
+        adamw_bf16,
+        "_launch_fused",
+        lambda updates, index, hparams, _np, _sc, _sk, _ts: seen.append(
+            (index[_ROW_SEED.value].tolist(), hparams.clone())
+        ),
+    )
+
+    params = [_CudaParameter(torch.zeros(32, dtype=torch.bfloat16)) for _ in range(4)]
+    grads = [torch.ones(32, dtype=torch.bfloat16) for _ in range(4)]
+    for p, g in zip(params, grads, strict=True):
+        p.grad = g
+    opt = AdamWBF16([(f"w{i}", p) for i, p in enumerate(params)], lr=1e-2)
+
+    # Step 1: cold miss -> builds table once.
+    opt.step()
+    assert table_builds == 1
+
+    # Step 2: identical pointers, different LR -> cache HIT (no _launch_tables call), fresh seeds + hparams!
+    opt.param_groups[0]["lr"] = 5e-3
+    opt.step()
+    assert table_builds == 1
+    assert len(seen) == 2
+    assert seen[0][0] != seen[1][0], "cached launch failed to update SR seeds across steps"
+    assert not torch.equal(seen[0][1], seen[1][1]), "cached launch failed to update hparams across steps"
+    expected_seeds_step2 = [sr_seed_pair(_SR_KEY, 2, sr_param_index(f"w{i}"))[0] for i in range(4)]
+    assert seen[1][0] == expected_seeds_step2
+
+    # Step 3: reallocate one grad -> cache MISS -> rebuilds table.
+    params[0].grad = torch.ones(32, dtype=torch.bfloat16)
+    opt.step()
+    assert table_builds == 2
+
+
+def test_launch_signature_rejects_any_noncontiguous_or_mismatched_tensor(monkeypatch, capability):
+    """Non-contiguous or size-mismatched p/grad/exp_avg/exp_avg_sq falls through to ``_launch_tables``'s error."""
+    capability((12, 0))
+    monkeypatch.setattr(torch.Tensor, "pin_memory", lambda self: self)
+    p = torch.zeros((4, 8), dtype=torch.bfloat16)
+    good = _update(p, 1)
+    assert adamw_bf16._launch_signature([good]) is not None
+
+    bad_t = torch.zeros((8, 4), dtype=torch.bfloat16).t()
+    bad_n = torch.zeros(31, dtype=torch.bfloat16)
+    for role in range(4):
+        for bad in (bad_t, bad_n):
+            tensors = list(good.tensors)
+            tensors[role] = bad
+            bad_upd = _FusedUpdate(p, tuple(tensors), good.hparams, 2, good.divisible)
+            assert adamw_bf16._launch_signature([bad_upd]) is None
+            with pytest.raises(ValueError, match="contiguous, element-aligned local shards"):
+                adamw_bf16._fused_adam_bf16_step_cached([bad_upd], None, None, {}, ("k", 0))
+
+
+def test_cached_step_updates_heterogeneous_hparams_in_place_and_isolates_cuda_streams(monkeypatch, capability):
+    """Heterogeneous hparams cache hit updates ``hparams_dev`` directly without rebuilding tables, and distinct CUDA
+    streams get distinct cache entries."""
+    capability((12, 0))
+    monkeypatch.setattr(torch.Tensor, "pin_memory", lambda self: self)
+    table_builds = 0
+    orig_tables = adamw_bf16._launch_tables
+
+    def spy_tables(updates):
+        nonlocal table_builds
+        table_builds += 1
+        return orig_tables(updates)
+
+    seen_hparams: list[torch.Tensor] = []
+    monkeypatch.setattr(adamw_bf16, "_launch_tables", spy_tables)
+    monkeypatch.setattr(
+        adamw_bf16,
+        "_launch_fused",
+        lambda _u, _idx, hp, _np, _sc, _sk, _ts: seen_hparams.append(hp.clone()),
+    )
+
+    u1_s1 = _update(torch.zeros(32, dtype=torch.bfloat16), 1, hparams=(0.9, 0.999, 0.5, 0.25, 1e-8, 1.0, 0.1, 0.001))
+    u2_s1 = _update(torch.zeros(32, dtype=torch.bfloat16), 2, hparams=(0.8, 0.99, 0.125, 0.75, 1e-6, 0.9, 0.2, 0.01))
+    cache: dict = {}
+    adamw_bf16._fused_adam_bf16_step_cached([u1_s1, u2_s1], None, None, cache, ("k", 0))
+    assert table_builds == 1
+
+    u1_s2 = _FusedUpdate(
+        u1_s1.param, u1_s1.tensors, (0.9, 0.999, 0.25, 0.5, 1e-8, 0.99, 0.1, 0.001), 3, u1_s1.divisible
+    )
+    u2_s2 = _FusedUpdate(
+        u2_s1.param, u2_s1.tensors, (0.8, 0.99, 0.0625, 0.8, 1e-6, 0.95, 0.2, 0.01), 4, u2_s1.divisible
+    )
+    adamw_bf16._fused_adam_bf16_step_cached([u1_s2, u2_s2], None, None, cache, ("k", 0))
+    assert table_builds == 1
+    assert torch.equal(seen_hparams[1][:, 0], torch.tensor(u1_s2.hparams, dtype=torch.float32))
+    assert torch.equal(seen_hparams[1][:, 1], torch.tensor(u2_s2.hparams, dtype=torch.float32))
+
+    # Stream key isolation when device.type == "cuda".
+    class _FakeTensor(torch.Tensor):
+        @property
+        def device(self):
+            return torch.device("cuda", 0)
+
+    current_stream_id = 101
+    monkeypatch.setattr(torch.Tensor, "to", lambda self, *args, **kwargs: self)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _d: types.SimpleNamespace(cuda_stream=current_stream_id))
+    fake_tensors = tuple(t.as_subclass(_FakeTensor) for t in u1_s1.tensors)
+    fu = _FusedUpdate(fake_tensors[0], fake_tensors, u1_s1.hparams, 10, u1_s1.divisible)
+    stream_cache: dict = {}
+    adamw_bf16._fused_adam_bf16_step_cached([fu], None, None, stream_cache, ("k", 0))
+    assert (("k", 0), 101) in stream_cache
+    current_stream_id = 202
+    adamw_bf16._fused_adam_bf16_step_cached([fu], None, None, stream_cache, ("k", 0))
+    assert (("k", 0), 202) in stream_cache
+    assert table_builds == 3
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

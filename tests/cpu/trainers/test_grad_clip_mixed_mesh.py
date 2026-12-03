@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 import transformers.trainer
+from accelerate import DistributedType
 from transformers import Trainer
 
 from halo.trainers.parallelism.grad_clipping import GradientClippingMixin
@@ -72,6 +73,38 @@ def test_premise_hf_alone_takes_its_own_branch_on_mixed_grads(mixed_grads):
     me._clip_grad_norm(me.model)
 
     assert me.accelerator.clip_calls == []
+
+
+@pytest.mark.parametrize(
+    ("dist_type", "accelerate_fsdp"),
+    [
+        (DistributedType.FSDP, False),
+        (DistributedType.DEEPSPEED, False),
+        (DistributedType.XLA, False),
+        (DistributedType.MULTI_GPU, True),
+    ],
+    ids=["fsdp", "deepspeed", "xla", "accelerate_manages_fsdp"],
+)
+def test_clip_grad_norm_delegates_to_super_under_framework_managed_distributed_types(dist_type, accelerate_fsdp):
+    delegated = []
+
+    class _RecordingBase:
+        def _clip_grad_norm(self, model):
+            delegated.append(model)
+            return torch.tensor(3.0)
+
+    class _ComposedDelegate(GradientClippingMixin, _RecordingBase):
+        pass
+
+    me = _trainer(_ComposedDelegate)
+    me.accelerator.distributed_type = dist_type
+    me._accelerate_manages_fsdp = accelerate_fsdp
+
+    result = me._clip_grad_norm(me.model)
+
+    assert delegated == [me.model]
+    assert me.accelerator.clip_calls == []
+    assert float(result) == 3.0
 
 
 if __name__ == "__main__":

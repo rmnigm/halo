@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Sequence
 
 import torch
 from transformers import TrainerCallback
@@ -17,10 +18,10 @@ from halo.callbacks.gradient_checkpointing_plan import (
 from halo.env import selective_gc_budget_fraction
 from halo.models.gradient_checkpointing import in_backward_pass
 from halo.models.gradient_checkpointing_plan import (
+    StepMemory,
     apply_checkpointed_layer_indices,
     plan_budget_bytes_for_fraction,
     plan_layers,
-    resolve_checkpointed_layer_count,
     scale_step_memory_for_max_tokens,
     select_checkpointed_layer_indices,
 )
@@ -30,6 +31,42 @@ from halo.runtime.consensus import rank_max, rank_min, reject_divergent_settings
 from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
+
+
+def _predict_selective_peak(step: StepMemory, num_layers: int, checkpointed: set[int]) -> int:
+    """Peak allocated bytes when ``checkpointed`` layer indices remain checkpointed. When the final layer
+    ``num_layers - 1`` is uncheckpointed, it runs backward first without recomputing and frees its saved activations
+    before any earlier layer recomputes, so at most ``uncheckpointed - 1`` earlier layers coexist in backward."""
+    checkpointed_count = len(checkpointed)
+    if checkpointed_count == num_layers:
+        return max(step.head_phase_peak, step.backward_peak, step.peak)
+    per_layer_extra = max(0, step.layer_recompute_bytes - step.layer_input_bytes)
+    uncheckpointed = num_layers - checkpointed_count
+    head_phase = step.head_phase_peak + uncheckpointed * per_layer_extra
+    if checkpointed_count == 0:
+        backward = step.backward_peak + uncheckpointed * per_layer_extra - step.layer_recompute_bytes
+    elif (num_layers - 1) not in checkpointed:
+        backward = step.backward_peak + max(0, uncheckpointed - 1) * per_layer_extra
+    else:
+        backward = step.backward_peak + uncheckpointed * per_layer_extra
+    return max(head_phase, backward, step.peak)
+
+
+def _resolve_selective_checkpointed_layers(
+    step: StepMemory,
+    num_layers: int,
+    budget_bytes: int,
+    layer_types: Sequence[str] | None,
+) -> tuple[set[int], int]:
+    """Smallest checkpointed layer subset (prioritizing ``full_attention`` uncheckpointed) whose predicted peak fits
+    ``budget_bytes``, with that prediction; falls back to full checkpointing when none fits."""
+    for count in range(num_layers):
+        checkpointed = select_checkpointed_layer_indices(num_layers, count, layer_types)
+        predicted = _predict_selective_peak(step, num_layers, checkpointed)
+        if predicted <= budget_bytes:
+            return checkpointed, predicted
+    full = set(range(num_layers))
+    return full, _predict_selective_peak(step, num_layers, full)
 
 
 class _TokenAwareStepMemoryProbe(StepMemoryProbe):
@@ -53,8 +90,9 @@ class _TokenAwareStepMemoryProbe(StepMemoryProbe):
 
 
 class SelectiveCheckpointingCallback(TrainerCallback):
-    """Measure step :data:`MEASURE_STEP` fully checkpointed, scale unpacked activation readings to ``max_tokens``,
-    and relax per-layer checkpointing from step 3 on while keeping ``full_attention`` layers uncheckpointed first."""
+    """Measure step :data:`MEASURE_STEP` fully checkpointed, scale activation readings up to ``max_tokens`` when
+    measured tokens are fewer, and relax per-layer checkpointing from step 3 on while keeping ``full_attention``
+    layers uncheckpointed first."""
 
     def __init__(
         self,
@@ -110,7 +148,7 @@ class SelectiveCheckpointingCallback(TrainerCallback):
                 num_layers=num_layers,
                 baseline_bytes=probe.baseline_bytes,
             )
-            if not self.packed_rows and self.max_tokens > 0
+            if self.max_tokens and probe.max_measured_tokens and self.max_tokens > probe.max_measured_tokens
             else reading
         )
         world = step_memory_across_ranks(local)
@@ -121,12 +159,11 @@ class SelectiveCheckpointingCallback(TrainerCallback):
             )[0]
         fraction = selective_gc_budget_fraction() if self.budget_fraction is None else self.budget_fraction
         budget = plan_budget_bytes_for_fraction(world, total_device_bytes, fraction)
-        checkpointed_count, predicted = resolve_checkpointed_layer_count(world, num_layers, budget)
 
         base = base_transformers_model(model)
         cfg = getattr(base, "config", None)
         layer_types = getattr(text_config(cfg), "layer_types", None) if cfg is not None else None
-        checkpointed = select_checkpointed_layer_indices(num_layers, checkpointed_count, layer_types)
+        checkpointed, predicted = _resolve_selective_checkpointed_layers(world, num_layers, budget, layer_types)
         reject_divergent_settings(
             {"checkpointed_layers": sorted(checkpointed)},
             "The selective gradient-checkpointing plan",

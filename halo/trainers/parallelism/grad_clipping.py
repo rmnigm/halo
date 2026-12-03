@@ -122,6 +122,18 @@ class GradientClippingMixin:
 
         self.accelerator.clip_grad_norm_ = qlora_clip_grad_norm_
 
+    def _install_dense_clip(self) -> None:
+        """Install deferred-scale L2 clipping for single-GPU dense runs so ``AdamWBF16`` folds the clip scale into
+        its fused step instead of launching a separate ``_foreach_mul_`` pass over every parameter's gradients."""
+
+        def sync(_params: list) -> None:
+            if getattr(self.accelerator, "scaler", None) is not None and hasattr(
+                self.accelerator, "unscale_gradients"
+            ):
+                self.accelerator.unscale_gradients()
+
+        self.accelerator.clip_grad_norm_ = self._global_norm_clip("Dense", sync, defer_to_optimizer=True)
+
     def _global_norm_clip(self, path: str, sync: Callable[[list], None], *, defer_to_optimizer: bool):
         """A ``clip_grad_norm_`` that runs ``sync``, then clips to the global L2 norm; with ``defer_to_optimizer`` the
         coefficient goes to :meth:`_grad_scale_deferring_optimizer` instead of a pass over the grads."""

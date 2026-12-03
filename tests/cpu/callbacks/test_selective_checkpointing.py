@@ -12,7 +12,11 @@ from transformers.modeling_layers import GradientCheckpointingLayer
 
 from halo.callbacks.factory import build_run_callbacks
 from halo.callbacks.gradient_checkpointing_plan import MemoryReader
-from halo.callbacks.selective_checkpointing import SelectiveCheckpointingCallback
+from halo.callbacks.selective_checkpointing import (
+    SelectiveCheckpointingCallback,
+    _predict_selective_peak,
+    _resolve_selective_checkpointed_layers,
+)
 from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
 from halo.models.gradient_checkpointing_plan import (
     StepMemory,
@@ -27,9 +31,7 @@ from halo.models.gradient_checkpointing_plan import (
 from tests.common.parallelism import make_parallelism_config
 
 _NO_PARALLELISM = make_parallelism_config(world_size=1, gpus_per_node=1)
-_MUSE_LAYER_TYPES = tuple(
-    "full_attention" if (52 - 1 - i) % 4 == 0 else "sliding_attention" for i in range(52)
-)
+_MUSE_LAYER_TYPES = tuple("full_attention" if (52 - 1 - i) % 4 == 0 else "sliding_attention" for i in range(52))
 
 
 def _step_memory(**overrides) -> StepMemory:
@@ -295,6 +297,160 @@ def test_factory_selective_gc_eligibility_guards(monkeypatch):
             _args(), _training_config(), model, _NO_PARALLELISM, balancing_mode="none", trainer_cls=_PlainTrainer
         )
         assert not any(isinstance(cb, SelectiveCheckpointingCallback) for cb in cbs)
+
+
+def test_selective_peak_avoids_double_counting_last_uncheckpointed_layer_in_backward():
+    """Reproduces 16k fused-head readings: uncheckpointing layer 51 adds zero backward recompute overlap, so 50/52
+    layers (2/13 full_attention uncheckpointed) fit within the 78.91 GiB budget instead of stopping at 51/52."""
+    gib = 2**30
+    step = StepMemory(
+        peak=int(71.23 * gib),
+        head_phase_peak=int(66.0 * gib),
+        backward_peak=int(71.23 * gib),
+        layer_recompute_bytes=int(5.198 * gib),
+        layer_input_bytes=int(0.203 * gib),
+        reserved_peak=int(72.16 * gib),
+        non_torch_bytes=0,
+    )
+    budget = int(78.91 * gib)
+
+    # Uncheckpointing only layer 51 does not exceed the fully checkpointed backward peak.
+    only_last_unckpt = _predict_selective_peak(step, 52, set(range(51)))
+    assert only_last_unckpt == step.backward_peak
+
+    chosen, predicted = _resolve_selective_checkpointed_layers(step, 52, budget, _MUSE_LAYER_TYPES)
+    assert len(chosen) == 50
+    assert {i for i in range(52) if i not in chosen} == {47, 51}
+    assert predicted <= budget
+
+    # When the final layer stays checkpointed (sliding_attention at index 51), backward still pays all uncheckpointed
+    # layers on top of layer 51's recompute.
+    sliding_last = ("full_attention", "sliding_attention", "full_attention", "sliding_attention")
+    chosen_sl = select_checkpointed_layer_indices(4, 3, sliding_last)
+    assert 3 in chosen_sl
+    assert (
+        _predict_selective_peak(
+            _step_memory(
+                peak=1000, head_phase_peak=800, backward_peak=1000, layer_recompute_bytes=110, layer_input_bytes=10
+            ),
+            4,
+            chosen_sl,
+        )
+        == 1100
+    )
+
+    # A large head surge (non-fused logits) still accounts for every uncheckpointed layer in head_phase.
+    head_heavy = _step_memory(
+        peak=1500, head_phase_peak=1500, backward_peak=1000, layer_recompute_bytes=110, layer_input_bytes=10
+    )
+    assert _predict_selective_peak(head_heavy, 4, {0, 1, 2}) == 1600
+
+
+def test_selective_checkpointing_callback_frees_two_layers_under_backward_dominated_budget():
+    """End-to-end callback check: when backward_peak > head_phase_peak and layer_recompute_bytes fits one extra
+    uncheckpointed layer once the final layer's recompute overlap is deducted, step 2 uncheckpoints both full_attention
+    layers {3, 7} instead of stalling at {7}."""
+    model = _tiny_qwen3(layers=8)
+    reader = MemoryReader(
+        allocated=lambda: 80_000,
+        peak=lambda: 100_000,
+        reserved_peak=lambda: 100_000,
+        reset_peak=lambda: None,
+        non_torch=lambda: 0,
+    )
+    # head_phase_peak=85_000, backward_peak=100_000, recompute=10_000, input=1_000 -> extra=9_000/layer.
+    # Budget=110_000: old predict_peak_for_count(count=6) = 118_000 (> 110_000, stuck at 7/8),
+    # whereas _predict_selective_peak(count=6, unckpt={3,7}) = max(85_000 + 18_000, 100_000 + 9_000) = 109_000.
+    cb = SelectiveCheckpointingCallback(
+        max_tokens=16,
+        packed_rows=False,
+        budget_fraction=1.0,
+        total_device_bytes=110_000,
+        reader=reader,
+    )
+    fake_step = StepMemory(
+        peak=100_000,
+        head_phase_peak=85_000,
+        backward_peak=100_000,
+        layer_recompute_bytes=10_000,
+        layer_input_bytes=1_000,
+        reserved_peak=100_000,
+        non_torch_bytes=0,
+    )
+    cb._steps_begun = 2
+    cb._probe = SimpleNamespace(
+        max_measured_tokens=16,
+        baseline_bytes=80_000,
+        close=lambda: fake_step,
+    )
+    cb.on_step_end(None, SimpleNamespace(global_step=2), None, model=model)
+
+    assert cb.checkpointed_indices == {0, 1, 2, 4, 5, 6}
+    assert [layer.gradient_checkpointing for layer in plan_layers(model)] == [
+        i in {0, 1, 2, 4, 5, 6} for i in range(8)
+    ]
+
+
+def test_selective_checkpointing_scales_packed_rows_when_measured_below_max_tokens():
+    """Under padding-free or partially filled packed bins, step 2 can hold fewer tokens than ``max_tokens``;
+    scaling still applies so step 3+ does not OOM."""
+    model = _tiny_qwen3(layers=8)
+    reader = MemoryReader(
+        allocated=lambda: 80_000,
+        peak=lambda: 100_000,
+        reserved_peak=lambda: 100_000,
+        reset_peak=lambda: None,
+        non_torch=lambda: 0,
+    )
+    # Measured at 2048 tokens with max_tokens=4096 (2x scale):
+    # - Unscaled: recompute=10_000, input=1_000, extra=9_000/layer -> 0 checkpointed layers fits 170_000?
+    #   Wait: unscaled k=0 gives max(85k + 8*9k = 157k, 100k + 8*9k - 10k = 162k) <= 170_000 (0 layers checkpointed).
+    # - Scaled 2x: recompute=20_000, input=2_000, extra=18_000/layer, checkpoint_inputs_delta=8*1_000=8_000,
+    #   recompute_delta=10_000, head_surge_delta=5_000 (85k - 80k - 8k -> clamped 0, so head_phase_peak=93k,
+    #   backward_peak=118k). With budget=170_000, uncheckpointing all 8 would predict 118k + 8*18k - 20k = 242k > 170k,
+    #   so scaling forces checkpointed layers >= 5 instead of 0!
+    fake_step = StepMemory(
+        peak=100_000,
+        head_phase_peak=85_000,
+        backward_peak=100_000,
+        layer_recompute_bytes=10_000,
+        layer_input_bytes=1_000,
+        reserved_peak=100_000,
+        non_torch_bytes=0,
+    )
+
+    cb_packed_under = SelectiveCheckpointingCallback(
+        max_tokens=4096,
+        packed_rows=True,
+        budget_fraction=1.0,
+        total_device_bytes=170_000,
+        reader=reader,
+    )
+    cb_packed_under._steps_begun = 2
+    cb_packed_under._probe = SimpleNamespace(
+        max_measured_tokens=2048,
+        baseline_bytes=80_000,
+        close=lambda: fake_step,
+    )
+    cb_packed_under.on_step_end(None, SimpleNamespace(global_step=2), None, model=model)
+    assert len(cb_packed_under.checkpointed_indices) > 0
+
+    # Constant-length packed run (measured == max_tokens) is an exact no-op and uses unscaled readings.
+    cb_packed_full = SelectiveCheckpointingCallback(
+        max_tokens=4096,
+        packed_rows=True,
+        budget_fraction=1.0,
+        total_device_bytes=170_000,
+        reader=reader,
+    )
+    cb_packed_full._steps_begun = 2
+    cb_packed_full._probe = SimpleNamespace(
+        max_measured_tokens=4096,
+        baseline_bytes=80_000,
+        close=lambda: fake_step,
+    )
+    cb_packed_full.on_step_end(None, SimpleNamespace(global_step=2), None, model=model)
+    assert cb_packed_full.checkpointed_indices == set()
 
 
 if __name__ == "__main__":

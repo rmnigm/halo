@@ -57,6 +57,14 @@ def _work_dtype(dtype: torch.dtype) -> torch.dtype:
 def _as_2d(tensor: torch.Tensor) -> torch.Tensor:
     if tensor.ndim == 2 and tensor.stride(1) == 1:
         return tensor
+    if tensor.ndim == 0:
+        return tensor.reshape(1, 1)
+    if tensor.stride(-1) == 1:
+        # Zero-copy 2D view when outer dimensions are compact (e.g. a slice of a packed projection).
+        try:
+            return tensor.view(-1, tensor.shape[-1])
+        except RuntimeError:
+            pass
     return tensor.contiguous().reshape(-1, tensor.shape[-1])
 
 
@@ -1281,14 +1289,23 @@ class _QKNormRope(torch.autograd.Function):
         sin: torch.Tensor | None,
         eps: float,
         qk_scale_factor: float,
+        head_first: bool,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         B, S, H_q, D = q.shape
         H_k = k.shape[2]
         has_rope = cos is not None
         q = _require_last_dim_contiguous(q)
         k = _require_last_dim_contiguous(k)
-        out_q = torch.empty((B, H_q, S, D), device=q.device, dtype=q.dtype)
-        out_k = torch.empty((B, H_k, S, D), device=k.device, dtype=k.dtype)
+        if head_first:
+            out_q = torch.empty((B, H_q, S, D), device=q.device, dtype=q.dtype)
+            out_k = torch.empty((B, H_k, S, D), device=k.device, dtype=k.dtype)
+            oq_sb, oq_sh, oq_ss = out_q.stride(0), out_q.stride(1), out_q.stride(2)
+            ok_sb, ok_sh, ok_ss = out_k.stride(0), out_k.stride(1), out_k.stride(2)
+        else:
+            out_q = torch.empty((B, S, H_q, D), device=q.device, dtype=q.dtype)
+            out_k = torch.empty((B, S, H_k, D), device=k.device, dtype=k.dtype)
+            oq_sb, oq_sh, oq_ss = out_q.stride(0), out_q.stride(2), out_q.stride(1)
+            ok_sb, ok_sh, ok_ss = out_k.stride(0), out_k.stride(2), out_k.stride(1)
         rstd = torch.empty((B * S, H_q + H_k), device=q.device, dtype=torch.float32)
 
         if B * S > 0 and (H_q + H_k) > 0 and D > 0:
@@ -1317,12 +1334,12 @@ class _QKNormRope(torch.autograd.Function):
                 k.stride(0),
                 k.stride(1),
                 k.stride(2),
-                out_q.stride(0),
-                out_q.stride(1),
-                out_q.stride(2),
-                out_k.stride(0),
-                out_k.stride(1),
-                out_k.stride(2),
+                oq_sb,
+                oq_sh,
+                oq_ss,
+                ok_sb,
+                ok_sh,
+                ok_ss,
                 stride_cos_b,
                 stride_cos_s,
                 stride_sin_b,
@@ -1345,6 +1362,7 @@ class _QKNormRope(torch.autograd.Function):
                 ctx.save_for_backward(q, k, rstd)
 
         ctx.has_rope = has_rope
+        ctx.head_first = head_first
         ctx.qk_scale_factor = float(qk_scale_factor)
         return out_q, out_k
 
@@ -1352,6 +1370,7 @@ class _QKNormRope(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, grad_q: torch.Tensor | None, grad_k: torch.Tensor | None):
         has_rope = ctx.has_rope
+        head_first = ctx.head_first
         if has_rope:
             q, k, cos, sin, rstd = ctx.saved_tensors
         else:
@@ -1363,7 +1382,7 @@ class _QKNormRope(torch.autograd.Function):
         need_dcos = has_rope and ctx.needs_input_grad[2]
         need_dsin = has_rope and ctx.needs_input_grad[3]
         if not (need_dq or need_dk or need_dcos or need_dsin):
-            return None, None, None, None, None, None
+            return None, None, None, None, None, None, None
 
         B, S, H_q, D = q.shape
         H_k = k.shape[2]
@@ -1372,18 +1391,26 @@ class _QKNormRope(torch.autograd.Function):
             dk = torch.empty_like(k) if need_dk else None
             dcos = torch.zeros_like(cos) if need_dcos else None
             dsin = torch.zeros_like(sin) if need_dsin else None
-            return dq, dk, dcos, dsin, None, None
+            return dq, dk, dcos, dsin, None, None, None
 
+        out_q_shape = (B, H_q, S, D) if head_first else (B, S, H_q, D)
+        out_k_shape = (B, H_k, S, D) if head_first else (B, S, H_k, D)
         doq = (
             _require_last_dim_contiguous(grad_q)
             if grad_q is not None
-            else torch.zeros((B, H_q, S, D), device=q.device, dtype=q.dtype)
+            else torch.zeros(out_q_shape, device=q.device, dtype=q.dtype)
         )
         dok = (
             _require_last_dim_contiguous(grad_k)
             if grad_k is not None
-            else torch.zeros((B, H_k, S, D), device=k.device, dtype=k.dtype)
+            else torch.zeros(out_k_shape, device=k.device, dtype=k.dtype)
         )
+        if head_first:
+            doq_sb, doq_sh, doq_ss = doq.stride(0), doq.stride(1), doq.stride(2)
+            dok_sb, dok_sh, dok_ss = dok.stride(0), dok.stride(1), dok.stride(2)
+        else:
+            doq_sb, doq_sh, doq_ss = doq.stride(0), doq.stride(2), doq.stride(1)
+            dok_sb, dok_sh, dok_ss = dok.stride(0), dok.stride(2), dok.stride(1)
 
         dq = torch.empty((B, S, H_q, D), device=q.device, dtype=q.dtype)
         dk = torch.empty((B, S, H_k, D), device=k.device, dtype=k.dtype)
@@ -1415,12 +1442,12 @@ class _QKNormRope(torch.autograd.Function):
                 k.stride(0),
                 k.stride(1),
                 k.stride(2),
-                doq.stride(0),
-                doq.stride(1),
-                doq.stride(2),
-                dok.stride(0),
-                dok.stride(1),
-                dok.stride(2),
+                doq_sb,
+                doq_sh,
+                doq_ss,
+                dok_sb,
+                dok_sh,
+                dok_ss,
                 dq.stride(0),
                 dq.stride(1),
                 dq.stride(2),
@@ -1443,8 +1470,8 @@ class _QKNormRope(torch.autograd.Function):
             rstd_4d = rstd.view(B, S, H_q + H_k, 1)
             uq = q.float() * rstd_4d[:, :, :H_q] * ctx.qk_scale_factor
             uk = k.float() * rstd_4d[:, :, H_q:]
-            doq_bshd = doq.transpose(1, 2).float()
-            dok_bshd = dok.transpose(1, 2).float()
+            doq_bshd = (doq.transpose(1, 2) if head_first else doq).float()
+            dok_bshd = (dok.transpose(1, 2) if head_first else dok).float()
             if need_dcos:
                 dcos_f = (doq_bshd * uq).sum(dim=2) + (dok_bshd * uk).sum(dim=2)
                 if cos.shape[0] == 1:
@@ -1456,7 +1483,7 @@ class _QKNormRope(torch.autograd.Function):
                     dsin_f = dsin_f.sum(dim=0, keepdim=True)
                 dsin = dsin_f.to(sin.dtype)
 
-        return (dq if need_dq else None), (dk if need_dk else None), dcos, dsin, None, None
+        return (dq if need_dq else None), (dk if need_dk else None), dcos, dsin, None, None, None
 
 
 def _qk_norm_rope_eager(
@@ -1466,6 +1493,8 @@ def _qk_norm_rope_eager(
     sin: torch.Tensor | None,
     eps: float,
     qk_scale_factor: float,
+    *,
+    head_first: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     dtype = q.dtype
     wdtype = _work_dtype(dtype)
@@ -1478,7 +1507,9 @@ def _qk_norm_rope_eager(
         sf = sin.to(wdtype).unsqueeze(2)
         uq = uq * cf + _rotate_half(uq) * sf
         uk = uk * cf + _rotate_half(uk) * sf
-    return uq.transpose(1, 2).to(dtype).contiguous(), uk.transpose(1, 2).to(dtype).contiguous()
+    if head_first:
+        return uq.transpose(1, 2).to(dtype).contiguous(), uk.transpose(1, 2).to(dtype).contiguous()
+    return uq.to(dtype).contiguous(), uk.to(dtype).contiguous()
 
 
 def qk_norm_rope(
@@ -1488,16 +1519,18 @@ def qk_norm_rope(
     sin: torch.Tensor | None,
     eps: float,
     qk_scale_factor: float,
+    *,
+    head_first: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Fused weightless RMSNorm on ``q [B, S, H_q, D]`` and ``k [B, S, H_k, D]``, ``q`` scaled by
     ``qk_scale_factor``, optional ``rotate_half`` RoPE when ``cos``/``sin`` are provided, stored directly in
-    ``[B, H_q, S, D]`` and ``[B, H_k, S, D]`` layout."""
+    ``[B, H, S, D]`` (``head_first=True``) or ``[B, S, H, D]`` (``head_first=False``) layout."""
     _validate_qk_norm_rope(q, k, cos, sin)
     # Single-block head register path covers all standard head dims up to 2048.
     tensors = (q, k, cos, sin) if cos is not None and sin is not None else (q, k)
     if _can_run_triton(*tensors) and q.shape[3] <= 2048:
-        return _QKNormRope.apply(q, k, cos, sin, float(eps), float(qk_scale_factor))
-    return _qk_norm_rope_eager(q, k, cos, sin, float(eps), float(qk_scale_factor))
+        return _QKNormRope.apply(q, k, cos, sin, float(eps), float(qk_scale_factor), bool(head_first))
+    return _qk_norm_rope_eager(q, k, cos, sin, float(eps), float(qk_scale_factor), head_first=bool(head_first))
 
 
 # --------------------------------------------------------------------------------------------------------------------
@@ -1505,81 +1538,128 @@ def qk_norm_rope(
 # --------------------------------------------------------------------------------------------------------------------
 
 
-@_triton_jit(do_not_specialize=["n_elements"])
-def _sigmoid_mul_fwd_kernel(a_ptr, g_ptr, out_ptr, n_elements, BLOCK: tl.constexpr):
-    offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < n_elements
-    a = tl.load(a_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    g = tl.load(g_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+@_triton_jit(do_not_specialize=["n_cols", "col_tiles", "stride_a", "stride_g", "stride_out"])
+def _sigmoid_mul_fwd_kernel(
+    a_ptr,
+    g_ptr,
+    out_ptr,
+    n_cols,
+    col_tiles,
+    stride_a,
+    stride_g,
+    stride_out,
+    BLOCK: tl.constexpr,
+):
+    pid = tl.program_id(0).to(tl.int64)
+    row = pid // col_tiles
+    col_tile = pid % col_tiles
+    cols = col_tile * BLOCK + tl.arange(0, BLOCK)
+    mask = cols < n_cols
+    a = tl.load(a_ptr + row * stride_a + cols, mask=mask, other=0.0).to(tl.float32)
+    g = tl.load(g_ptr + row * stride_g + cols, mask=mask, other=0.0).to(tl.float32)
     out = a * tl.sigmoid(g)
-    tl.store(out_ptr + offs, out.to(out_ptr.dtype.element_ty), mask=mask)
+    tl.store(out_ptr + row * stride_out + cols, out.to(out_ptr.dtype.element_ty), mask=mask)
 
 
-@_triton_jit(do_not_specialize=["n_elements"])
+@_triton_jit(
+    do_not_specialize=["n_cols", "col_tiles", "stride_dout", "stride_a", "stride_g", "stride_da", "stride_dg"]
+)
 def _sigmoid_mul_bwd_kernel(
     dout_ptr,
     a_ptr,
     g_ptr,
     da_ptr,
     dg_ptr,
-    n_elements,
+    n_cols,
+    col_tiles,
+    stride_dout,
+    stride_a,
+    stride_g,
+    stride_da,
+    stride_dg,
     BLOCK: tl.constexpr,
     COMPUTE_DA: tl.constexpr,
     COMPUTE_DG: tl.constexpr,
 ):
-    offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
-    mask = offs < n_elements
-    dout = tl.load(dout_ptr + offs, mask=mask, other=0.0).to(tl.float32)
-    g = tl.load(g_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+    pid = tl.program_id(0).to(tl.int64)
+    row = pid // col_tiles
+    col_tile = pid % col_tiles
+    cols = col_tile * BLOCK + tl.arange(0, BLOCK)
+    mask = cols < n_cols
+    dout = tl.load(dout_ptr + row * stride_dout + cols, mask=mask, other=0.0).to(tl.float32)
+    g = tl.load(g_ptr + row * stride_g + cols, mask=mask, other=0.0).to(tl.float32)
     s = tl.sigmoid(g)
     if COMPUTE_DA:
         da = dout * s
-        tl.store(da_ptr + offs, da.to(da_ptr.dtype.element_ty), mask=mask)
+        tl.store(da_ptr + row * stride_da + cols, da.to(da_ptr.dtype.element_ty), mask=mask)
     if COMPUTE_DG:
-        a = tl.load(a_ptr + offs, mask=mask, other=0.0).to(tl.float32)
+        a = tl.load(a_ptr + row * stride_a + cols, mask=mask, other=0.0).to(tl.float32)
         dg = dout * a * s * (1.0 - s)
-        tl.store(dg_ptr + offs, dg.to(dg_ptr.dtype.element_ty), mask=mask)
+        tl.store(dg_ptr + row * stride_dg + cols, dg.to(dg_ptr.dtype.element_ty), mask=mask)
 
 
 class _SigmoidMul(torch.autograd.Function):
     @staticmethod
     def forward(ctx, attn_output: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
-        a = attn_output.contiguous()
-        g = gate.contiguous()
-        n_elements = a.numel()
-        out = torch.empty_like(a)
-        if n_elements > 0:
-            grid = (triton.cdiv(n_elements, _SIGMOID_BLOCK),)
-            _sigmoid_mul_fwd_kernel[grid](a, g, out, n_elements, BLOCK=_SIGMOID_BLOCK, num_warps=4)
-        ctx.save_for_backward(a, g)
-        return out
+        shape = attn_output.shape
+        a_2d = _as_2d(attn_output)
+        g_2d = _as_2d(gate)
+        n_rows, n_cols = a_2d.shape
+        out_2d = torch.empty((n_rows, n_cols), device=a_2d.device, dtype=a_2d.dtype)
+        if n_rows > 0 and n_cols > 0:
+            col_tiles = triton.cdiv(n_cols, _SIGMOID_BLOCK)
+            _sigmoid_mul_fwd_kernel[(n_rows * col_tiles,)](
+                a_2d,
+                g_2d,
+                out_2d,
+                n_cols,
+                col_tiles,
+                a_2d.stride(0),
+                g_2d.stride(0),
+                out_2d.stride(0),
+                BLOCK=_SIGMOID_BLOCK,
+                num_warps=4,
+            )
+        ctx.save_for_backward(a_2d, g_2d)
+        ctx.shape = shape
+        return out_2d.view(shape)
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_out: torch.Tensor):
-        a, g = ctx.saved_tensors
+        a_2d, g_2d = ctx.saved_tensors
         need_da = ctx.needs_input_grad[0]
         need_dg = ctx.needs_input_grad[1]
         if not need_da and not need_dg:
             return None, None
-        n_elements = a.numel()
-        da = torch.empty_like(a) if need_da else None
-        dg = torch.empty_like(g) if need_dg else None
-        if n_elements > 0:
-            dout = grad_out.contiguous()
-            grid = (triton.cdiv(n_elements, _SIGMOID_BLOCK),)
-            _sigmoid_mul_bwd_kernel[grid](
-                dout,
-                a,
-                g,
-                da if da is not None else a,
-                dg if dg is not None else g,
-                n_elements,
+        n_rows, n_cols = a_2d.shape
+        da_2d = torch.empty((n_rows, n_cols), device=a_2d.device, dtype=a_2d.dtype) if need_da else None
+        dg_2d = torch.empty((n_rows, n_cols), device=g_2d.device, dtype=g_2d.dtype) if need_dg else None
+        if n_rows > 0 and n_cols > 0:
+            dout_2d = _as_2d(grad_out)
+            col_tiles = triton.cdiv(n_cols, _SIGMOID_BLOCK)
+            da_buf = da_2d if da_2d is not None else a_2d
+            dg_buf = dg_2d if dg_2d is not None else g_2d
+            _sigmoid_mul_bwd_kernel[(n_rows * col_tiles,)](
+                dout_2d,
+                a_2d,
+                g_2d,
+                da_buf,
+                dg_buf,
+                n_cols,
+                col_tiles,
+                dout_2d.stride(0),
+                a_2d.stride(0),
+                g_2d.stride(0),
+                da_buf.stride(0),
+                dg_buf.stride(0),
                 BLOCK=_SIGMOID_BLOCK,
                 COMPUTE_DA=need_da,
                 COMPUTE_DG=need_dg,
                 num_warps=4,
             )
+        da = da_2d.view(ctx.shape) if da_2d is not None else None
+        dg = dg_2d.view(ctx.shape) if dg_2d is not None else None
         return da, dg
 
 
@@ -1653,10 +1733,12 @@ def warm_muse_glimmer_kernels(model: nn.Module) -> None:
     qk_scale = float(getattr(text_config, "qk_scale_factor", 1.0))
 
     if hidden_size > 0 and muse_glimmer_fused_norms_enabled():
-        # Warm both frozen (LoRA) and trainable (full SFT) backward paths because PEFT freezes weights after load.
+        # Warm both frozen (LoRA) and trainable (full SFT) backward paths because PEFT freezes weights after load,
+        # plus COMPUTE_DR=False for layer 0 whose residual comes straight from a frozen embedding table.
         for weight_grad in (False, True):
             x = torch.zeros((2, hidden_size), device=device, dtype=dtype, requires_grad=True)
             res = torch.zeros((2, hidden_size), device=device, dtype=dtype, requires_grad=True)
+            res_frozen = torch.zeros((2, hidden_size), device=device, dtype=dtype, requires_grad=False)
             w_post = torch.zeros((hidden_size,), device=device, dtype=norm_dtype, requires_grad=weight_grad)
             w_pre = torch.zeros((hidden_size,), device=device, dtype=norm_dtype, requires_grad=weight_grad)
             inputs = (x, w_post) if weight_grad else (x,)
@@ -1671,23 +1753,36 @@ def warm_muse_glimmer_kernels(model: nn.Module) -> None:
             grad_targets = (x, res, w_post, w_pre) if weight_grad else (x, res)
             torch.autograd.grad((h_mid, pre), grad_targets, (torch.ones_like(h_mid), torch.ones_like(pre)))
 
+            h_mid_fr, pre_fr = fused_post_norm_add_pre_norm(x, res_frozen, w_post, post_eps, w_pre, rms_eps)
+            fr_targets = (x, w_post, w_pre) if weight_grad else (x,)
+            torch.autograd.grad((h_mid_fr, pre_fr), fr_targets, (torch.ones_like(h_mid_fr), torch.ones_like(pre_fr)))
+
     if head_dim > 0 and num_q_heads > 0 and num_kv_heads > 0 and muse_glimmer_fused_attn_enabled():
         q = torch.zeros((1, 2, num_q_heads, head_dim), device=device, dtype=dtype, requires_grad=True)
         k = torch.zeros((1, 2, num_kv_heads, head_dim), device=device, dtype=dtype, requires_grad=True)
         cos = torch.ones((1, 2, head_dim), device=device, dtype=dtype)
         sin = torch.zeros((1, 2, head_dim), device=device, dtype=dtype)
-        # Warm both RoPE (39 sliding layers) and NoPE (13 full layers).
-        for c, s in ((cos, sin), (None, None)):
-            oq, ok = qk_norm_rope(q, k, c, s, rms_eps, qk_scale)
-            torch.autograd.grad((oq, ok), (q, k), (torch.ones_like(oq), torch.ones_like(ok)))
+        # Warm both RoPE (39 sliding layers) and NoPE (13 full layers), in both BHSD and BSHD output layouts.
+        for head_first in (True, False):
+            for c, s in ((cos, sin), (None, None)):
+                oq, ok = qk_norm_rope(q, k, c, s, rms_eps, qk_scale, head_first=head_first)
+                torch.autograd.grad((oq, ok), (q, k), (torch.ones_like(oq), torch.ones_like(ok)))
 
         attn_out = torch.zeros((1, 2, num_q_heads * head_dim), device=device, dtype=dtype, requires_grad=True)
         gate = torch.zeros((1, 2, num_q_heads * head_dim), device=device, dtype=dtype, requires_grad=True)
         gated = sigmoid_mul(attn_out, gate)
         torch.autograd.grad(gated, (attn_out, gate), torch.ones_like(gated))
 
+        # Layer 0 with unfrozen LoRA on o_proj/q/k/v and frozen embed_tokens + gate_proj triggers COMPUTE_DG=False.
+        gate_frozen = torch.zeros((1, 2, num_q_heads * head_dim), device=device, dtype=dtype, requires_grad=False)
+        gated_fr = sigmoid_mul(attn_out, gate_frozen)
+        torch.autograd.grad(gated_fr, (attn_out,), torch.ones_like(gated_fr))
+
     if intermediate_size > 0 and muse_glimmer_fused_mlp_enabled():
         gate = torch.zeros((2, intermediate_size), device=device, dtype=dtype, requires_grad=True)
         up = torch.zeros((2, intermediate_size), device=device, dtype=dtype, requires_grad=True)
         out = GluCombine.silu()(gate, up)
         torch.autograd.grad(out, (gate, up), torch.ones_like(out))
+        gate_up = torch.zeros((2, 2 * intermediate_size), device=device, dtype=dtype, requires_grad=True)
+        packed_out = GluCombine.silu().packed(gate_up)
+        torch.autograd.grad(packed_out, (gate_up,), torch.ones_like(packed_out))

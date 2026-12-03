@@ -22,7 +22,7 @@ DEFAULT_STORE_TIMEOUT_HOURS = 4
 # NFS's default ``acdirmax``: a cached negative lookup can hide a peer's new file this long.
 DEFAULT_FS_PROBE_TIMEOUT_SECONDS = 60
 # Default device memory fraction selective gradient checkpointing may fill on dense runs.
-DEFAULT_SELECTIVE_GC_BUDGET_FRACTION = 0.85
+DEFAULT_SELECTIVE_GC_BUDGET_FRACTION = 0.90
 
 # Per name, as some flags are read on every call.
 _warned_flags: set[str] = set()
@@ -191,8 +191,8 @@ def muse_glimmer_fused_head_enabled() -> bool:
 
 
 def muse_glimmer_sparse_head_enabled() -> bool:
-    """Compact supervised tokens before Muse Glimmer's fused head GEMM on frozen heads at >= 4096 positions."""
-    return env_flag("HALO_MUSE_GLIMMER_SPARSE_HEAD", default=False)
+    """Compact supervised tokens before Muse Glimmer's fused head GEMM on frozen heads at >= 2048 positions."""
+    return env_flag("HALO_MUSE_GLIMMER_SPARSE_HEAD", default=True)
 
 
 def offload_unused_vision_enabled() -> bool:

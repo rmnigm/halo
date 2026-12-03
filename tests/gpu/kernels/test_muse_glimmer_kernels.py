@@ -12,8 +12,9 @@ import torch.nn.functional as F
 from peft import LoraConfig, get_peft_model
 from transformers.models.muse_glimmer.configuration_muse_glimmer import MuseGlimmerTextConfig
 
-from halo.env import env_pinned
+from halo.env import env_pinned, muse_glimmer_sparse_head_enabled
 from halo.kernels import muse_glimmer as kernels
+from halo.kernels.fused_glu import GluCombine
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.kernels.muse_glimmer import (
     centered_rms_norm,
@@ -24,6 +25,7 @@ from halo.kernels.muse_glimmer import (
     warm_muse_glimmer_kernels,
 )
 from halo.kernels.muse_glimmer_head import _SPARSE_COMPACTION_MIN_TOKENS, fused_muse_head_loss
+from halo.models.attention.selection import flash_kernel, preferred_flash_impl
 from halo.models.families import muse_glimmer as muse_glimmer_family
 from halo.models.families.muse_glimmer import apply_muse_glimmer_patches
 from halo.models.families.muse_glimmer_head import apply_muse_glimmer_head_patch
@@ -75,6 +77,8 @@ def _ref_qk_norm_rope_fp32(
     sin: torch.Tensor | None,
     eps: float,
     scale: float,
+    *,
+    head_first: bool = True,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     qf, kf = q.float(), k.float()
     uq = qf * torch.rsqrt(qf.pow(2).mean(dim=-1, keepdim=True) + eps) * scale
@@ -83,7 +87,9 @@ def _ref_qk_norm_rope_fp32(
         cf, sf = cos.float().unsqueeze(2), sin.float().unsqueeze(2)
         uq = uq * cf + _ref_rotate_half(uq) * sf
         uk = uk * cf + _ref_rotate_half(uk) * sf
-    return uq.transpose(1, 2), uk.transpose(1, 2)
+    if head_first:
+        return uq.transpose(1, 2), uk.transpose(1, 2)
+    return uq, uk
 
 
 def _assert_close_rel(actual: torch.Tensor, reference: torch.Tensor, tol: float, label: str) -> None:
@@ -204,59 +210,73 @@ def test_sandwich_post_norm_add_pre_norm_parity(dtype: torch.dtype, tol: float, 
 def test_qk_norm_rope_parity(dtype: torch.dtype, tol: float) -> None:
     gen = torch.Generator(device="cuda").manual_seed(19)
     for seq in SEQ_LENGTHS:
-        for has_rope in (True, False):
-            base_q = torch.randn(1, seq, RELEASE_HQ, RELEASE_D, generator=gen, device="cuda", dtype=dtype)
-            base_k = torch.randn(1, seq, RELEASE_HK, RELEASE_D, generator=gen, device="cuda", dtype=dtype)
-            if has_rope:
-                angles = torch.randn(1, seq, RELEASE_D // 2, generator=gen, device="cuda", dtype=torch.float32)
-                cos = torch.cat([angles.cos(), angles.cos()], dim=-1).to(dtype)
-                sin = torch.cat([angles.sin(), angles.sin()], dim=-1).to(dtype)
-            else:
-                cos = sin = None
-            cot_q = torch.randn(1, RELEASE_HQ, seq, RELEASE_D, generator=gen, device="cuda", dtype=dtype)
-            cot_k = torch.randn(1, RELEASE_HK, seq, RELEASE_D, generator=gen, device="cuda", dtype=dtype)
+        for head_first in (True, False):
+            for has_rope in (True, False):
+                base_q = torch.randn(1, seq, RELEASE_HQ, RELEASE_D, generator=gen, device="cuda", dtype=dtype)
+                base_k = torch.randn(1, seq, RELEASE_HK, RELEASE_D, generator=gen, device="cuda", dtype=dtype)
+                if has_rope:
+                    angles = torch.randn(1, seq, RELEASE_D // 2, generator=gen, device="cuda", dtype=torch.float32)
+                    cos = torch.cat([angles.cos(), angles.cos()], dim=-1).to(dtype)
+                    sin = torch.cat([angles.sin(), angles.sin()], dim=-1).to(dtype)
+                else:
+                    cos = sin = None
+                q_shape = (1, RELEASE_HQ, seq, RELEASE_D) if head_first else (1, seq, RELEASE_HQ, RELEASE_D)
+                k_shape = (1, RELEASE_HK, seq, RELEASE_D) if head_first else (1, seq, RELEASE_HK, RELEASE_D)
+                cot_q = torch.randn(q_shape, generator=gen, device="cuda", dtype=dtype)
+                cot_k = torch.randn(k_shape, generator=gen, device="cuda", dtype=dtype)
 
-            q = base_q.clone().requires_grad_(True)
-            k = base_k.clone().requires_grad_(True)
-            oq, ok = qk_norm_rope(q, k, cos, sin, RELEASE_RMS_EPS, RELEASE_QK_SCALE)
-            torch.autograd.backward((oq, ok), (cot_q, cot_k))
+                q = base_q.clone().requires_grad_(True)
+                k = base_k.clone().requires_grad_(True)
+                oq, ok = qk_norm_rope(q, k, cos, sin, RELEASE_RMS_EPS, RELEASE_QK_SCALE, head_first=head_first)
+                torch.autograd.backward((oq, ok), (cot_q, cot_k))
 
-            rq = base_q.float().requires_grad_(True)
-            rk = base_k.float().requires_grad_(True)
-            roq, rok = _ref_qk_norm_rope_fp32(rq, rk, cos, sin, RELEASE_RMS_EPS, RELEASE_QK_SCALE)
-            torch.autograd.backward((roq, rok), (cot_q.float(), cot_k.float()))
+                rq = base_q.float().requires_grad_(True)
+                rk = base_k.float().requires_grad_(True)
+                roq, rok = _ref_qk_norm_rope_fp32(
+                    rq, rk, cos, sin, RELEASE_RMS_EPS, RELEASE_QK_SCALE, head_first=head_first
+                )
+                torch.autograd.backward((roq, rok), (cot_q.float(), cot_k.float()))
 
-            tag = f"qk_norm_rope[{dtype}, S={seq}, rope={has_rope}]"
-            assert oq.shape == (1, RELEASE_HQ, seq, RELEASE_D)
-            assert ok.shape == (1, RELEASE_HK, seq, RELEASE_D)
-            _assert_close_rel(oq, roq, tol, f"{tag} oq")
-            _assert_close_rel(ok, rok, tol, f"{tag} ok")
-            _assert_close_rel(q.grad, rq.grad, tol, f"{tag} dq")
-            _assert_close_rel(k.grad, rk.grad, tol, f"{tag} dk")
+                tag = f"qk_norm_rope[{dtype}, S={seq}, head_first={head_first}, rope={has_rope}]"
+                assert oq.shape == q_shape
+                assert ok.shape == k_shape
+                _assert_close_rel(oq, roq, tol, f"{tag} oq")
+                _assert_close_rel(ok, rok, tol, f"{tag} ok")
+                _assert_close_rel(q.grad, rq.grad, tol, f"{tag} dq")
+                _assert_close_rel(k.grad, rk.grad, tol, f"{tag} dk")
 
 
 def test_sigmoid_mul_parity(dtype: torch.dtype, tol: float) -> None:
     gen = torch.Generator(device="cuda").manual_seed(23)
     width = RELEASE_HQ * RELEASE_D
+    total_qkvg = width + 2 * RELEASE_HK * RELEASE_D + width
     for seq in SEQ_LENGTHS:
-        base_a = torch.randn(1, seq, width, generator=gen, device="cuda", dtype=dtype)
-        base_g = torch.randn(1, seq, width, generator=gen, device="cuda", dtype=dtype)
-        cot = torch.randn(1, seq, width, generator=gen, device="cuda", dtype=dtype)
+        for strided_gate in (False, True):
+            base_a = torch.randn(1, seq, width, generator=gen, device="cuda", dtype=dtype)
+            base_g = torch.randn(1, seq, width, generator=gen, device="cuda", dtype=dtype)
+            cot = torch.randn(1, seq, width, generator=gen, device="cuda", dtype=dtype)
 
-        a = base_a.clone().requires_grad_(True)
-        g = base_g.clone().requires_grad_(True)
-        out = sigmoid_mul(a, g)
-        out.backward(cot)
+            a = base_a.clone().requires_grad_(True)
+            if strided_gate:
+                packed_buf = torch.randn(1, seq, total_qkvg, generator=gen, device="cuda", dtype=dtype)
+                with torch.no_grad():
+                    packed_buf[..., total_qkvg - width :].copy_(base_g)
+                g = packed_buf[..., total_qkvg - width :].detach().requires_grad_(True)
+                assert not g.is_contiguous() and g.stride(-1) == 1
+            else:
+                g = base_g.clone().requires_grad_(True)
+            out = sigmoid_mul(a, g)
+            out.backward(cot)
 
-        ra = base_a.float().requires_grad_(True)
-        rg = base_g.float().requires_grad_(True)
-        rout = ra * torch.sigmoid(rg)
-        rout.backward(cot.float())
+            ra = base_a.float().requires_grad_(True)
+            rg = base_g.float().requires_grad_(True)
+            rout = ra * torch.sigmoid(rg)
+            rout.backward(cot.float())
 
-        tag = f"sigmoid_mul[{dtype}, S={seq}]"
-        _assert_close_rel(out, rout, tol, f"{tag} fwd")
-        _assert_close_rel(a.grad, ra.grad, tol, f"{tag} da")
-        _assert_close_rel(g.grad, rg.grad, tol, f"{tag} dg")
+            tag = f"sigmoid_mul[{dtype}, S={seq}, strided_gate={strided_gate}]"
+            _assert_close_rel(out, rout, tol, f"{tag} fwd")
+            _assert_close_rel(a.grad, ra.grad, tol, f"{tag} da")
+            _assert_close_rel(g.grad, rg.grad, tol, f"{tag} dg")
 
 
 def test_bitwise_determinism() -> None:
@@ -331,16 +351,35 @@ def test_warmup_prevents_mid_step_recompilation() -> None:
         k = torch.randn(1, seq, RELEASE_HK, RELEASE_D, device="cuda", dtype=torch.bfloat16, requires_grad=True)
         cos = torch.ones(1, seq, RELEASE_D, device="cuda", dtype=torch.bfloat16)
         sin = torch.zeros(1, seq, RELEASE_D, device="cuda", dtype=torch.bfloat16)
-        for c, s in ((cos, sin), (None, None)):
-            oq, ok = qk_norm_rope(q, k, c, s, RELEASE_RMS_EPS, RELEASE_QK_SCALE)
-            (oq.sum() + ok.sum()).backward()
+        for head_first in (True, False):
+            for c, s in ((cos, sin), (None, None)):
+                oq, ok = qk_norm_rope(q, k, c, s, RELEASE_RMS_EPS, RELEASE_QK_SCALE, head_first=head_first)
+                (oq.sum() + ok.sum()).backward()
         a = torch.randn(1, seq, RELEASE_HQ * RELEASE_D, device="cuda", dtype=torch.bfloat16, requires_grad=True)
         g = torch.randn_like(a, requires_grad=True)
         sigmoid_mul(a, g).sum().backward()
+        g_packed = torch.randn(1, seq, 8704, device="cuda", dtype=torch.bfloat16)
+        sigmoid_mul(a, g_packed[..., 4608:].detach().requires_grad_(True)).sum().backward()
+        gate_up = torch.randn(seq, 2 * 19968, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+        GluCombine.silu().packed(gate_up).sum().backward()
 
     assert _compiled_binaries() == warm_count, (
         f"recompiled {_compiled_binaries() - warm_count} kernel binaries after warm-up"
     )
+
+
+def _unique_cuda_storage_bytes(model: torch.nn.Module) -> int:
+    seen: dict[int, int] = {}
+    for param in model.parameters():
+        st = param.untyped_storage()
+        seen[st.data_ptr()] = st.nbytes()
+    for module in model.modules():
+        for attr in (muse_glimmer_family._PACKED_MLP_ATTR, muse_glimmer_family._PACKED_ATTN_ATTR):
+            packed = getattr(module, attr, None)
+            if isinstance(packed, torch.Tensor):
+                st = packed.untyped_storage()
+                seen[st.data_ptr()] = st.nbytes()
+    return sum(seen.values())
 
 
 def test_tiny_muse_glimmer_model_and_lora_parity() -> None:
@@ -350,8 +389,9 @@ def test_tiny_muse_glimmer_model_and_lora_parity() -> None:
     base_model.config._attn_implementation = base_model.config.text_config._attn_implementation = "sdpa"
     ids = torch.randint(0, base_model.config.text_config.vocab_size, (2, 16), device="cuda")
 
-    def run_step(model, flag: str):
+    def run_step(model, flag: str, seed: int = 1234):
         model.zero_grad()
+        torch.manual_seed(seed)
         with (
             env_pinned("HALO_MUSE_GLIMMER_FUSED_NORMS", flag),
             env_pinned("HALO_MUSE_GLIMMER_FUSED_MLP", flag),
@@ -371,24 +411,169 @@ def test_tiny_muse_glimmer_model_and_lora_parity() -> None:
         if ref_grad.norm() > 0:
             _assert_close_rel(fused_grads[name], ref_grad, 1e-4, f"tiny_model grad {name}")
 
-    # Verify LoRA hooks on attention & MLP projections remain intact.
+    # Verify frozen-base zero-copy packing for both plain nn.Linear and PEFT LoRA (with and without dropout).
     lora_pattern = (
         r".*language_model\.layers\.\d+\."
         r"(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))"
     )
-    torch.manual_seed(7)
-    peft_model = get_peft_model(copy.deepcopy(base_model), LoraConfig(r=4, target_modules=lora_pattern))
-    eager_lora_loss, eager_lora_grads = run_step(copy.deepcopy(peft_model), "0")
-    fused_lora_loss, fused_lora_grads = run_step(copy.deepcopy(peft_model), "1")
-    assert abs(fused_lora_loss - eager_lora_loss) <= 1e-4 * abs(eager_lora_loss)
-    lora_names = [n for n in fused_lora_grads if "lora_" in n]
-    assert lora_names, "no LoRA gradients flowed through patched Muse Glimmer modules"
-    for name in lora_names:
-        if eager_lora_grads[name].norm() > 0:
-            _assert_close_rel(fused_lora_grads[name], eager_lora_grads[name], 1e-4, f"lora grad {name}")
+    frozen_base = copy.deepcopy(base_model)
+    for p in frozen_base.parameters():
+        p.requires_grad_(False)
+
+    # Plain frozen nn.Linear model packs base weights with zero extra VRAM.
+    plain_frozen = copy.deepcopy(frozen_base)
+    plain_bytes_before = _unique_cuda_storage_bytes(plain_frozen)
+    plain_sd_before = {k: v.detach().clone() for k, v in plain_frozen.state_dict().items()}
+    with (
+        env_pinned("HALO_MUSE_GLIMMER_FUSED_NORMS", "1"),
+        env_pinned("HALO_MUSE_GLIMMER_FUSED_MLP", "1"),
+        env_pinned("HALO_MUSE_GLIMMER_FUSED_ATTN", "1"),
+        env_pinned("HALO_MUSE_GLIMMER_FUSED_HEAD", "0"),
+    ):
+        plain_out = plain_frozen(input_ids=ids, labels=ids, use_cache=False).loss
+    with (
+        env_pinned("HALO_MUSE_GLIMMER_FUSED_NORMS", "0"),
+        env_pinned("HALO_MUSE_GLIMMER_FUSED_MLP", "0"),
+        env_pinned("HALO_MUSE_GLIMMER_FUSED_ATTN", "0"),
+        env_pinned("HALO_MUSE_GLIMMER_FUSED_HEAD", "0"),
+    ):
+        ref_plain_out = copy.deepcopy(frozen_base)(input_ids=ids, labels=ids, use_cache=False).loss
+    assert abs(plain_out.item() - ref_plain_out.item()) <= 1e-4 * max(abs(ref_plain_out.item()), 1.0)
+    assert _unique_cuda_storage_bytes(plain_frozen) == plain_bytes_before
+    for k, v in plain_frozen.state_dict().items():
+        assert torch.equal(v, plain_sd_before[k]), f"state_dict mismatch on {k}"
+
+    def _assert_bf16_not_worse_than_eager(
+        fused_grads: dict[str, torch.Tensor],
+        eager_grads: dict[str, torch.Tensor],
+        fp32_grads: dict[str, torch.Tensor],
+        tag: str,
+    ) -> None:
+        for name, ref_fp32 in fp32_grads.items():
+            if ref_fp32.norm() == 0:
+                continue
+            fused_err = fro_rel_err(fused_grads[name], ref_fp32)
+            eager_err = fro_rel_err(eager_grads[name], ref_fp32)
+            bound = max(2e-2, 1.5 * eager_err)
+            assert fused_err <= bound, (
+                f"{tag} {name}: fused_vs_fp32={fused_err:.3e} > bound={bound:.3e} (eager_vs_fp32={eager_err:.3e})"
+            )
+
+    for lora_dropout in (0.0, 0.05):
+        torch.manual_seed(7)
+        peft_fp32 = get_peft_model(
+            copy.deepcopy(frozen_base).float(),
+            LoraConfig(r=4, lora_alpha=8, lora_dropout=lora_dropout, target_modules=lora_pattern),
+        ).float()
+        # Non-zero lora_B exercises lora_A grads, da, and lora_dropout RNG parity.
+        with torch.no_grad():
+            for pname, param in peft_fp32.named_parameters():
+                if "lora_B" in pname:
+                    param.normal_(std=0.05)
+
+        peft_fp32_unpacked = copy.deepcopy(peft_fp32)
+        peft_fp32_packed = copy.deepcopy(peft_fp32)
+        bytes_fp32_before = _unique_cuda_storage_bytes(peft_fp32_packed)
+        sd_fp32_before = {k: v.detach().clone() for k, v in peft_fp32_packed.state_dict().items()}
+
+        eager_fp32_loss, eager_fp32_grads = run_step(peft_fp32_unpacked, "0", seed=77)
+        fused_fp32_loss, fused_fp32_grads = run_step(peft_fp32_packed, "1", seed=77)
+        assert abs(fused_fp32_loss - eager_fp32_loss) <= 1e-4 * max(abs(eager_fp32_loss), 1.0), (
+            lora_dropout,
+            fused_fp32_loss,
+            eager_fp32_loss,
+        )
+        assert _unique_cuda_storage_bytes(peft_fp32_packed) == bytes_fp32_before, (
+            f"zero-copy packing grew storage on float32, dropout={lora_dropout}"
+        )
+        for k, v in peft_fp32_packed.state_dict().items():
+            assert torch.equal(v, sd_fp32_before[k]), f"state_dict changed on {k}"
+        for layer in peft_fp32_packed.base_model.model.model.language_model.layers:
+            mlp_packed = getattr(layer.mlp, muse_glimmer_family._PACKED_MLP_ATTR, None)
+            attn_packed = getattr(layer.self_attn, muse_glimmer_family._PACKED_ATTN_ATTR, None)
+            assert isinstance(mlp_packed, torch.Tensor)
+            assert isinstance(attn_packed, torch.Tensor)
+            assert layer.mlp.gate_proj.base_layer.weight.data.data_ptr() == mlp_packed.data_ptr()
+            assert layer.self_attn.q_proj.base_layer.weight.data.data_ptr() == attn_packed.data_ptr()
+        lora_names = [n for n in fused_fp32_grads if "lora_" in n]
+        assert lora_names, "no LoRA gradients flowed through patched Muse Glimmer modules"
+        assert any("lora_A" in n and fused_fp32_grads[n].norm() > 0 for n in lora_names)
+        for name in lora_names:
+            if eager_fp32_grads[name].norm() > 0:
+                _assert_close_rel(
+                    fused_fp32_grads[name],
+                    eager_fp32_grads[name],
+                    1e-4,
+                    f"lora grad[float32, dropout={lora_dropout}] {name}",
+                )
+
+        # In bf16, compare both fused and eager against the fp32 reference (eager bf16 gradients are noisy).
+        peft_bf16 = copy.deepcopy(peft_fp32).bfloat16()
+        peft_bf16_unpacked = copy.deepcopy(peft_bf16)
+        bytes_bf16_before = _unique_cuda_storage_bytes(peft_bf16)
+        sd_bf16_before = {k: v.detach().clone() for k, v in peft_bf16.state_dict().items()}
+
+        eager_bf16_loss, eager_bf16_grads = run_step(peft_bf16_unpacked, "0", seed=77)
+        fused_bf16_loss, fused_bf16_grads = run_step(peft_bf16, "1", seed=77)
+        assert abs(fused_bf16_loss - eager_bf16_loss) <= 2e-2 * max(abs(eager_bf16_loss), 1.0), (
+            lora_dropout,
+            fused_bf16_loss,
+            eager_bf16_loss,
+        )
+        assert _unique_cuda_storage_bytes(peft_bf16) == bytes_bf16_before, (
+            f"zero-copy packing grew storage on bfloat16, dropout={lora_dropout}"
+        )
+        for k, v in peft_bf16.state_dict().items():
+            assert torch.equal(v, sd_bf16_before[k]), f"state_dict changed on {k}"
+        for layer in peft_bf16.base_model.model.model.language_model.layers:
+            mlp_packed = getattr(layer.mlp, muse_glimmer_family._PACKED_MLP_ATTR, None)
+            attn_packed = getattr(layer.self_attn, muse_glimmer_family._PACKED_ATTN_ATTR, None)
+            assert isinstance(mlp_packed, torch.Tensor)
+            assert isinstance(attn_packed, torch.Tensor)
+            assert layer.mlp.gate_proj.base_layer.weight.data.data_ptr() == mlp_packed.data_ptr()
+            assert layer.self_attn.q_proj.base_layer.weight.data.data_ptr() == attn_packed.data_ptr()
+        assert any("lora_A" in n and fused_bf16_grads[n].norm() > 0 for n in lora_names)
+        _assert_bf16_not_worse_than_eager(
+            {n: fused_bf16_grads[n] for n in lora_names},
+            {n: eager_bf16_grads[n] for n in lora_names},
+            {n: eager_fp32_grads[n] for n in lora_names},
+            f"lora grad[bfloat16, dropout={lora_dropout}]",
+        )
+
+    # Verify BSHD direct flash-attention path matches unpatched flash attention when a flash backend is installed.
+    flash_impl = preferred_flash_impl()
+    try:
+        flash_kernel(flash_impl)
+        has_flash = True
+    except ImportError:
+        has_flash = False
+    if has_flash:
+        torch.manual_seed(9)
+        flash_ref_fp32 = get_peft_model(
+            copy.deepcopy(frozen_base).float(),
+            LoraConfig(r=4, lora_alpha=8, lora_dropout=0.05, target_modules=lora_pattern),
+        ).float()
+        with torch.no_grad():
+            for pname, param in flash_ref_fp32.named_parameters():
+                if "lora_B" in pname:
+                    param.normal_(std=0.05)
+        _, ref_fp32_flash_grads = run_step(copy.deepcopy(flash_ref_fp32), "0", seed=99)
+
+        flash_peft = copy.deepcopy(flash_ref_fp32).bfloat16()
+        flash_peft.base_model.model.config._attn_implementation = (
+            flash_peft.base_model.model.config.text_config._attn_implementation
+        ) = flash_impl
+        eager_flash_loss, eager_flash_grads = run_step(copy.deepcopy(flash_peft), "0", seed=99)
+        fused_flash_loss, fused_flash_grads = run_step(flash_peft, "1", seed=99)
+        assert abs(fused_flash_loss - eager_flash_loss) <= 2e-2 * max(abs(eager_flash_loss), 1.0)
+        _assert_bf16_not_worse_than_eager(
+            fused_flash_grads, eager_flash_grads, ref_fp32_flash_grads, "flash lora grad"
+        )
 
 
 def test_fused_muse_head_loss_parity(dtype: torch.dtype, tol: float) -> None:
+    assert _SPARSE_COMPACTION_MIN_TOKENS == 2048
+    assert muse_glimmer_sparse_head_enabled() is True
     batch, seq, hidden, vocab = 1, _SPARSE_COMPACTION_MIN_TOKENS + 1, 256, 512
     cfg = MuseGlimmerTextConfig(
         hidden_size=hidden,

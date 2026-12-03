@@ -8,7 +8,7 @@ from liger_kernel.transformers.functional import liger_fused_linear_cross_entrop
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 
 # Below this shifted token count, a nonzero() compaction sync costs more than the masked head rows save.
-_SPARSE_COMPACTION_MIN_TOKENS = 4096
+_SPARSE_COMPACTION_MIN_TOKENS = 2048
 
 
 def fused_muse_head_loss(

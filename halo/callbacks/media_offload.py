@@ -18,31 +18,25 @@ logger = logging.getLogger(__name__)
 
 
 def _is_plain_cuda_tensor(tensor: torch.Tensor) -> bool:
-    """Plain unsharded CUDA tensor (excludes CPU tensors and FSDP2/TP DTensors)."""
     return tensor.is_cuda and type(tensor.data) is torch.Tensor
 
 
 def _is_offloadable_media_module(module: nn.Module) -> bool:
     params = list(module.parameters())
-    if not params:
-        return False
-    if not all(
-        type(param) is nn.Parameter and not param.requires_grad and _is_plain_cuda_tensor(param) for param in params
-    ):
-        return False
-    return all(type(buf.data) is torch.Tensor for buf in module.buffers())
-
-
-def _find_cuda_input_device(obj: object) -> torch.device | None:
-    for leaf in tree_leaves(obj):
-        if isinstance(leaf, torch.Tensor) and leaf.is_cuda:
-            return leaf.device
-    return None
+    return (
+        bool(params)
+        and all(type(p) is nn.Parameter and not p.requires_grad and _is_plain_cuda_tensor(p) for p in params)
+        and all(type(b.data) is torch.Tensor for b in module.buffers())
+    )
 
 
 def _empty_cuda_cache() -> None:
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
+
+
+def _find_cuda_input_device(obj: object) -> torch.device | None:
+    return next((leaf.device for leaf in tree_leaves(obj) if isinstance(leaf, torch.Tensor) and leaf.is_cuda), None)
 
 
 def _install_restore_hook(module: nn.Module, on_restored: list[bool]) -> RemovableHandle:
@@ -55,8 +49,8 @@ def _install_restore_hook(module: nn.Module, on_restored: list[bool]) -> Removab
             return
         target.to(device)
         on_restored[0] = True
-        for handle in handle_box:
-            handle.remove()
+        for h in handle_box:
+            h.remove()
         handle_box.clear()
 
     handle = module.register_forward_pre_hook(_restore_on_forward, with_kwargs=True)
@@ -68,10 +62,7 @@ def _module_cuda_bytes(module: nn.Module) -> int:
     seen: set[int] = set()
     total = 0
     for tensor in (*module.parameters(), *module.buffers()):
-        if not _is_plain_cuda_tensor(tensor):
-            continue
-        ptr = tensor.data_ptr()
-        if ptr not in seen:
+        if _is_plain_cuda_tensor(tensor) and (ptr := tensor.data_ptr()) not in seen:
             seen.add(ptr)
             total += tensor.numel() * tensor.element_size()
     return total
@@ -87,13 +78,10 @@ class UnusedMediaOffloadCallback(TrainerCallback):
         self._offloaded_records: list[tuple[nn.Module, torch.device, RemovableHandle, list[bool]]] = []
 
     def on_train_begin(self, args, state, control, model=None, **kwargs):
-        if model is None:
-            return
-        base = base_transformers_model(model)
+        base = base_transformers_model(model) if model is not None else None
         if not isinstance(base, nn.Module):
             return
-        freed_bytes = 0
-        newly_offloaded: list[str] = []
+        freed_bytes, newly_offloaded = 0, []
         for name in media_module_names(base):
             if name in self.offloaded_modules:
                 continue
@@ -113,13 +101,10 @@ class UnusedMediaOffloadCallback(TrainerCallback):
             _empty_cuda_cache()
             if is_global_main_process():
                 logger.info(
-                    f"Offloaded unused frozen media modules {newly_offloaded} to CPU "
-                    f"(freed {freed_bytes / 2**30:.2f} GiB)"
+                    f"Offloaded unused frozen media modules {newly_offloaded} to CPU (freed {freed_bytes / 2**30:.2f} GiB)"
                 )
 
     def on_train_end(self, args, state, control, model=None, **kwargs):
-        if not self._offloaded_records:
-            return
         for submodule, orig_device, handle, restored_flag in self._offloaded_records:
             handle.remove()
             if not restored_flag[0]:

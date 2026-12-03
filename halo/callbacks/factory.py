@@ -56,29 +56,26 @@ def _is_selective_gc_eligible(
     multimodal_rows: bool | None,
     trainer_cls: type | None,
 ) -> bool:
-    if not selective_gc_enabled():
-        return False
-    if getattr(args, "gradient_checkpointing_plan", "off") != "off":
-        return False
-    if not getattr(training_config, "gradient_checkpointing", False):
-        return False
-    if not packed_rows and max_tokens <= 0:
-        return False
     gc_kwargs = getattr(training_config, "gradient_checkpointing_kwargs", None) or {}
-    if "every_n_layers" in gc_kwargs or gc_kwargs.get("offload", False):
-        return False
-    if parallelism_config.pp_size != 1 or getattr(parallelism_config, "ep_group_size", 1) != 1:
-        return False
-    if getattr(training_config, "torch_compile", False) or getattr(training_config, "auto_find_batch_size", False):
-        return False
-    if multimodal_rows or getattr(trainer_cls, "SYNCS_TO_EXTERNAL_GENERATOR", False):
-        return False
-    if not torch.cuda.is_available() or not isinstance(base_model, torch.nn.Module):
-        return False
     cfg = getattr(base_model, "config", None)
-    if cfg is not None and is_looped(cfg):
-        return False
-    return len(plan_layers(base_model)) > 0
+    return (
+        selective_gc_enabled()
+        and getattr(args, "gradient_checkpointing_plan", "off") == "off"
+        and bool(getattr(training_config, "gradient_checkpointing", False))
+        and (packed_rows or max_tokens > 0)
+        and "every_n_layers" not in gc_kwargs
+        and not gc_kwargs.get("offload", False)
+        and parallelism_config.pp_size == 1
+        and getattr(parallelism_config, "ep_group_size", 1) == 1
+        and not getattr(training_config, "torch_compile", False)
+        and not getattr(training_config, "auto_find_batch_size", False)
+        and not multimodal_rows
+        and not getattr(trainer_cls, "SYNCS_TO_EXTERNAL_GENERATOR", False)
+        and torch.cuda.is_available()
+        and isinstance(base_model, torch.nn.Module)
+        and not (cfg is not None and is_looped(cfg))
+        and len(plan_layers(base_model)) > 0
+    )
 
 
 def build_run_callbacks(

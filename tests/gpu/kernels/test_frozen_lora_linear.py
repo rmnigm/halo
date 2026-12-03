@@ -36,6 +36,8 @@ from halo.models.packed_lora import FrozenFP8PackedBase, run_packed_projection
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.numerics import fro_rel_err
 
+BF16, FP16 = torch.bfloat16, torch.float16
+_close = torch.testing.assert_close
 _KERNEL_FUNCTIONS = (
     fl._quantize_rowwise_fp8_kernel,
     fl._scale_and_quantize_rowwise_fp8_kernel,
@@ -46,8 +48,6 @@ _KERNEL_FUNCTIONS = (
     ldl._lora_dropout_dx_kernel,
     ldl._grouped_split_reduce_cast_kernel,
 )
-
-# Shape tuples: label, M, K, N, and per-slice LoRA output widths.
 _RELEASE_SHAPES = (
     ("mlp_gate_up", 4096, 6656, 39936, (19968, 19968)),
     ("mlp_down", 4096, 19968, 6656, (6656,)),
@@ -59,318 +59,220 @@ _RELEASE_SHAPES = (
 )
 
 
-def _mean_rel_err(actual: torch.Tensor, reference: torch.Tensor) -> float:
-    diff = (actual.float() - reference.float()).abs()
-    denom = reference.float().abs().clamp(min=1e-6)
-    return float((diff / denom).mean().item())
+def _cr(*shape: int, gen=None, dtype: torch.dtype = BF16, scale: float = 1.0, grad: bool = False) -> torch.Tensor:
+    t = torch.randn(*shape, generator=gen, device="cuda", dtype=dtype)
+    return (t * scale if scale != 1.0 else t).requires_grad_(grad)
 
 
 def _compiled_binaries() -> int:
-    device = torch.cuda.current_device()
-    return sum(len(fn.device_caches[device][0]) for fn in _KERNEL_FUNCTIONS)
+    dev = torch.cuda.current_device()
+    return sum(len(fn.device_caches[dev][0]) for fn in _KERNEL_FUNCTIONS)
 
 
-def _clear_kernel_caches() -> None:
-    for fn in _KERNEL_FUNCTIONS:
-        fn.device_caches.clear()
+def _skip_if_no_fp8() -> bool:
+    if supports_frozen_fp8_device(torch.device("cuda")):
+        return False
+    print("SKIP: GPU compute capability < (9, 0)")
+    return True
 
 
 def test_triton_fp8_primitives_parity() -> None:
     gen = torch.Generator(device="cuda").manual_seed(11)
-    for n_rows in (1, 15, 256):
-        for n_cols in (64, 4096, 6656, 8704, 19968):
-            for dtype in (torch.bfloat16, torch.float16):
-                x = torch.randn((n_rows, n_cols), generator=gen, device="cuda", dtype=dtype) * 2.0
-                if n_rows > 1:
+    for nr in (1, 15, 256):
+        for nc in (64, 4096, 6656, 8704, 19968):
+            for dt in (BF16, FP16):
+                x = _cr(nr, nc, gen=gen, dtype=dt, scale=2.0)
+                if nr > 1:
                     x[0].zero_()
-
                 q, s = quantize_rowwise_fp8(x)
                 xf = x.float()
-                ref_s = (xf.abs().amax(dim=-1, keepdim=True) * (1.0 / fl.FP8_E4M3_MAX)).clamp(min=fl.FP8_SCALE_EPS)
-                ref_q = (xf / ref_s).clamp(-fl.FP8_E4M3_MAX, fl.FP8_E4M3_MAX).to(torch.float8_e4m3fn)
-                torch.testing.assert_close(s, ref_s, atol=1e-6, rtol=1e-5)
-                assert fro_rel_err(q.float(), ref_q.float()) < 1e-3
+                rs = (xf.abs().amax(dim=-1, keepdim=True) / fl.FP8_E4M3_MAX).clamp(min=fl.FP8_SCALE_EPS)
+                rq = (xf / rs).clamp(-fl.FP8_E4M3_MAX, fl.FP8_E4M3_MAX).to(torch.float8_e4m3fn)
+                _close(s, rs, atol=1e-6, rtol=1e-5)
+                assert fro_rel_err(q.float(), rq.float()) < 1e-3
 
-                ws = torch.rand((n_cols,), generator=gen, device="cuda", dtype=torch.float32) * 3.0 + 0.1
+                ws = torch.rand((nc,), generator=gen, device="cuda") * 3.0 + 0.1
                 dq, ds = scale_and_quantize_rowwise_fp8(x, ws)
                 zf = xf * ws.unsqueeze(0)
-                ref_ds = (zf.abs().amax(dim=-1, keepdim=True) * (1.0 / fl.FP8_E4M3_MAX)).clamp(min=fl.FP8_SCALE_EPS)
-                ref_dq = (zf / ref_ds).clamp(-fl.FP8_E4M3_MAX, fl.FP8_E4M3_MAX).to(torch.float8_e4m3fn)
-                torch.testing.assert_close(ds, ref_ds, atol=1e-6, rtol=1e-5)
-                assert fro_rel_err(dq.float(), ref_dq.float()) < 1e-3
-
-                deq = dequantize_rowwise_fp8(q, s, dtype)
-                ref_deq = (q.float() * s).to(dtype)
-                torch.testing.assert_close(deq, ref_deq, atol=0.0, rtol=0.0)
-
-                w_col = transpose_fp8_col_major(q)
-                assert w_col.shape == (n_rows, n_cols) and w_col.stride() == (1, n_rows)
-                assert torch.equal(w_col.view(torch.uint8), q.view(torch.uint8))
+                rds = (zf.abs().amax(dim=-1, keepdim=True) / fl.FP8_E4M3_MAX).clamp(min=fl.FP8_SCALE_EPS)
+                rdq = (zf / rds).clamp(-fl.FP8_E4M3_MAX, fl.FP8_E4M3_MAX).to(torch.float8_e4m3fn)
+                _close(ds, rds, atol=1e-6, rtol=1e-5)
+                assert fro_rel_err(dq.float(), rdq.float()) < 1e-3
+                _close(dequantize_rowwise_fp8(q, s, dt), (q.float() * s).to(dt), atol=0.0, rtol=0.0)
+                wc = transpose_fp8_col_major(q)
+                assert wc.shape == (nr, nc) and wc.stride() == (1, nr)
+                assert torch.equal(wc.view(torch.uint8), q.view(torch.uint8))
 
 
 def test_release_shapes_accuracy_and_lora_grads() -> None:
-    if not supports_frozen_fp8_device(torch.device("cuda")):
-        print("SKIP: GPU compute capability < (9, 0)")
+    if _skip_if_no_fp8():
         return
-
-    rank = 16
-    scaling = 2.0
-    for dtype in (torch.bfloat16, torch.float16):
+    for dt in (BF16, FP16):
         gen = torch.Generator(device="cuda").manual_seed(29)
-        for label, m_dim, k_dim, n_dim, slice_dims in _RELEASE_SHAPES:
-            if dtype == torch.float16 and label not in ("mlp_down", "attn_o"):
+        for label, m, k, n, slices in _RELEASE_SHAPES:
+            if dt == FP16 and label not in ("mlp_down", "attn_o"):
                 continue
-            w = torch.randn((n_dim, k_dim), generator=gen, device="cuda", dtype=dtype) * (k_dim**-0.5)
-            x_base = torch.randn((m_dim, k_dim), generator=gen, device="cuda", dtype=dtype)
-            cot = torch.randn((m_dim, n_dim), generator=gen, device="cuda", dtype=dtype)
-
-            lora_specs = []
-            wa_list = []
-            wb_list = []
-            offset = 0
-            for length in slice_dims:
-                lora_specs.append((offset, length, scaling))
-                wa_list.append(torch.randn((rank, k_dim), generator=gen, device="cuda", dtype=dtype) * 0.02)
-                wb_list.append(torch.randn((length, rank), generator=gen, device="cuda", dtype=dtype) * 0.02)
-                offset += length
-
-            # BF16/FP16 reference via PackedLinearWithLoRA.
-            x_ref = x_base.clone().requires_grad_(True)
-            wa_ref = [t.clone().requires_grad_(True) for t in wa_list]
-            wb_ref = [t.clone().requires_grad_(True) for t in wb_list]
-            pairs_ref = []
-            for wa, wb in zip(wa_ref, wb_ref, strict=True):
-                pairs_ref.extend([torch.nn.functional.linear(x_ref, wa), wb])
-            out_ref = PackedLinearWithLoRA.apply(x_ref, w, tuple(lora_specs), *pairs_ref)
-            out_ref.backward(cot)
-
+            w, xb = _cr(n, k, gen=gen, dtype=dt, scale=k**-0.5), _cr(m, k, gen=gen, dtype=dt)
+            cot = _cr(m, n, gen=gen, dtype=dt)
+            specs, was, wbs, off = [], [], [], 0
+            for ln in slices:
+                specs.append((off, ln, 2.0))
+                was.append(_cr(16, k, gen=gen, dtype=dt, scale=0.02))
+                wbs.append(_cr(ln, 16, gen=gen, dtype=dt, scale=0.02))
+                off += ln
+            xr = xb.clone().requires_grad_(True)
+            war = [t.clone().requires_grad_(True) for t in was]
+            wbr = [t.clone().requires_grad_(True) for t in wbs]
+            pr = [v for wa, wb in zip(war, wbr, strict=True) for v in (torch.nn.functional.linear(xr, wa), wb)]
+            or_ = PackedLinearWithLoRA.apply(xr, w, tuple(specs), *pr)
+            or_.backward(cot)
             fp8_w = FrozenFP8Weight.from_tensor(w)
             for mode in ("bf16_bwd", "fp8_bwd"):
-                x_f = x_base.clone().requires_grad_(True)
-                wa_f = [t.clone().requires_grad_(True) for t in wa_list]
-                wb_f = [t.clone().requires_grad_(True) for t in wb_list]
-                pairs_f = []
-                for wa, wb in zip(wa_f, wb_f, strict=True):
-                    pairs_f.extend([torch.nn.functional.linear(x_f, wa), wb])
-                out_f = FrozenFP8LinearWithLoRA.apply(x_f, fp8_w, mode, tuple(lora_specs), *pairs_f)
-                out_f.backward(cot)
-
-                fwd_fro = fro_rel_err(out_f, out_ref)
-                dx_fro = fro_rel_err(x_f.grad, x_ref.grad)
-                dwa_fro = max(fro_rel_err(a.grad, r.grad) for a, r in zip(wa_f, wa_ref, strict=True))
-                dwb_fro = max(fro_rel_err(b.grad, r.grad) for b, r in zip(wb_f, wb_ref, strict=True))
-                fwd_mean = _mean_rel_err(out_f, out_ref)
-                dx_mean = _mean_rel_err(x_f.grad, x_ref.grad)
-                print(
-                    f"[accuracy] {label} {dtype} {mode}: "
-                    f"fwd_fro={fwd_fro:.4f} (mean={fwd_mean:.4f}) "
-                    f"dx_fro={dx_fro:.4f} (mean={dx_mean:.4f}) "
-                    f"dwa_fro={dwa_fro:.2e} dwb_fro={dwb_fro:.2e}"
-                )
-                assert fwd_fro < 0.04, f"{label} {dtype} {mode} fwd_fro={fwd_fro:.4f}"
-                assert dx_fro < 0.05, f"{label} {dtype} {mode} dx_fro={dx_fro:.4f}"
-                assert dwa_fro < 1e-4, f"{label} {dtype} {mode} dwa_fro={dwa_fro:.4e}"
-                assert dwb_fro < 1e-4, f"{label} {dtype} {mode} dwb_fro={dwb_fro:.4e}"
+                xf = xb.clone().requires_grad_(True)
+                waf = [t.clone().requires_grad_(True) for t in was]
+                wbf = [t.clone().requires_grad_(True) for t in wbs]
+                pf = [v for wa, wb in zip(waf, wbf, strict=True) for v in (torch.nn.functional.linear(xf, wa), wb)]
+                of = FrozenFP8LinearWithLoRA.apply(xf, fp8_w, mode, tuple(specs), *pf)
+                of.backward(cot)
+                assert fro_rel_err(of, or_) < 0.04 and fro_rel_err(xf.grad, xr.grad) < 0.05
+                assert max(fro_rel_err(a.grad, r.grad) for a, r in zip(waf, war, strict=True)) < 1e-4
+                assert max(fro_rel_err(b.grad, r.grad) for b, r in zip(wbf, wbr, strict=True)) < 1e-4
 
 
 def test_packed_peft_vram_savings_and_warmup() -> None:
-    if not supports_frozen_fp8_device(torch.device("cuda")):
-        print("SKIP: GPU compute capability < (9, 0)")
+    if _skip_if_no_fp8():
         return
-
-    class _Block(nn.Module):
-        def __init__(self):
-            super().__init__()
-            self.mlp = nn.Module()
-            self.mlp.gate_proj = nn.Linear(6656, 19968, bias=False)
-            self.mlp.up_proj = nn.Linear(6656, 19968, bias=False)
-            self.mlp.down_proj = nn.Linear(19968, 6656, bias=False)
-
+    base = nn.Module()
+    base.mlp = nn.Module()
+    base.mlp.gate_proj, base.mlp.up_proj = nn.Linear(6656, 19968, bias=False), nn.Linear(6656, 19968, bias=False)
+    base.mlp.down_proj = nn.Linear(19968, 6656, bias=False)
     torch.cuda.empty_cache()
     torch.manual_seed(3)
-    base = _Block().to(device="cuda", dtype=torch.bfloat16)
+    base = base.to(device="cuda", dtype=BF16)
     for p in base.parameters():
         p.requires_grad_(False)
-    peft_model = get_peft_model(
-        base,
-        LoraConfig(r=16, lora_alpha=32, target_modules=r"mlp\.(gate_proj|up_proj|down_proj)"),
+    pm = get_peft_model(
+        base, LoraConfig(r=16, lora_alpha=32, target_modules=r"mlp\.(gate_proj|up_proj|down_proj)")
     ).train()
-
-    # Verify warm_frozen_fp8_kernels + warm_lora_dropout_kernels prevent mid-step Triton recompilation.
-    _clear_kernel_caches()
+    for fn in _KERNEL_FUNCTIONS:
+        fn.device_caches.clear()
     with env_pinned("HALO_FROZEN_FP8_BASE", "fp8_bwd"):
-        warm_frozen_fp8_kernels(peft_model)
-        warm_lora_dropout_kernels(peft_model)
-    warm_count = _compiled_binaries()
-    assert warm_count > 0, "warm_frozen_fp8_kernels compiled nothing"
-
+        warm_frozen_fp8_kernels(pm)
+        warm_lora_dropout_kernels(pm)
+    wc = _compiled_binaries()
+    assert wc > 0
     torch.cuda.synchronize()
     alloc_before = torch.cuda.memory_allocated()
-
-    mlp = peft_model.base_model.model.mlp
+    mlp = pm.base_model.model.mlp
     for seq in (15, 512, 1024):
-        x = torch.randn((1, seq, 6656), device="cuda", dtype=torch.bfloat16, requires_grad=True)
-        gate_up = run_packed_projection(
-            mlp, "_halo_packed_gate_up_w", (mlp.gate_proj, mlp.up_proj), x, fp8_mode="fp8_bwd"
-        )
-        assert gate_up is not None and isinstance(mlp._halo_packed_gate_up_w, FrozenFP8PackedBase)
-        h = gate_up[..., :19968]
-        out = run_packed_projection(mlp, "_halo_packed_down_w", (mlp.down_proj,), h, fp8_mode="fp8_bwd")
-        assert out is not None and isinstance(mlp._halo_packed_down_w, FrozenFP8PackedBase)
+        x = _cr(1, seq, 6656, grad=True)
+        gu = run_packed_projection(mlp, "_halo_packed_gate_up_w", (mlp.gate_proj, mlp.up_proj), x, fp8_mode="fp8_bwd")
+        out = run_packed_projection(mlp, "_halo_packed_down_w", (mlp.down_proj,), gu[..., :19968], fp8_mode="fp8_bwd")
+        assert isinstance(mlp._halo_packed_gate_up_w, FrozenFP8PackedBase)
+        assert isinstance(mlp._halo_packed_down_w, FrozenFP8PackedBase)
         out.sum().backward()
-        peft_model.zero_grad(set_to_none=True)
-        del x, gate_up, h, out
-
-    assert _compiled_binaries() == warm_count, (
-        f"recompiled {_compiled_binaries() - warm_count} FP8 Triton binaries after warm-up"
-    )
-
+        pm.zero_grad(set_to_none=True)
+        del x, gu, out
+    assert _compiled_binaries() == wc
     torch.cuda.synchronize()
-    alloc_after = torch.cuda.memory_allocated()
-    saved_mib = (alloc_before - alloc_after) / (1024**2)
-    print(
-        f"[vram] 1-layer MLP BF16={alloc_before / 1024**2:.1f} MiB -> FP8={alloc_after / 1024**2:.1f} MiB (saved {saved_mib:.1f} MiB)"
-    )
-    assert saved_mib > 350.0, f"expected >350 MiB saved on 1-layer MLP, got {saved_mib:.1f} MiB"
-
-    # state_dict and merge_and_unload restore full BF16 weights cleanly.
-    sd = peft_model.state_dict()
+    assert (alloc_before - torch.cuda.memory_allocated()) / (1024**2) > 350.0
+    sd = pm.state_dict()
     assert sd["base_model.model.mlp.gate_proj.base_layer.weight"].shape == (19968, 6656)
     assert sd["base_model.model.mlp.down_proj.base_layer.weight"].shape == (6656, 19968)
-    merged = copy.deepcopy(peft_model).merge_and_unload()
-    assert merged.mlp.gate_proj.weight.shape == (19968, 6656)
-    assert merged.mlp.down_proj.weight.shape == (6656, 19968)
+    merged = copy.deepcopy(pm).merge_and_unload()
+    assert merged.mlp.gate_proj.weight.shape == (19968, 6656) and merged.mlp.down_proj.weight.shape == (6656, 19968)
 
 
 def test_microbenchmark_speedup() -> None:
-    if not supports_frozen_fp8_device(torch.device("cuda")):
-        print("SKIP: GPU compute capability < (9, 0)")
+    if _skip_if_no_fp8():
         return
 
-    rank = 16
-    warmup_iters = 5
-    bench_iters = 20
-
     def _time_ms(fn) -> float:
-        for _ in range(warmup_iters):
+        for _ in range(5):
             fn()
         torch.cuda.synchronize()
-        start = torch.cuda.Event(enable_timing=True)
-        end = torch.cuda.Event(enable_timing=True)
-        start.record()
-        for _ in range(bench_iters):
+        st, en = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
+        st.record()
+        for _ in range(20):
             fn()
-        end.record()
+        en.record()
         torch.cuda.synchronize()
-        return start.elapsed_time(end) / bench_iters
+        return st.elapsed_time(en) / 20
 
-    for label, m_dim, k_dim, n_dim, slice_dims in (
-        ("mlp_gate_up [4096x6656->39936]", 4096, 6656, 39936, (19968, 19968)),
-        ("mlp_down    [4096x19968->6656]", 4096, 19968, 6656, (6656,)),
+    for label, m, k, n, slices in (
+        ("mlp_gate_up", 4096, 6656, 39936, (19968, 19968)),
+        ("mlp_down", 4096, 19968, 6656, (6656,)),
     ):
-        w = torch.randn((n_dim, k_dim), device="cuda", dtype=torch.bfloat16) * (k_dim**-0.5)
-        fp8_w = FrozenFP8Weight.from_tensor(w)
-        x = torch.randn((m_dim, k_dim), device="cuda", dtype=torch.bfloat16, requires_grad=True)
-        cot = torch.randn((m_dim, n_dim), device="cuda", dtype=torch.bfloat16)
-        specs = []
-        pairs = []
-        offset = 0
-        for length in slice_dims:
-            specs.append((offset, length, 2.0))
-            pairs.append(torch.randn((m_dim, rank), device="cuda", dtype=torch.bfloat16, requires_grad=True))
-            pairs.append(torch.randn((length, rank), device="cuda", dtype=torch.bfloat16, requires_grad=True))
-            offset += length
-        specs_t = tuple(specs)
+        w = _cr(n, k, scale=k**-0.5)
+        fp8_w, x, cot = FrozenFP8Weight.from_tensor(w), _cr(m, k, grad=True), _cr(m, n)
+        specs, pairs, off = [], [], 0
+        for ln in slices:
+            specs.append((off, ln, 2.0))
+            pairs.extend((_cr(m, 16, grad=True), _cr(ln, 16, grad=True)))
+            off += ln
 
-        def _run_bf16():
-            y = PackedLinearWithLoRA.apply(x, w, specs_t, *pairs)
+        def _step(mode=None, specs_t=tuple(specs), w=w, fp8_w=fp8_w, x=x, cot=cot, pairs=pairs):
+            y = (
+                PackedLinearWithLoRA.apply(x, w, specs_t, *pairs)
+                if mode is None
+                else FrozenFP8LinearWithLoRA.apply(x, fp8_w, mode, specs_t, *pairs)
+            )
             y.backward(cot)
             x.grad = None
             for p in pairs:
                 p.grad = None
 
-        def _run_fp8(mode):
-            y = FrozenFP8LinearWithLoRA.apply(x, fp8_w, mode, specs_t, *pairs)
-            y.backward(cot)
-            x.grad = None
-            for p in pairs:
-                p.grad = None
-
-        t_bf16 = _time_ms(_run_bf16)
-        t_bf16_bwd = _time_ms(lambda: _run_fp8("bf16_bwd"))
-        t_fp8_bwd = _time_ms(lambda: _run_fp8("fp8_bwd"))
+        tb, t_b16, t_f8 = _time_ms(_step), _time_ms(lambda: _step("bf16_bwd")), _time_ms(lambda: _step("fp8_bwd"))
         print(
-            f"[bench] {label}: bf16={t_bf16:.3f} ms | "
-            f"bf16_bwd={t_bf16_bwd:.3f} ms ({t_bf16 / t_bf16_bwd:.2f}x) | "
-            f"fp8_bwd={t_fp8_bwd:.3f} ms ({t_bf16 / t_fp8_bwd:.2f}x)"
+            f"[bench] {label}: bf16={tb:.3f} ms | bf16_bwd={t_b16:.3f} ms ({tb / t_b16:.2f}x) | fp8_bwd={t_f8:.3f} ms ({tb / t_f8:.2f}x)"
         )
 
 
 def test_x_source_activation_pruning_parity() -> None:
-    if not supports_frozen_fp8_device(torch.device("cuda")):
-        print("SKIP: GPU compute capability < (9, 0)")
+    if _skip_if_no_fp8():
         return
-
-    gen = torch.Generator(device="cuda").manual_seed(79)
-    m, k, n_out, rank = 1024, 4096, 4096, 32
-    dtype = torch.bfloat16
-    w_base = torch.randn((n_out, k), generator=gen, device="cuda", dtype=dtype) * (k**-0.5)
-    fp8_w = FrozenFP8Weight.from_tensor(w_base)
-    wa_init = torch.randn((rank, k), generator=gen, device="cuda", dtype=dtype) * 0.02
-    wb_init = torch.randn((n_out, rank), generator=gen, device="cuda", dtype=dtype) * 0.02
-    cot = torch.randn((m, n_out), generator=gen, device="cuda", dtype=dtype)
-    specs = ((0, n_out, 2.0),)
-
-    h = torch.randn((m, k), generator=gen, device="cuda", dtype=dtype) * 0.5
-    w_norm = torch.randn((k,), generator=gen, device="cuda", dtype=dtype) * 0.2
+    gen, m, k, n, rank = torch.Generator(device="cuda").manual_seed(79), 1024, 4096, 4096, 32
+    wb_base = _cr(n, k, gen=gen, scale=k**-0.5)
+    fp8_w = FrozenFP8Weight.from_tensor(wb_base)
+    wa0, wb0 = _cr(rank, k, gen=gen, scale=0.02), _cr(n, rank, gen=gen, scale=0.02)
+    cot, specs = _cr(m, n, gen=gen), ((0, n, 2.0),)
+    h, wn = _cr(m, k, gen=gen, scale=0.5), _cr(k, gen=gen, scale=0.2)
     rstd = torch.rsqrt(h.float().pow(2).mean(dim=-1) + 1e-5)
-    x_rms = ((h.float() * rstd[:, None]) * (1.0 + w_norm.float()[None, :])).to(dtype)
-
-    gate_up = torch.randn((m, 2 * k), generator=gen, device="cuda", dtype=dtype) * 0.5
-    g_h, u_h = gate_up[:, :k].float(), gate_up[:, k:].float()
-    x_glu = (g_h * torch.sigmoid(g_h) * u_h).to(dtype)
-
-    attn_out = torch.randn((m, k), generator=gen, device="cuda", dtype=dtype) * 0.5
-    qkvg = torch.randn((m, 2 * k + 512), generator=gen, device="cuda", dtype=dtype) * 0.5
-    gate = qkvg[:, k + 512 :]
-    x_sig = (attn_out.float() * torch.sigmoid(gate.float())).to(dtype)
-
-    for label, x_val, x_src in (
-        ("centered_rms", x_rms, (X_SRC_CENTERED_RMSNORM, h, w_norm, rstd)),
-        ("packed_silu", x_glu, (X_SRC_PACKED_SILU_MUL, gate_up)),
-        ("sigmoid_mul", x_sig, (X_SRC_SIGMOID_MUL, attn_out, gate)),
-    ):
+    x_rms = ((h.float() * rstd[:, None]) * (1.0 + wn.float()[None, :])).to(BF16)
+    gu = _cr(m, 2 * k, gen=gen, scale=0.5)
+    x_glu = (gu[:, :k].float() * torch.sigmoid(gu[:, :k].float()) * gu[:, k:].float()).to(BF16)
+    ao, gate = _cr(m, k, gen=gen, scale=0.5), _cr(m, 2 * k + 512, gen=gen, scale=0.5)[:, k + 512 :]
+    x_sig = (ao.float() * torch.sigmoid(gate.float())).to(BF16)
+    cases = (
+        ("rms", x_rms, (X_SRC_CENTERED_RMSNORM, h, wn, rstd)),
+        ("glu", x_glu, (X_SRC_PACKED_SILU_MUL, gu)),
+        ("sig", x_sig, (X_SRC_SIGMOID_MUL, ao, gate)),
+    )
+    for label, xv, xsrc in cases:
         for p in (0.0, 0.05):
             for use_fp8 in (False, True):
-                x_ref = x_val.clone().requires_grad_(True)
-                wa_ref = wa_init.clone().requires_grad_(True)
-                wb_ref = wb_init.clone().requires_grad_(True)
-                torch.manual_seed(1234)
-                if use_fp8:
-                    out_ref = FrozenFP8LinearWithFusedLoRA.apply(x_ref, fp8_w, "fp8_bwd", specs, p, wa_ref, wb_ref)
-                else:
-                    out_ref = PackedLinearWithFusedLoRA.apply(x_ref, w_base, specs, p, wa_ref, wb_ref)
-                out_ref.backward(cot)
 
-                x_pruned = x_val.clone().requires_grad_(True)
-                wa_pruned = wa_init.clone().requires_grad_(True)
-                wb_pruned = wb_init.clone().requires_grad_(True)
-                torch.manual_seed(1234)
-                if use_fp8:
-                    out_p = FrozenFP8LinearWithFusedLoRA.apply(
-                        x_pruned, fp8_w, "fp8_bwd", specs, p, wa_pruned, wb_pruned, x_src
+                def _run(src, xv=xv, p=p, use_fp8=use_fp8):
+                    xi, wa, wb = (
+                        xv.clone().requires_grad_(True),
+                        wa0.clone().requires_grad_(True),
+                        wb0.clone().requires_grad_(True),
                     )
-                else:
-                    out_p = PackedLinearWithFusedLoRA.apply(x_pruned, w_base, specs, p, wa_pruned, wb_pruned, x_src)
-                saved_ptrs = {t.data_ptr() for t in out_p.grad_fn.saved_tensors}
-                assert x_pruned.data_ptr() not in saved_ptrs, f"{label} unexpectedly saved x_2d!"
-                out_p.backward(cot)
+                    torch.manual_seed(1234)
+                    tail = (wa, wb, src) if src is not None else (wa, wb)
+                    out = (
+                        FrozenFP8LinearWithFusedLoRA.apply(xi, fp8_w, "fp8_bwd", specs, p, *tail)
+                        if use_fp8
+                        else PackedLinearWithFusedLoRA.apply(xi, wb_base, specs, p, *tail)
+                    )
+                    saved = xi.data_ptr() in {t.data_ptr() for t in out.grad_fn.saved_tensors}
+                    out.backward(cot)
+                    return out, saved, xi.grad, wa.grad, wb.grad
 
-                assert torch.equal(out_p, out_ref), f"{label} p={p} fp8={use_fp8} fwd mismatch"
-                assert torch.equal(x_pruned.grad, x_ref.grad), f"{label} p={p} fp8={use_fp8} dx mismatch"
-                assert torch.equal(wb_pruned.grad, wb_ref.grad), f"{label} p={p} fp8={use_fp8} dwb mismatch"
-                dwa_err = fro_rel_err(wa_pruned.grad, wa_ref.grad)
-                assert dwa_err < 2.5e-2, f"{label} p={p} fp8={use_fp8} dwa_err={dwa_err:.4e}"
+                or_, _, dxr, gwar, gwbr = _run(None)
+                op, saved_p, dxp, gwap, gwbp = _run(xsrc)
+                assert not saved_p and torch.equal(op, or_) and torch.equal(dxp, dxr) and torch.equal(gwbp, gwbr)
+                assert fro_rel_err(gwap, gwar) < 2.5e-2, f"{label} p={p} fp8={use_fp8}"
 
 
 @gpu_test_main(exact_world_size=1, prefix="frozen_lora_linear", partial_state=False)

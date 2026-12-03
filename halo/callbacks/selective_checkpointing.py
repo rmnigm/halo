@@ -40,9 +40,8 @@ FP8_COL_CACHE_SAFETY_RESERVE_BYTES = 2 * 2**30
 
 
 def _predict_selective_peak(step: StepMemory, num_layers: int, checkpointed: set[int]) -> int:
-    """Peak allocated bytes when ``checkpointed`` layer indices remain checkpointed. When the final layer
-    ``num_layers - 1`` is uncheckpointed, it runs backward first without recomputing and frees its saved activations
-    before any earlier layer recomputes, so at most ``uncheckpointed - 1`` earlier layers coexist in backward."""
+    """Peak allocated bytes when ``checkpointed`` layer indices remain checkpointed (last uncheckpointed layer frees
+    before earlier recompute)."""
     checkpointed_count = len(checkpointed)
     if checkpointed_count == num_layers:
         return max(step.head_phase_peak, step.backward_peak, step.peak)
@@ -51,18 +50,14 @@ def _predict_selective_peak(step: StepMemory, num_layers: int, checkpointed: set
     head_phase = step.head_phase_peak + uncheckpointed * per_layer_extra
     if checkpointed_count == 0:
         backward = step.backward_peak + uncheckpointed * per_layer_extra - step.layer_recompute_bytes
-    elif (num_layers - 1) not in checkpointed:
-        backward = step.backward_peak + max(0, uncheckpointed - 1) * per_layer_extra
     else:
-        backward = step.backward_peak + uncheckpointed * per_layer_extra
+        coexisting = max(0, uncheckpointed - 1) if (num_layers - 1) not in checkpointed else uncheckpointed
+        backward = step.backward_peak + coexisting * per_layer_extra
     return max(head_phase, backward, step.peak)
 
 
 def _resolve_selective_checkpointed_layers(
-    step: StepMemory,
-    num_layers: int,
-    budget_bytes: int,
-    layer_types: Sequence[str] | None,
+    step: StepMemory, num_layers: int, budget_bytes: int, layer_types: Sequence[str] | None
 ) -> tuple[set[int], int]:
     """Smallest checkpointed layer subset (prioritizing ``full_attention`` uncheckpointed) whose predicted peak fits
     ``budget_bytes``, with that prediction; falls back to full checkpointing when none fits."""
@@ -87,8 +82,7 @@ class _TokenAwareStepMemoryProbe(StepMemoryProbe):
         if not in_backward_pass():
             hidden = args[0] if args and isinstance(args[0], torch.Tensor) else kwargs.get("hidden_states")
             if isinstance(hidden, torch.Tensor) and hidden.ndim >= 2:
-                tokens = hidden.numel() // max(hidden.shape[-1], 1)
-                self.max_measured_tokens = max(self.max_measured_tokens, tokens)
+                self.max_measured_tokens = max(self.max_measured_tokens, hidden.numel() // max(hidden.shape[-1], 1))
         prev_input = self._layer_input
         out = super()._measure(function, *args, **kwargs)
         self._layer_input = max(prev_input, self._layer_input)
@@ -108,21 +102,20 @@ class SelectiveCheckpointingCallback(TrainerCallback):
         total_device_bytes: int | None = None,
         reader: MemoryReader = CUDA_MEMORY,
     ) -> None:
-        self.max_tokens = max_tokens
-        self.budget_fraction = budget_fraction
-        self.total_device_bytes = total_device_bytes
-        self.reader = reader
+        self.max_tokens, self.budget_fraction, self.total_device_bytes, self.reader = (
+            max_tokens,
+            budget_fraction,
+            total_device_bytes,
+            reader,
+        )
         self.checkpointed_indices: set[int] | None = None
-        self.cached_fp8_col_count: int = 0
-        self._steps_begun = 0
+        self.cached_fp8_col_count, self._steps_begun, self._decided = 0, 0, False
         self._probe: _TokenAwareStepMemoryProbe | None = None
-        self._decided = False
 
     def on_step_begin(self, args, state, control, model=None, **kwargs):
         self._steps_begun += 1
         if not self._decided and self._steps_begun == MEASURE_STEP and model is not None:
-            # Release stale reserved blocks from model load, media offload, or step-1 lazy weight packing/quantization
-            # so reserved_peak on MEASURE_STEP reflects steady-state fragmentation instead of pre-step load peaks.
+            # Release stale reserved blocks from load/offload/step-1 lazy packing so reserved_peak reflects steady state.
             if self.reader is CUDA_MEMORY and torch.cuda.is_available():
                 torch.cuda.empty_cache()
             self._probe = _TokenAwareStepMemoryProbe(model, self.reader)
@@ -134,21 +127,16 @@ class SelectiveCheckpointingCallback(TrainerCallback):
     def on_step_end(self, args, state, control, model=None, **kwargs):
         if self._probe is None:
             return
-        probe, self._probe = self._probe, None
+        probe, self._probe, self._decided = self._probe, None, True
         reading = probe.close()
-        self._decided = True
         if rank_max([1 if reading is None else 0])[0]:
             if is_global_main_process():
                 logger.info(
-                    "Selective gradient checkpointing skipped: no checkpointed layer recomputed at the measured step."
+                    "Selective gradient checkpointing skipped: no checkpointed layer recomputed at measured step."
                 )
             return
-
-        layers = plan_layers(model)
-        num_layers = len(layers)
-        if num_layers == 0:
+        if not (num_layers := len(plan_layers(model))):
             return
-
         local = (
             scale_step_memory_for_max_tokens(
                 reading,
@@ -161,54 +149,44 @@ class SelectiveCheckpointingCallback(TrainerCallback):
             else reading
         )
         world = step_memory_across_ranks(local)
-        total_device_bytes = self.total_device_bytes
-        if total_device_bytes is None:
-            total_device_bytes = rank_min(
-                [torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory]
-            )[0]
-        fraction = selective_gc_budget_fraction() if self.budget_fraction is None else self.budget_fraction
-        budget = plan_budget_bytes_for_fraction(world, total_device_bytes, fraction)
-
-        base = base_transformers_model(model)
-        cfg = getattr(base, "config", None)
+        total_bytes = (
+            self.total_device_bytes
+            if self.total_device_bytes is not None
+            else rank_min([torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory])[0]
+        )
+        budget = plan_budget_bytes_for_fraction(
+            world,
+            total_bytes,
+            selective_gc_budget_fraction() if self.budget_fraction is None else self.budget_fraction,
+        )
+        cfg = getattr(base_transformers_model(model), "config", None)
         layer_types = getattr(text_config(cfg), "layer_types", None) if cfg is not None else None
         checkpointed, predicted = _resolve_selective_checkpointed_layers(world, num_layers, budget, layer_types)
 
         fp8_candidates = list(iter_frozen_fp8_weights(model, mode="fp8_bwd"))
         cached_fp8_targets: list[tuple[str, FrozenFP8Weight]] = []
-        cum_cache_bytes = 0
+        cum_bytes = 0
         if not checkpointed and predicted + FP8_COL_CACHE_SAFETY_RESERVE_BYTES < budget:
             for owner_key, fw in fp8_candidates:
-                extra_bytes = 0 if fw.w_col_cache is not None else fw.w_fp8.numel() * fw.w_fp8.element_size()
-                if (
-                    extra_bytes > 0
-                    and predicted + cum_cache_bytes + extra_bytes + FP8_COL_CACHE_SAFETY_RESERVE_BYTES <= budget
-                ):
+                extra = 0 if fw.w_col_cache is not None else fw.w_fp8.numel() * fw.w_fp8.element_size()
+                if extra > 0 and predicted + cum_bytes + extra + FP8_COL_CACHE_SAFETY_RESERVE_BYTES <= budget:
                     cached_fp8_targets.append((owner_key, fw))
-                    cum_cache_bytes += extra_bytes
+                    cum_bytes += extra
 
         reject_divergent_settings(
-            {
-                "checkpointed_layers": sorted(checkpointed),
-                "cached_fp8_col_layers": [key for key, _ in cached_fp8_targets],
-            },
+            {"checkpointed_layers": sorted(checkpointed), "cached_fp8_col_layers": [k for k, _ in cached_fp8_targets]},
             "The selective gradient-checkpointing plan",
             "Set HALO_SELECTIVE_GC=0 to keep full checkpointing.",
         )
-
         applied = apply_checkpointed_layer_indices(model, checkpointed)
         cached_bytes = sum(fw.cache_col_major() for _, fw in cached_fp8_targets)
-        self.checkpointed_indices = checkpointed
-        self.cached_fp8_col_count = len(cached_fp8_targets)
+        self.checkpointed_indices, self.cached_fp8_col_count = checkpointed, len(cached_fp8_targets)
 
         if is_global_main_process():
-            gib = 2**30
-            full_detail = ""
+            gib, full_detail = 2**30, ""
             if layer_types is not None and len(layer_types) == num_layers:
-                full_total = sum(kind == "full_attention" for kind in layer_types)
-                full_unckpt = sum(
-                    kind == "full_attention" and idx not in checkpointed for idx, kind in enumerate(layer_types)
-                )
+                full_total = sum(k == "full_attention" for k in layer_types)
+                full_unckpt = sum(k == "full_attention" and i not in checkpointed for i, k in enumerate(layer_types))
                 full_detail = f", full_attention uncheckpointed={full_unckpt}/{full_total}"
             step_num = getattr(state, "global_step", self._steps_begun)
             logger.info(

@@ -19,6 +19,7 @@ from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.head_transform import MuseHeadTransform
 from halo.models.packed_lora import (
     FrozenFP8PackedBase,
+    has_module_hooks,
     resolve_packable_projections,
     restore_packed_base_weights,
 )
@@ -30,7 +31,7 @@ _PATCHED_ATTR = "_halo_muse_glimmer_fused_head"
 _PACKED_LM_HEAD_ATTR = "_halo_packed_lm_head"
 _FUSED_DTYPES = frozenset({torch.bfloat16, torch.float16, torch.float32})
 _HEAD_ONLY_ARGS = frozenset(
-    {
+    (
         "labels",
         "shift_labels",
         "logits_to_keep",
@@ -40,7 +41,7 @@ _HEAD_ONLY_ARGS = frozenset(
         "use_token_scaling",
         "ignore_index",
         "label_smoothing",
-    }
+    )
 )
 
 
@@ -51,10 +52,7 @@ def _can_fuse_lm_head(lm_head: nn.Module | None) -> bool:
         and lm_head.bias is None
         and type(lm_head.weight) is nn.Parameter
         and type(lm_head.weight.data) is torch.Tensor
-        and not lm_head._forward_hooks
-        and not lm_head._forward_pre_hooks
-        and not lm_head._backward_hooks
-        and not lm_head._backward_pre_hooks
+        and not has_module_hooks(lm_head)
         and lm_head.weight.is_cuda
         and lm_head.weight.dtype in _FUSED_DTYPES
     )
@@ -64,64 +62,45 @@ def _shares_input_embeddings(model: nn.Module, lm_head: nn.Linear) -> bool:
     """True when ``lm_head.weight`` is tied to or aliases any parameter of the input embeddings (including PEFT
     ``ModulesToSaveWrapper``'s ``original_module`` / ``modules_to_save`` copies)."""
     get_emb = getattr(model, "get_input_embeddings", None)
-    if not callable(get_emb):
+    if (emb := get_emb() if callable(get_emb) else None) is None:
         return False
-    emb = get_emb()
-    if emb is None:
-        return False
-    head_w = lm_head.weight
-    head_ptr = (
-        head_w.untyped_storage().data_ptr() if type(head_w.data) is torch.Tensor and head_w.numel() > 0 else None
+    hw = lm_head.weight
+    hptr = hw.untyped_storage().data_ptr() if (type(hw.data) is torch.Tensor and hw.numel() > 0) else None
+    params = emb.parameters() if isinstance(emb, nn.Module) else (getattr(emb, "weight", None),)
+    return any(
+        w is hw
+        or (
+            hptr is not None
+            and type(w.data) is torch.Tensor
+            and w.numel() > 0
+            and w.untyped_storage().data_ptr() == hptr
+        )
+        for w in params
+        if w is not None
     )
-    emb_params = emb.parameters() if isinstance(emb, nn.Module) else (getattr(emb, "weight", None),)
-    for emb_w in emb_params:
-        if emb_w is None:
-            continue
-        if emb_w is head_w:
-            return True
-        if (
-            head_ptr is not None
-            and type(emb_w.data) is torch.Tensor
-            and emb_w.numel() > 0
-            and emb_w.untyped_storage().data_ptr() == head_ptr
-        ):
-            return True
-    return False
 
 
 def _resolve_fp8_lm_head(
-    model: nn.Module,
-    lm_head: nn.Linear,
-    hidden_states: torch.Tensor,
+    model: nn.Module, lm_head: nn.Linear, hidden_states: torch.Tensor
 ) -> FrozenFP8PackedBase | None:
     """Lazily quantize an untied frozen BF16/FP16 ``lm_head`` to row-wise FP8 via ``packed_lora`` lifecycle hooks."""
     if _shares_input_embeddings(model, lm_head):
         return None
-    packed_info = resolve_packable_projections(model, _PACKED_LM_HEAD_ATTR, (lm_head,), hidden_states)
-    if packed_info is not None and isinstance(packed_info[0], FrozenFP8PackedBase):
-        return packed_info[0]
+    if (
+        info := resolve_packable_projections(model, _PACKED_LM_HEAD_ATTR, (lm_head,), hidden_states)
+    ) is not None and isinstance(info[0], FrozenFP8PackedBase):
+        return info[0]
     if lm_head.weight.numel() == 0:
         restore_packed_base_weights(model, _PACKED_LM_HEAD_ATTR)
     return None
 
 
-def _is_zero_logits_to_keep(value: object) -> bool:
-    return isinstance(value, int) and not isinstance(value, bool) and value == 0
-
-
-def _build_output(
-    output_cls: type,
-    output_fields: frozenset[str],
-    outputs: object,
-    *,
-    loss: torch.Tensor,
-    logits: torch.Tensor | None,
-    token_accuracy: torch.Tensor | None,
-):
-    kwargs: dict[str, Any] = {"loss": loss, "logits": logits}
-    for name in output_fields:
-        if name not in kwargs and hasattr(outputs, name):
-            kwargs[name] = getattr(outputs, name)
+def _build_output(output_cls: type, output_fields: frozenset[str], outputs: object, *, loss, logits, token_accuracy):
+    kwargs = {
+        "loss": loss,
+        "logits": logits,
+        **{n: getattr(outputs, n) for n in output_fields if n not in ("loss", "logits") and hasattr(outputs, n)},
+    }
     result = output_cls(**kwargs)
     if token_accuracy is not None:
         result.token_accuracy = token_accuracy
@@ -137,75 +116,62 @@ def apply_muse_glimmer_head_patch() -> None:
 
     original_forward = model_cls.forward
     orig_sig = inspect.signature(original_forward)
-    required = ("self", "labels")
-    missing = tuple(name for name in required if name not in orig_sig.parameters)
+    missing = tuple(name for name in ("self", "labels") if name not in orig_sig.parameters)
     if missing:
         raise RuntimeError(
             f"{original_forward.__qualname__} is missing expected parameters {missing} "
             f"(has {tuple(orig_sig.parameters)}): re-derive apply_muse_glimmer_head_patch on this release."
         )
-    var_kw_name = next(
-        (name for name, param in orig_sig.parameters.items() if param.kind is inspect.Parameter.VAR_KEYWORD),
-        None,
-    )
-
-    backbone_sig = inspect.signature(modeling_muse_glimmer.MuseGlimmerModel.forward)
-    backbone_params = backbone_sig.parameters
-    backbone_has_var_kw = any(param.kind is inspect.Parameter.VAR_KEYWORD for param in backbone_params.values())
-
+    var_kw_name = next((n for n, p in orig_sig.parameters.items() if p.kind is inspect.Parameter.VAR_KEYWORD), None)
+    backbone_params = inspect.signature(modeling_muse_glimmer.MuseGlimmerModel.forward).parameters
+    backbone_has_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in backbone_params.values())
     output_cls = getattr(modeling_muse_glimmer, "MuseGlimmerCausalLMOutputWithPast", CausalLMOutputWithPast)
     output_fields = frozenset(f.name for f in dataclasses.fields(output_cls))
 
     @functools.wraps(original_forward)
     def forward(self, *args, **kwargs):
         lm_head = getattr(self, "lm_head", None)
-        if (
-            not muse_glimmer_fused_head_enabled()
-            or not self.training
-            or not torch.is_grad_enabled()
-            or not _can_fuse_lm_head(lm_head)
+        if not (
+            muse_glimmer_fused_head_enabled()
+            and self.training
+            and torch.is_grad_enabled()
+            and _can_fuse_lm_head(lm_head)
         ):
             return original_forward(self, *args, **kwargs)
 
         bound = orig_sig.bind(self, *args, **kwargs)
         extra_kwargs = dict(bound.arguments.get(var_kw_name, ())) if var_kw_name else {}
-        labels = bound.arguments.get("labels", extra_kwargs.get("labels"))
-        shift_labels = bound.arguments.get("shift_labels", extra_kwargs.get("shift_labels"))
-        if labels is None and shift_labels is None:
-            return original_forward(self, *args, **kwargs)
 
-        skip_logits = bound.arguments.get("skip_logits", extra_kwargs.get("skip_logits"))
-        logits_to_keep = bound.arguments.get("logits_to_keep", extra_kwargs.get("logits_to_keep", 0))
-        return_dict = bound.arguments.get("return_dict", extra_kwargs.get("return_dict"))
-        use_token_scaling = bound.arguments.get("use_token_scaling", extra_kwargs.get("use_token_scaling", False))
-        ignore_index = bound.arguments.get("ignore_index", extra_kwargs.get("ignore_index", -100))
-        label_smoothing = bound.arguments.get("label_smoothing", extra_kwargs.get("label_smoothing", 0.0))
+        def _arg(name: str, default=None):
+            return bound.arguments.get(name, extra_kwargs.get(name, default))
+
+        labels, shift_labels = _arg("labels"), _arg("shift_labels")
+        logits_to_keep, return_dict = _arg("logits_to_keep", 0), _arg("return_dict")
         if (
-            skip_logits is False
-            or not _is_zero_logits_to_keep(logits_to_keep)
+            (labels is None and shift_labels is None)
+            or _arg("skip_logits") is False
+            or not (isinstance(logits_to_keep, int) and not isinstance(logits_to_keep, bool) and logits_to_keep == 0)
             or return_dict is False
             or (return_dict is None and not getattr(self.config, "use_return_dict", True))
-            or use_token_scaling
-            or ignore_index != -100
-            or label_smoothing != 0
+            or _arg("use_token_scaling", False)
+            or _arg("ignore_index", -100) != -100
+            or _arg("label_smoothing", 0.0) != 0
         ):
             return original_forward(self, *args, **kwargs)
 
         backbone_kwargs: dict[str, Any] = {
-            name: value
-            for name, value in bound.arguments.items()
-            if name != "self" and name != var_kw_name and name not in _HEAD_ONLY_ARGS
+            **{
+                n: v for n, v in bound.arguments.items() if n not in ("self", var_kw_name) and n not in _HEAD_ONLY_ARGS
+            },
+            **{n: v for n, v in extra_kwargs.items() if n not in _HEAD_ONLY_ARGS},
         }
-        for name, value in extra_kwargs.items():
-            if name not in _HEAD_ONLY_ARGS:
-                backbone_kwargs[name] = value
-        if not backbone_has_var_kw and any(name not in backbone_params for name in backbone_kwargs):
+        if not backbone_has_var_kw and any(n not in backbone_params for n in backbone_kwargs):
             return original_forward(self, *args, **kwargs)
 
         outputs = self.model(**backbone_kwargs)
         last_hidden_state = outputs.last_hidden_state
         transform = MuseHeadTransform.transform(self.config)
-        num_items_in_batch = bound.arguments.get("num_items_in_batch", extra_kwargs.get("num_items_in_batch"))
+        num_items_in_batch = _arg("num_items_in_batch")
 
         if last_hidden_state.is_cuda and last_hidden_state.dtype in _FUSED_DTYPES:
             fp8_base = _resolve_fp8_lm_head(self, lm_head, last_hidden_state)
@@ -222,12 +188,7 @@ def apply_muse_glimmer_head_patch() -> None:
                 fp8_bwd_mode=fp8_base.mode if fp8_base is not None else None,
             )
             return _build_output(
-                output_cls,
-                output_fields,
-                outputs,
-                loss=loss,
-                logits=None,
-                token_accuracy=token_accuracy,
+                output_cls, output_fields, outputs, loss=loss, logits=None, token_accuracy=token_accuracy
             )
 
         logits = transform.project(lm_head, last_hidden_state)
@@ -238,14 +199,7 @@ def apply_muse_glimmer_head_patch() -> None:
             vocab_size=self.config.get_text_config().vocab_size,
             num_items_in_batch=num_items_in_batch,
         )
-        return _build_output(
-            output_cls,
-            output_fields,
-            outputs,
-            loss=loss,
-            logits=logits,
-            token_accuracy=None,
-        )
+        return _build_output(output_cls, output_fields, outputs, loss=loss, logits=logits, token_accuracy=None)
 
     setattr(forward, _PATCHED_ATTR, True)
     patch_layer_forward(model_cls, forward)

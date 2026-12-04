@@ -1,5 +1,5 @@
 """Full-attention-prioritized selective gradient checkpointing, measured at step 2 and applied from step 3 on, with
-leftover-headroom caching of column-major frozen FP8 weight transposes."""
+Blackwell NVFP4 backward weight caching and leftover-headroom FP8 col-major caching."""
 
 from __future__ import annotations
 
@@ -37,6 +37,8 @@ logger = logging.getLogger(__name__)
 
 # Headroom floor kept free before caching column-major FP8 transposes so allocator bursts never OOM.
 FP8_COL_CACHE_SAFETY_RESERVE_BYTES = 2 * 2**30
+# Minimum per-layer recompute footprint at which trading sliding-layer activation caches for NVFP4-bwd pays off.
+NVFP4_BWD_TRADE_MIN_LAYER_BYTES = 2 * 2**30
 
 
 def _predict_selective_peak(step: StepMemory, num_layers: int, checkpointed: set[int]) -> int:
@@ -164,14 +166,48 @@ class SelectiveCheckpointingCallback(TrainerCallback):
         checkpointed, predicted = _resolve_selective_checkpointed_layers(world, num_layers, budget, layer_types)
 
         fp8_candidates = list(iter_frozen_fp8_weights(model, mode="fp8_bwd"))
+        nvfp4_candidates = sorted(
+            ((k, fw) for k, fw in fp8_candidates if fw.uses_nvfp4_bwd_cache),
+            key=lambda item: (-item[1].w_fp8.numel(), item[0]),
+        )
+        fp8_only_candidates = [(k, fw) for k, fw in fp8_candidates if not fw.uses_nvfp4_bwd_cache]
+
         cached_fp8_targets: list[tuple[str, FrozenFP8Weight]] = []
         cum_bytes = 0
-        if not checkpointed and predicted + FP8_COL_CACHE_SAFETY_RESERVE_BYTES < budget:
-            for owner_key, fw in fp8_candidates:
-                extra = 0 if fw.w_col_cache is not None else fw.w_fp8.numel() * fw.w_fp8.element_size()
-                if extra > 0 and predicted + cum_bytes + extra + FP8_COL_CACHE_SAFETY_RESERVE_BYTES <= budget:
-                    cached_fp8_targets.append((owner_key, fw))
-                    cum_bytes += extra
+        if not checkpointed:
+            if predicted + FP8_COL_CACHE_SAFETY_RESERVE_BYTES < budget:
+                for owner_key, fw in (*nvfp4_candidates, *fp8_only_candidates):
+                    extra = fw.col_cache_bytes
+                    if extra > 0 and predicted + cum_bytes + extra + FP8_COL_CACHE_SAFETY_RESERVE_BYTES <= budget:
+                        cached_fp8_targets.append((owner_key, fw))
+                        cum_bytes += extra
+        elif nvfp4_candidates:
+            has_full_attn = (
+                layer_types is not None
+                and len(layer_types) == num_layers
+                and any(k == "full_attention" for k in layer_types)
+            )
+            if has_full_attn and world.layer_recompute_bytes >= NVFP4_BWD_TRADE_MIN_LAYER_BYTES:
+                assert layer_types is not None
+                base_full_unckpt = sum(
+                    k == "full_attention" and i not in checkpointed for i, k in enumerate(layer_types)
+                )
+                trade_count = max(len(checkpointed), num_layers - base_full_unckpt)
+                trade_ckpt = select_checkpointed_layer_indices(num_layers, trade_count, layer_types)
+                floor_peak = _predict_selective_peak(world, num_layers, trade_ckpt)
+            else:
+                floor_peak = predicted
+            if floor_peak + FP8_COL_CACHE_SAFETY_RESERVE_BYTES < budget:
+                for owner_key, fw in nvfp4_candidates:
+                    extra = fw.col_cache_bytes
+                    if extra > 0 and floor_peak + cum_bytes + extra + FP8_COL_CACHE_SAFETY_RESERVE_BYTES <= budget:
+                        cached_fp8_targets.append((owner_key, fw))
+                        cum_bytes += extra
+            if cum_bytes and floor_peak < predicted:
+                layer_budget = budget - cum_bytes - FP8_COL_CACHE_SAFETY_RESERVE_BYTES
+                checkpointed, predicted = _resolve_selective_checkpointed_layers(
+                    world, num_layers, layer_budget, layer_types
+                )
 
         reject_divergent_settings(
             {"checkpointed_layers": sorted(checkpointed), "cached_fp8_col_layers": [k for k, _ in cached_fp8_targets]},
@@ -191,12 +227,18 @@ class SelectiveCheckpointingCallback(TrainerCallback):
             step_num = getattr(state, "global_step", self._steps_begun)
             logger.info(
                 f"Selective gradient checkpointing at step {step_num}: checkpointed {applied}/{num_layers} layers"
-                f"{full_detail}, predicted peak {predicted / gib:.2f} GiB against {budget / gib:.2f} GiB budget "
+                f"{full_detail}, predicted peak {(predicted + cum_bytes) / gib:.2f} GiB against {budget / gib:.2f} GiB budget "
                 f"(measured {probe.max_measured_tokens} tokens, max {self.max_tokens or probe.max_measured_tokens}, "
                 f"layer activations {world.layer_recompute_bytes / gib:.3f} GiB)."
             )
             if cached_fp8_targets:
+                nvfp4_cached = sum(fw.w_nvfp4_bwd_cache is not None for _, fw in cached_fp8_targets)
+                label = (
+                    f"NVFP4 backward weights ({nvfp4_cached} NVFP4, {len(cached_fp8_targets) - nvfp4_cached} FP8)"
+                    if nvfp4_cached
+                    else "col-major FP8 transpose"
+                )
                 logger.info(
-                    f"Cached col-major FP8 transpose for {len(cached_fp8_targets)}/{len(fp8_candidates)} projections "
+                    f"Cached {label} for {len(cached_fp8_targets)}/{len(fp8_candidates)} projections "
                     f"(+{cached_bytes / gib:.2f} GiB)."
                 )

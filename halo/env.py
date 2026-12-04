@@ -27,6 +27,7 @@ DEFAULT_SELECTIVE_GC_BUDGET_FRACTION = 0.90
 FrozenFP8BaseMode = Literal["off", "bf16_bwd", "fp8_bwd"]
 FROZEN_FP8_BASE_MODES: tuple[str, ...] = get_args(FrozenFP8BaseMode)
 DEFAULT_FROZEN_FP8_BASE_MODE: FrozenFP8BaseMode = "fp8_bwd"
+FrozenNVFP4BaseMode = Literal["off", "mlp", "all"]
 
 # Per name, as some flags are read on every call.
 _warned_flags: set[str] = set()
@@ -252,3 +253,22 @@ def frozen_fp8_base_mode() -> FrozenFP8BaseMode:
             f"(expected one of {', '.join(FROZEN_FP8_BASE_MODES)}); using {DEFAULT_FROZEN_FP8_BASE_MODE!r}."
         )
     return DEFAULT_FROZEN_FP8_BASE_MODE
+
+
+def frozen_nvfp4_base_mode() -> FrozenNVFP4BaseMode:
+    """Return the frozen NVFP4 projection scope; reject unknown values."""
+    value = env_str("HALO_FROZEN_NVFP4_BASE", "off").strip().lower() or "off"
+    if value == "off" or value == "mlp" or value == "all":
+        return value
+    raise ValueError("HALO_FROZEN_NVFP4_BASE must be 'off', 'mlp' or 'all'.")
+
+
+def frozen_nvfp4_hadamard_enabled() -> bool:
+    """Apply 16-point Walsh-Hadamard block rotation inside NVFP4 quantization and dequantization."""
+    return env_flag("HALO_FROZEN_NVFP4_HADAMARD", default=False)
+
+
+def frozen_fp8_bwd_nvfp4_enabled() -> bool:
+    """Cache NVFP4 backward weights for ``FrozenFP8Weight`` (``fp8_bwd`` mode) on Blackwell SM100+; ignored on
+    unsupported devices."""
+    return env_flag("HALO_FROZEN_FP8_BWD_NVFP4", default=True)

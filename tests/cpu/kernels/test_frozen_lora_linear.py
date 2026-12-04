@@ -84,8 +84,8 @@ def _base_weight_bytes(module: nn.Module) -> int:
     for mod in module.modules():
         for attr in getattr(mod, "_halo_packed_cache_attrs", ()):
             c = getattr(mod, attr, None)
-            if isinstance(c, pl.FrozenFP8PackedBase):
-                fp8_b += c.fp8_weight.nbytes
+            if isinstance(c, pl.FrozenQuantizedPackedBase):
+                fp8_b += c.weight.nbytes
             elif isinstance(c, torch.Tensor):
                 seen[c.untyped_storage().data_ptr()] = c.untyped_storage().nbytes()
     return sum(seen.values()) + fp8_b
@@ -261,7 +261,9 @@ def test_standalone_and_packed_fp8_memory_savings_and_parity(mode, lora_dropout)
         torch.manual_seed(777)
         pb, dims, flags = _res(owner, attr, projs, xf, mode)
         assert (
-            isinstance(pb, pl.FrozenFP8PackedBase) and pb.mode == mode and all(b.weight.numel() == 0 for b in pb.bases)
+            isinstance(pb, pl.FrozenQuantizedPackedBase)
+            and pb.mode == mode
+            and all(b.weight.numel() == 0 for b in pb.bases)
         )
         fo = pl.forward_packed_projections(xf, pb, projs, dims, flags)
         fo.backward(cot)
@@ -344,7 +346,7 @@ def test_fp8_lifecycle_state_dict_merge_apply_deepcopy_load_unload_and_fallback(
 
     # 8. peft.unload() and single-sibling replacement restore emptied weights cleanly.
     c7 = copy.deepcopy(pm)
-    fw7 = c7.base_model.model.mlp._halo_packed_gate_up_w.fp8_weight
+    fw7 = c7.base_model.model.mlp._halo_packed_gate_up_w.weight
     exp_g, exp_u = fw7.dequantize(0, 128, out_dtype=BF16), fw7.dequantize(128, 128, out_dtype=BF16)
     unloaded = c7.unload()
     assert unloaded.mlp.gate_proj.weight.shape == (0,)
@@ -449,7 +451,7 @@ def test_fp8_eligibility_fsdp_inference_mode_scaled_mm_and_dense_unshare_guards(
         pr.set_adapter(["default", "a32"])
     rmb = copy.deepcopy(mb)
     out_b = _run(mb, _A_GU, (mb.gate_proj, mb.up_proj), x)
-    assert isinstance(mb._halo_packed_gate_up_w, pl.FrozenFP8PackedBase) and pl.packed_storage_ptrs(mb) == set()
+    assert isinstance(mb._halo_packed_gate_up_w, pl.FrozenQuantizedPackedBase) and pl.packed_storage_ptrs(mb) == set()
     assert fro_rel_err(out_b, torch.cat([rmb.gate_proj(x), rmb.up_proj(x)], dim=-1)) < 0.04
 
     # 4. _scaled_mm_rowwise: SM90 native fp16 vs SM100/120 bf16 cast.
@@ -499,7 +501,7 @@ def test_inference_mode_packing_then_training_backward_succeeds(fp8_mode):
         assert _run(blk.mlp, _A_GU, projs, torch.randn(1, 4, 64, dtype=BF16), fp8_mode) is not None
     assert not blk.mlp.gate_proj.base_layer.weight.is_inference()
     cache = blk.mlp._halo_packed_gate_up_w
-    assert not (cache.is_inference() if fp8_mode == "off" else cache.fp8_weight.w_fp8.is_inference())
+    assert not (cache.is_inference() if fp8_mode == "off" else cache.weight.w_fp8.is_inference())
     xt = torch.randn(2, 5, 64, dtype=BF16, requires_grad=True)
     _run(blk.mlp, _A_GU, projs, xt, fp8_mode).float().square().mean().backward()
     assert xt.grad is not None and torch.isfinite(xt.grad).all() and xt.grad.norm() > 0
@@ -671,7 +673,8 @@ assert xi.data_ptr() in {t.data_ptr() for t in o_bad.grad_fn.saved_tensors}; o_b
 """)
 
 
-def test_warmup_geometry_and_fp8_col_cache_lifecycle(monkeypatch):
+@pytest.mark.parametrize(("fp8_mode", "nvfp4_mode"), [("fp8_bwd", "off"), ("off", "mlp"), ("off", "all")])
+def test_warmup_geometry_and_fp8_col_cache_lifecycle(monkeypatch, fp8_mode, nvfp4_mode):
     def _mark_cuda(m: nn.Module):
         for mod in m.modules():
             if type(mod) is nn.Linear:
@@ -710,7 +713,8 @@ def test_warmup_geometry_and_fp8_col_cache_lifecycle(monkeypatch):
     monkeypatch.setattr(fl, "transpose_fp8_col_major", lambda w: w)
     with (
         patch.object(torch.cuda, "is_available", return_value=True),
-        env_mod.env_pinned("HALO_FROZEN_FP8_BASE", "fp8_bwd"),
+        env_mod.env_pinned("HALO_FROZEN_FP8_BASE", fp8_mode),
+        env_mod.env_pinned("HALO_FROZEN_NVFP4_BASE", nvfp4_mode),
     ):
         fl.warm_frozen_fp8_kernels(b2)
     seen_cfg = {fl._row_quant_launch_config(c)[:2] for c in wcols}
@@ -740,11 +744,11 @@ def test_warmup_geometry_and_fp8_col_cache_lifecycle(monkeypatch):
     assert [k for k, _ in fp8_e] == [f"{pfx}mlp.{_A_GU}", f"{pfx}self_attn.{_A_O}"]
     assert all(fwi.cache_col_major() > 0 for _, fwi in fp8_e)
     _res(blk.mlp, _A_GU, (blk.mlp.gate_proj, blk.mlp.up_proj), x, "bf16_bwd")
-    assert blk.mlp._halo_packed_gate_up_w.fp8_weight.w_col_cache is None
-    o_fw = blk.self_attn._halo_packed_o_w.fp8_weight
+    assert blk.mlp._halo_packed_gate_up_w.weight.w_col_cache is None
+    o_fw = blk.self_attn._halo_packed_o_w.weight
     pl.restore_packed_base_weights(blk.self_attn)
     assert o_fw.w_col_cache is None and all(k != f"{pfx}self_attn.{_A_O}" for k, _ in pl.iter_frozen_fp8_weights(pm2))
-    blk.mlp._halo_packed_gate_up_w.fp8_weight.cache_col_major()
+    blk.mlp._halo_packed_gate_up_w.weight.cache_col_major()
     pm2.to(dtype=FP32)
     assert list(pl.iter_frozen_fp8_weights(pm2)) == []
 
@@ -776,6 +780,39 @@ def test_four_branch_all_linear_lora_chunks_fused_groups(lora_dropout):
     assert torch.isfinite(x.grad).all() and x.grad.norm() > 0
     assert all(
         pr.lora_A["default"].weight.grad.norm() > 0 and pr.lora_B["default"].weight.grad.norm() > 0 for pr in projs
+    )
+
+
+def test_fp8_nvfp4_bwd_cache_and_scaled_mm_epilogue(monkeypatch):
+    torch.manual_seed(97)
+    w = torch.randn(256, 128, dtype=BF16) * 0.2
+    dy = torch.randn(16, 256, dtype=BF16)
+    fw = fl.FrozenFP8Weight.from_tensor(w)
+    b0 = fw.nbytes
+    monkeypatch.setattr(fl, "supports_frozen_nvfp4_device", lambda _d: True)
+    with env_mod.env_pinned("HALO_FROZEN_FP8_BWD_NVFP4", "1"):
+        assert fw.uses_nvfp4_bwd_cache
+        expected_bytes = fl.nvfp4_quantized_nbytes(128, 256)
+        assert fw.col_cache_bytes == expected_bytes
+        assert fw.cache_col_major() == expected_bytes
+        assert fw.w_nvfp4_bwd_cache is not None and fw.w_col_cache is None and fw.nbytes == b0 + expected_bytes
+        assert fw.cache_col_major() == 0 and fw.col_cache_bytes == 0
+        with patch.object(fl, "transpose_fp8_col_major", side_effect=AssertionError("must use NVFP4 bwd cache")):
+            dx = fl.fp8_rowwise_backward_dx(dy, fw, "fp8_bwd")
+        assert fro_rel_err(dx, dy @ w) < 0.16
+        fw.clear_col_major_cache()
+        assert fw.w_nvfp4_bwd_cache is None and fw.nbytes == b0
+    with env_mod.env_pinned("HALO_FROZEN_FP8_BWD_NVFP4", "0"):
+        assert not fw.uses_nvfp4_bwd_cache
+        assert fw.cache_col_major() == 256 * 128 and fw.w_col_cache is not None and fw.w_nvfp4_bwd_cache is None
+        fw.clear_col_major_cache()
+
+    a, b = torch.randn(16, 12, dtype=BF16), torch.randn(12, 8, dtype=BF16)
+    for sc in (0.0, 1.0, 2.5):
+        _close(fl._scaled_mm_2d(a, b, sc), (a @ b) * sc, atol=1e-2, rtol=1e-2)
+    assert torch.equal(
+        fl._scaled_mm_2d(torch.empty(4, 0, dtype=BF16), torch.empty(0, 6, dtype=BF16), 2.0),
+        torch.zeros(4, 6, dtype=BF16),
     )
 
 

@@ -4,6 +4,7 @@ all-masked/zero-denom edges, FP8 head parity/lifecycle, FP16 GradScaler overflow
 
 from __future__ import annotations
 
+import functools
 import warnings
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -18,6 +19,7 @@ from transformers.models.muse_glimmer import modeling_muse_glimmer
 
 from halo.kernels import muse_glimmer_head as _mgh
 from halo.kernels.frozen_lora_linear import FrozenFP8Weight
+from halo.kernels.frozen_nvfp4_linear import FrozenNVFP4Weight, dequantize_nvfp4, quantize_nvfp4_swizzled
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 from halo.models import packed_lora as _pl
 from halo.models.families import muse_glimmer_head as _mghf
@@ -124,7 +126,7 @@ def test_resolve_chunk_mem_const_and_fp8_chunk_size_edges():
         (8191, True, 1024),
         (4095, False, 2048),
     ):
-        assert _mgh._resolve_fp8_chunk_size(bt, _V, 2, needs_fp8_bwd=need_fp8) == exp
+        assert _mgh._resolve_quantized_chunk_size(bt, _V, 2, needs_quantized_bwd=need_fp8) == exp
 
 
 def test_sparse_compaction_triggers_at_1024_and_matches_reference():
@@ -256,21 +258,21 @@ def test_empty_shifted_targets_and_hook_and_kwarg_fallbacks():
 def test_frozen_fp8_muse_head_loss_cpu_parity_chunking_and_all_masked(bwd_mode):
     base_h, base_w, labels, _, ref_h, ref_loss, ref_acc = _make_head_batch(17, 140, 32, 64, BF16)
     fp8_w, empty_w = FrozenFP8Weight.from_tensor(base_w), torch.empty((0,), dtype=BF16)
-    with patch.object(_mgh, "_resolve_fp8_chunk_size", return_value=16):
+    with patch.object(_mgh, "_resolve_quantized_chunk_size", return_value=16):
         h = base_h.clone().requires_grad_(True)
-        loss, acc = _hl(h, empty_w, labels, sparse_compaction=True, fp8_weight=fp8_w, fp8_bwd_mode=bwd_mode)
+        loss, acc = _hl(h, empty_w, labels, sparse_compaction=True, quantized_weight=fp8_w, fp8_bwd_mode=bwd_mode)
         loss.backward()
     assert abs(loss.item() - ref_loss.item()) <= 5e-2 * max(abs(ref_loss.item()), 1.0)
     assert abs(acc.item() - ref_acc.item()) <= 5e-2 and torch.count_nonzero(h.grad[:, -1, :]) == 0
     assert ((h.grad[:, :-1, :].float() - ref_h.grad[:, :-1, :]).norm() / ref_h.grad[:, :-1, :].norm()).item() < 0.08
 
     h_ign, ign = base_h.clone().requires_grad_(True), torch.full_like(labels, LABEL_IGNORE_INDEX)
-    l_ign, a_ign = _hl(h_ign, empty_w, ign, sparse_compaction=False, fp8_weight=fp8_w, fp8_bwd_mode=bwd_mode)
+    l_ign, a_ign = _hl(h_ign, empty_w, ign, sparse_compaction=False, quantized_weight=fp8_w, fp8_bwd_mode=bwd_mode)
     l_ign.backward()
     assert l_ign.item() == 0.0 and a_ign.item() == 0.0 and torch.count_nonzero(h_ign.grad) == 0
 
 
-def test_resolve_fp8_lm_head_quantizes_restores_and_skips_tied_or_trainable():
+def test_resolve_quantized_lm_head_quantizes_restores_and_skips_tied_or_trainable():
     torch.manual_seed(23)
     model = tiny_family_model(TINY_DENSE_FAMILIES["muse_glimmer"]).bfloat16().train()
     orig_w = model.lm_head.weight.detach().clone()
@@ -281,10 +283,10 @@ def test_resolve_fp8_lm_head_quantizes_restores_and_skips_tied_or_trainable():
         return orig_res(o, a, p, i, require_cuda=False, fp8_mode="fp8_bwd")
 
     with patch.object(_mghf, "resolve_packable_projections", side_effect=_cpu_res):
-        assert model.lm_head.weight.requires_grad and _mghf._resolve_fp8_lm_head(model, model.lm_head, x) is None
+        assert model.lm_head.weight.requires_grad and _mghf._resolve_quantized_lm_head(model, model.lm_head, x) is None
         model.lm_head.weight.requires_grad_(False)
-        fp8_base = _mghf._resolve_fp8_lm_head(model, model.lm_head, x)
-        assert isinstance(fp8_base, _pl.FrozenFP8PackedBase) and model.lm_head.weight.numel() == 0
+        fp8_base = _mghf._resolve_quantized_lm_head(model, model.lm_head, x)
+        assert isinstance(fp8_base, _pl.FrozenQuantizedPackedBase) and model.lm_head.weight.numel() == 0
         assert getattr(model, _mghf._PACKED_LM_HEAD_ATTR) is fp8_base
         sd_w, ref_y = model.state_dict()["lm_head.weight"], F.linear(x.float(), orig_w.float())
         assert sd_w.shape == orig_w.shape and (sd_w.float() - orig_w.float()).norm() / orig_w.float().norm() < 0.05
@@ -294,11 +296,11 @@ def test_resolve_fp8_lm_head_quantizes_restores_and_skips_tied_or_trainable():
 
         model.lm_head.weight = model.get_input_embeddings().weight
         model.lm_head.weight.requires_grad_(False)
-        assert _mghf._resolve_fp8_lm_head(model, model.lm_head, x) is None and model.lm_head.weight.numel() > 0
+        assert _mghf._resolve_quantized_lm_head(model, model.lm_head, x) is None and model.lm_head.weight.numel() > 0
         wrapped = ModulesToSaveWrapper(model.get_input_embeddings(), adapter_name="default")
         model.set_input_embeddings(wrapped)
         assert wrapped.original_module.weight is model.lm_head.weight and wrapped.original_module.weight.numel() > 0
-        assert _mghf._resolve_fp8_lm_head(model, model.lm_head, x) is None
+        assert _mghf._resolve_quantized_lm_head(model, model.lm_head, x) is None
 
 
 def test_frozen_fp8_muse_head_loss_fp16_grad_scaler_no_overflow_on_ignored_tokens():
@@ -307,12 +309,66 @@ def test_frozen_fp8_muse_head_loss_fp16_grad_scaler_no_overflow_on_ignored_token
     fp8_w = FrozenFP8Weight.from_tensor(torch.randn(64, 32, dtype=FP16) * 0.1)
     labels = torch.randint(0, 64, (1, 16), dtype=torch.long)
     labels[:, 1::2] = LABEL_IGNORE_INDEX
-    kw = {"num_items_in_batch": 1, "sparse_compaction": False, "fp8_weight": fp8_w, "fp8_bwd_mode": "fp8_bwd"}
+    kw = {"num_items_in_batch": 1, "sparse_compaction": False, "quantized_weight": fp8_w, "fp8_bwd_mode": "fp8_bwd"}
     loss, _ = _hl(h, torch.empty((0,), dtype=FP16), labels, **kw)
     (loss * 65536.0).backward()
     assert h.grad is not None and h.grad.dtype == FP16 and torch.isfinite(h.grad).all()
     assert torch.count_nonzero(h.grad[:, -1, :]) == 0 and torch.count_nonzero(h.grad[:, 0:-1:2, :]) == 0
     assert h.grad.abs().max().item() > 0.0
+
+
+@pytest.mark.parametrize(("mode", "weight_type"), [("mlp", FrozenFP8Weight), ("all", FrozenNVFP4Weight)])
+def test_muse_head_quantization_follows_nvfp4_scope(mode, weight_type):
+    model = nn.Module()
+    model.lm_head = nn.Linear(128, 256, bias=False).bfloat16().requires_grad_(False)
+    x = torch.randn(1, 7, 128, dtype=BF16)
+    resolver = functools.partial(_pl.resolve_packable_projections, require_cuda=False, nvfp4_mode=mode)
+    with patch.object(_mghf, "resolve_packable_projections", resolver):
+        bundle = _mghf._resolve_quantized_lm_head(model, model.lm_head, x)
+    assert isinstance(bundle.weight, weight_type)
+    torch.testing.assert_close(model.state_dict()["lm_head.weight"], bundle.weight.dequantize(), rtol=0, atol=0)
+
+
+def test_nvfp4_head_loss_and_dx_match_chunked_quantized_reference():
+    torch.manual_seed(73)
+    hidden = torch.randn(2, 9, 128, dtype=BF16, requires_grad=True)
+    weight = FrozenNVFP4Weight.from_tensor(torch.randn(256, 128, dtype=BF16) * 0.1)
+    targets = torch.randint(0, 256, (2, 9))
+    targets[:, ::3] = LABEL_IGNORE_INDEX
+    with patch.object(_mgh, "_resolve_quantized_chunk_size", return_value=7):
+        actual_loss, actual_accuracy = _hl(
+            hidden,
+            torch.empty(0, dtype=BF16),
+            None,
+            shift_labels=targets,
+            quantized_weight=weight,
+            mult=0.196,
+        )
+    actual_loss.backward()
+
+    scaled = (hidden.detach() * 0.196).reshape(-1, 128)
+    target_flat = targets.flatten()
+    forward_weight = weight.dequantize(out_dtype=FP32)
+    backward_weight = dequantize_nvfp4(weight.w_bwd, weight.scale_bwd, weight.global_scale_bwd)
+    losses, accuracies, gradients = [], [], []
+    for start in range(0, scaled.shape[0], 7):
+        activation = dequantize_nvfp4(*quantize_nvfp4_swizzled(scaled[start : start + 7]))
+        logits = (activation @ forward_weight.t()).to(BF16).float().requires_grad_()
+        capped = 5.0 * torch.tanh(logits / 5.0)
+        target_chunk = target_flat[start : start + 7]
+        loss = F.cross_entropy(capped, target_chunk, ignore_index=LABEL_IGNORE_INDEX, reduction="none")
+        d_logits = torch.autograd.grad(loss.sum(), logits)[0].to(BF16)
+        quantized_grad = dequantize_nvfp4(*quantize_nvfp4_swizzled(d_logits))
+        gradients.append((quantized_grad @ backward_weight.t()).to(BF16))
+        losses.append(loss.detach())
+        accuracies.append(((capped.argmax(-1) == target_chunk) & (target_chunk != LABEL_IGNORE_INDEX)).float())
+    count = (target_flat != LABEL_IGNORE_INDEX).sum()
+    expected_loss = torch.cat(losses).sum() / count
+    expected_accuracy = torch.cat(accuracies).sum() / count
+    expected_dx = (torch.cat(gradients).float() * count.float().reciprocal()).to(BF16).reshape_as(hidden) * 0.196
+    torch.testing.assert_close(actual_loss, expected_loss, rtol=0, atol=0)
+    torch.testing.assert_close(actual_accuracy, expected_accuracy, rtol=0, atol=0)
+    torch.testing.assert_close(hidden.grad, expected_dx, rtol=0, atol=0)
 
 
 if __name__ == "__main__":

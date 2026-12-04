@@ -32,7 +32,7 @@ from halo.kernels.lora_dropout_linear import (
     X_SRC_SIGMOID_MUL,
     warm_lora_dropout_kernels,
 )
-from halo.models.packed_lora import FrozenFP8PackedBase, run_packed_projection
+from halo.models.packed_lora import FrozenQuantizedPackedBase, run_packed_projection
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.numerics import fro_rel_err
 
@@ -168,8 +168,8 @@ def test_packed_peft_vram_savings_and_warmup() -> None:
         x = _cr(1, seq, 6656, grad=True)
         gu = run_packed_projection(mlp, "_halo_packed_gate_up_w", (mlp.gate_proj, mlp.up_proj), x, fp8_mode="fp8_bwd")
         out = run_packed_projection(mlp, "_halo_packed_down_w", (mlp.down_proj,), gu[..., :19968], fp8_mode="fp8_bwd")
-        assert isinstance(mlp._halo_packed_gate_up_w, FrozenFP8PackedBase)
-        assert isinstance(mlp._halo_packed_down_w, FrozenFP8PackedBase)
+        assert isinstance(mlp._halo_packed_gate_up_w, FrozenQuantizedPackedBase)
+        assert isinstance(mlp._halo_packed_down_w, FrozenQuantizedPackedBase)
         out.sum().backward()
         pm.zero_grad(set_to_none=True)
         del x, gu, out

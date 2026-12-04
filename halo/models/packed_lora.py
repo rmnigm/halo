@@ -1,4 +1,4 @@
-"""Model-agnostic frozen-base projection packing and optional row-wise FP8 E4M3 quantization for plain and PEFT LoRA
+"""Model-agnostic frozen-base projection packing and FP8/NVFP4 quantization for plain and PEFT LoRA
 linears, including FSDP/DTensor/hook/alignment guards and ``state_dict``/``load_state_dict``/``_apply``/``merge``
 restoration hooks."""
 
@@ -14,18 +14,31 @@ import torch.nn as nn
 import torch.nn.functional as F
 from peft.tuners.lora.layer import Linear as LoraLinear
 
-from halo.env import FrozenFP8BaseMode, frozen_fp8_base_mode, is_accelerate_fsdp_launch
+from halo.env import (
+    FrozenFP8BaseMode,
+    FrozenNVFP4BaseMode,
+    frozen_fp8_base_mode,
+    frozen_nvfp4_base_mode,
+    is_accelerate_fsdp_launch,
+)
 from halo.kernels.frozen_lora_linear import (
     FP8_DIM_ALIGNMENT,
     FP8_SUPPORTED_DTYPES,
     FrozenFP8LinearWithFusedLoRA,
     FrozenFP8LinearWithLoRA,
     FrozenFP8Weight,
+    FrozenNVFP4LinearWithFusedLoRA,
+    FrozenNVFP4LinearWithLoRA,
     PackedLinearWithFusedLoRA,
     PackedLinearWithLoRA,
     _as_2d_row_major,
     _try_view_2d_row_major,
     supports_frozen_fp8_device,
+)
+from halo.kernels.frozen_nvfp4_linear import (
+    NVFP4_DIM_ALIGNMENT,
+    FrozenNVFP4Weight,
+    supports_frozen_nvfp4_device,
 )
 from halo.kernels.lora_dropout_linear import fused_dropout_lora_a_group, supports_fused_lora_dropout_linear
 
@@ -33,19 +46,19 @@ FSDP_WRAPPED_ATTR = "_halo_fsdp_wrapped"
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _MAX_FUSED_LORA_BRANCHES = 3
 _CACHE_ATTRS_FIELD = "_halo_packed_cache_attrs"
-_FP8_BINDING_ATTR = "_halo_fp8_binding"
+_QUANTIZED_BINDING_ATTR = "_halo_quantized_binding"
 _STATE_DICT_HOOK_ATTR = "_halo_packed_state_dict_hooked"
 _APPLY_HOOK_ATTR = "_halo_packed_apply_hooked"
 _ORIG_APPLY_ATTR = "_halo_packed_orig_apply"
 
 
 @dataclass
-class FrozenFP8PackedBase:
-    """Cached row-wise FP8 base weight bundle replacing BF16/FP16 ``base_layer.weight`` storages on an owner module."""
+class FrozenQuantizedPackedBase:
+    """Frozen quantized weights and restoration hooks for a packed projection group."""
 
     owner: nn.Module
     cache_attr: str
-    fp8_weight: FrozenFP8Weight
+    weight: FrozenFP8Weight | FrozenNVFP4Weight
     mode: FrozenFP8BaseMode
     projs: tuple[nn.Module, ...]
     bases: tuple[nn.Linear, ...]
@@ -86,7 +99,7 @@ def _cache_attrs(owner: nn.Module) -> tuple[str, ...]:
 
 
 def packed_storage_ptrs(module: nn.Module) -> set[int]:
-    """Untyped storage pointers of every dense (non-FP8) packed weight tensor cached on ``module``."""
+    """Untyped storage pointers of every dense packed weight tensor cached on ``module``."""
     return {
         packed.untyped_storage().data_ptr()
         for attr in _cache_attrs(module)
@@ -100,65 +113,65 @@ def _install_method_override(module: nn.Module, name: str, fn) -> tuple[bool, ob
     return had_attr, orig
 
 
-def _detach_fp8_base(fp8_base: FrozenFP8PackedBase, *, overwrite_weights: bool) -> None:
-    """Uninstall FP8 fallback hooks/overrides and optionally dequantize weights back into each ``base.weight``."""
-    if fp8_base.restored:
-        return
-    fp8_base.restored = True
-    fp8_base.fp8_weight.clear_col_major_cache()
-    for handle in fp8_base.hook_handles:
-        handle.remove()
-    fp8_base.hook_handles.clear()
+def _restore_method(module: nn.Module, name: str, saved: tuple[bool, object]) -> None:
+    if saved[0]:
+        module.__dict__[name] = saved[1]
+    else:
+        module.__dict__.pop(name, None)
 
-    def _restore(mod: nn.Module, name: str, saved: tuple[bool, object]) -> None:
-        if saved[0]:
-            mod.__dict__[name] = saved[1]
-        else:
-            mod.__dict__.pop(name, None)
+
+def _detach_quantized_base(quantized_base: FrozenQuantizedPackedBase, *, overwrite_weights: bool) -> None:
+    """Remove quantized weight hooks and optionally restore each ``base.weight`` by dequantization."""
+    if quantized_base.restored:
+        return
+    quantized_base.restored = True
+    if isinstance(quantized_base.weight, FrozenFP8Weight):
+        quantized_base.weight.clear_col_major_cache()
+    for handle in quantized_base.hook_handles:
+        handle.remove()
+    quantized_base.hook_handles.clear()
 
     for base, fwd_s, app_s in zip(
-        fp8_base.bases, fp8_base.orig_base_forwards, fp8_base.orig_base_applies, strict=True
+        quantized_base.bases, quantized_base.orig_base_forwards, quantized_base.orig_base_applies, strict=True
     ):
-        _restore(base, "forward", fwd_s)
-        _restore(base, "_apply", app_s)
-        base.__dict__.pop(_FP8_BINDING_ATTR, None)
-    for proj, merge_s in zip(fp8_base.projs, fp8_base.orig_proj_merges, strict=True):
+        _restore_method(base, "forward", fwd_s)
+        _restore_method(base, "_apply", app_s)
+        base.__dict__.pop(_QUANTIZED_BINDING_ATTR, None)
+    for proj, merge_s in zip(quantized_base.projs, quantized_base.orig_proj_merges, strict=True):
         if type(proj) is LoraLinear:
-            _restore(proj, "merge", merge_s)
-            proj.__dict__.pop(_FP8_BINDING_ATTR, None)
+            _restore_method(proj, "merge", merge_s)
+            proj.__dict__.pop(_QUANTIZED_BINDING_ATTR, None)
     if overwrite_weights:
         with torch.inference_mode(False), torch.no_grad():
             offset = 0
-            for base, out_f in zip(fp8_base.bases, fp8_base.out_dims, strict=True):
+            for base, out_f in zip(quantized_base.bases, quantized_base.out_dims, strict=True):
                 if base.weight.numel() == 0:
-                    base.weight.data = fp8_base.fp8_weight.dequantize(
-                        offset, out_f, out_dtype=fp8_base.fp8_weight.orig_dtype
+                    base.weight.data = quantized_base.weight.dequantize(
+                        offset, out_f, out_dtype=quantized_base.weight.orig_dtype
                     )
                 offset += out_f
-    if getattr(fp8_base.owner, fp8_base.cache_attr, None) is fp8_base:
-        delattr(fp8_base.owner, fp8_base.cache_attr)
+    if getattr(quantized_base.owner, quantized_base.cache_attr, None) is quantized_base:
+        delattr(quantized_base.owner, quantized_base.cache_attr)
 
 
-def _restore_owner_fp8_bases(owner: nn.Module, attrs: tuple[str, ...]) -> int:
+def _restore_owner_quantized_bases(owner: nn.Module, attrs: tuple[str, ...]) -> int:
     restored = 0
     for attr in attrs:
         cached = getattr(owner, attr, None)
-        if isinstance(cached, FrozenFP8PackedBase) and not cached.restored:
-            _detach_fp8_base(cached, overwrite_weights=True)
+        if isinstance(cached, FrozenQuantizedPackedBase) and not cached.restored:
+            _detach_quantized_base(cached, overwrite_weights=True)
             restored += 1
     return restored
 
 
 def restore_packed_base_weights(owner: nn.Module, cache_attr: str | None = None) -> None:
-    """Materialize any FP8-backed packed base weights on ``owner`` back into their original BF16/FP16 ``base.weight``
-    parameters and remove the FP8 cache and hooks."""
-    _restore_owner_fp8_bases(owner, (cache_attr,) if cache_attr is not None else _cache_attrs(owner))
+    """Dequantize packed base weights into their original dtype and remove quantization caches and hooks."""
+    _restore_owner_quantized_bases(owner, (cache_attr,) if cache_attr is not None else _cache_attrs(owner))
 
 
 def restore_all_packed_base_weights(model: nn.Module) -> int:
-    """Recursively materialize every FP8-backed packed base weight under ``model`` back into its ``base.weight``
-    parameters and remove the FP8 caches and hooks. Returns the number of restored bundles."""
-    return sum(_restore_owner_fp8_bases(module, _cache_attrs(module)) for module in model.modules())
+    """Dequantize all packed base weights and remove their caches and hooks; return the bundle count."""
+    return sum(_restore_owner_quantized_bases(module, _cache_attrs(module)) for module in model.modules())
 
 
 def _clone_aliasing_params(owner: nn.Module, ptrs: set[int]) -> None:
@@ -178,13 +191,14 @@ def iter_frozen_fp8_weights(
         for attr in sorted(_cache_attrs(module)):
             cached = getattr(module, attr, None)
             if (
-                isinstance(cached, FrozenFP8PackedBase)
+                isinstance(cached, FrozenQuantizedPackedBase)
+                and isinstance(cached.weight, FrozenFP8Weight)
                 and not cached.restored
                 and (mode is None or cached.mode == mode)
-                and (wid := id(cached.fp8_weight)) not in seen
+                and (wid := id(cached.weight)) not in seen
             ):
                 seen.add(wid)
-                yield (f"{module_name}.{attr}" if module_name else attr), cached.fp8_weight
+                yield (f"{module_name}.{attr}" if module_name else attr), cached.weight
 
 
 def _unshare_packed_state_dict(
@@ -199,7 +213,7 @@ def _unshare_packed_state_dict(
 
 
 def _apply_and_clear_packed(self: nn.Module, fn, *args, **kwargs):
-    """Restore FP8 bases before ``_apply`` and drop dense packed caches afterwards so device/dtype moves stay clean."""
+    """Restore quantized bases before ``_apply`` and drop packed caches after device/dtype moves."""
     restore_packed_base_weights(self)
     ptrs = packed_storage_ptrs(self)
     orig = getattr(self, _ORIG_APPLY_ATTR, None)
@@ -228,64 +242,67 @@ def register_packed_lifecycle_hooks(owner: nn.Module) -> None:
         setattr(owner, _APPLY_HOOK_ATTR, True)
 
 
-def _detach_bound_fp8(module: nn.Module, *_args) -> None:
-    binding = module.__dict__.get(_FP8_BINDING_ATTR)
-    fp8_base = binding[0] if isinstance(binding, tuple) else binding
-    if isinstance(fp8_base, FrozenFP8PackedBase) and not fp8_base.restored:
-        _detach_fp8_base(fp8_base, overwrite_weights=True)
+def _detach_bound_quantized(module: nn.Module, *_args) -> None:
+    binding = module.__dict__.get(_QUANTIZED_BINDING_ATTR)
+    quantized_base = binding[0] if isinstance(binding, tuple) else binding
+    if isinstance(quantized_base, FrozenQuantizedPackedBase) and not quantized_base.restored:
+        _detach_quantized_base(quantized_base, overwrite_weights=True)
 
 
-def _fp8_base_state_dict_hook(
+def _quantized_base_state_dict_hook(
     module: nn.Module, destination: dict[str, torch.Tensor], prefix: str, _meta: dict
 ) -> None:
-    binding = module.__dict__.get(_FP8_BINDING_ATTR)
+    binding = module.__dict__.get(_QUANTIZED_BINDING_ATTR)
     if binding is not None:
-        fp8_base, offset, length = binding
+        quantized_base, offset, length = binding
         key = f"{prefix}weight"
-        if not fp8_base.restored and key in destination and module.weight.numel() == 0:
-            destination[key] = fp8_base.fp8_weight.dequantize(offset, length, out_dtype=fp8_base.fp8_weight.orig_dtype)
+        if not quantized_base.restored and key in destination and module.weight.numel() == 0:
+            destination[key] = quantized_base.weight.dequantize(
+                offset, length, out_dtype=quantized_base.weight.orig_dtype
+            )
 
 
-def _fp8_base_fallback_forward(self_base: nn.Linear, x_in: torch.Tensor) -> torch.Tensor:
-    binding = self_base.__dict__.get(_FP8_BINDING_ATTR)
+def _quantized_base_fallback_forward(self_base: nn.Linear, x_in: torch.Tensor) -> torch.Tensor:
+    binding = self_base.__dict__.get(_QUANTIZED_BINDING_ATTR)
     if binding is not None:
-        fp8_base, offset, length = binding
-        if not fp8_base.restored and self_base.weight.numel() == 0:
-            w_deq = fp8_base.fp8_weight.dequantize(offset, length, out_dtype=fp8_base.fp8_weight.orig_dtype)
+        quantized_base, offset, length = binding
+        if not quantized_base.restored and self_base.weight.numel() == 0:
+            w_deq = quantized_base.weight.dequantize(offset, length, out_dtype=quantized_base.weight.orig_dtype)
             return F.linear(x_in, w_deq, self_base.bias)
     return F.linear(x_in, self_base.weight, self_base.bias)
 
 
-def _fp8_base_apply(self_base: nn.Linear, fn, *args, **kwargs):
-    _detach_bound_fp8(self_base)
+def _quantized_base_apply(self_base: nn.Linear, fn, *args, **kwargs):
+    _detach_bound_quantized(self_base)
     return self_base._apply(fn, *args, **kwargs)
 
 
-def _fp8_proj_merge(self_proj: LoraLinear, *args, **kwargs):
-    _detach_bound_fp8(self_proj)
+def _quantized_proj_merge(self_proj: LoraLinear, *args, **kwargs):
+    _detach_bound_quantized(self_proj)
     return self_proj.merge(*args, **kwargs)
 
 
-def _install_fp8_lifecycle_hooks(fp8_base: FrozenFP8PackedBase) -> None:
-    """Attach closure-free (deepcopy-safe) ``state_dict``, ``load_state_dict``, ``_apply``, ``forward`` and
-    ``proj.merge`` safety hooks on each FP8-backed projection."""
+def _install_quantized_lifecycle_hooks(quantized_base: FrozenQuantizedPackedBase) -> None:
+    """Attach deepcopy-safe save, load, dtype/device move, fallback forward and merge hooks."""
     offset = 0
-    for proj, linear, out_f in zip(fp8_base.projs, fp8_base.bases, fp8_base.out_dims, strict=True):
-        linear.__dict__[_FP8_BINDING_ATTR] = (fp8_base, offset, out_f)
+    for proj, linear, out_f in zip(quantized_base.projs, quantized_base.bases, quantized_base.out_dims, strict=True):
+        linear.__dict__[_QUANTIZED_BINDING_ATTR] = (quantized_base, offset, out_f)
         offset += out_f
-        fp8_base.hook_handles.extend(
+        quantized_base.hook_handles.extend(
             (
-                linear.register_state_dict_post_hook(_fp8_base_state_dict_hook),
-                linear.register_load_state_dict_pre_hook(_detach_bound_fp8),
+                linear.register_state_dict_post_hook(_quantized_base_state_dict_hook),
+                linear.register_load_state_dict_pre_hook(_detach_bound_quantized),
             )
         )
-        fp8_base.orig_base_forwards.append(_install_method_override(linear, "forward", _fp8_base_fallback_forward))
-        fp8_base.orig_base_applies.append(_install_method_override(linear, "_apply", _fp8_base_apply))
+        quantized_base.orig_base_forwards.append(
+            _install_method_override(linear, "forward", _quantized_base_fallback_forward)
+        )
+        quantized_base.orig_base_applies.append(_install_method_override(linear, "_apply", _quantized_base_apply))
         if type(proj) is LoraLinear:
-            proj.__dict__[_FP8_BINDING_ATTR] = fp8_base
-            fp8_base.orig_proj_merges.append(_install_method_override(proj, "merge", _fp8_proj_merge))
+            proj.__dict__[_QUANTIZED_BINDING_ATTR] = quantized_base
+            quantized_base.orig_proj_merges.append(_install_method_override(proj, "merge", _quantized_proj_merge))
         else:
-            fp8_base.orig_proj_merges.append((False, None))
+            quantized_base.orig_proj_merges.append((False, None))
 
 
 def _packed_weight_matches(
@@ -368,6 +385,39 @@ def _can_use_fp8(
     return supports_frozen_fp8_device(device) if device.type == "cuda" else not require_cuda
 
 
+def _resolve_quantized_weight_type(
+    owner: nn.Module,
+    projs: tuple[nn.Module, ...],
+    mode: FrozenFP8BaseMode,
+    nvfp4_mode: FrozenNVFP4BaseMode,
+    device: torch.device,
+    dtype: torch.dtype,
+    out_dims: tuple[int, ...],
+    in_features: int,
+    *,
+    require_cuda: bool,
+) -> type[FrozenFP8Weight] | type[FrozenNVFP4Weight] | None:
+    if nvfp4_mode != "off":
+        if device.type == "cuda" and not supports_frozen_nvfp4_device(device):
+            raise ValueError("HALO_FROZEN_NVFP4_BASE requires a Blackwell CUDA device and torch.float4_e2m1fn_x2.")
+        mlp_projs = tuple(getattr(owner, name, None) for name in ("gate_proj", "up_proj", "down_proj"))
+        selected = nvfp4_mode == "all" or (
+            all(proj is not None for proj in mlp_projs) and all(proj in mlp_projs for proj in projs)
+        )
+        if (
+            selected
+            and dtype in FP8_SUPPORTED_DTYPES
+            and in_features > 0
+            and in_features % NVFP4_DIM_ALIGNMENT == 0
+            and all(out > 0 and out % NVFP4_DIM_ALIGNMENT == 0 for out in out_dims)
+            and (device.type == "cuda" or not require_cuda)
+        ):
+            return FrozenNVFP4Weight
+    if _can_use_fp8(mode, device, dtype, sum(out_dims), in_features, require_cuda=require_cuda):
+        return FrozenFP8Weight
+    return None
+
+
 def _clear_prior_packed_and_check_storages(owner: nn.Module, cache_attr: str, bases: list[nn.Linear]) -> bool:
     if type(prior := getattr(owner, cache_attr, None)) is torch.Tensor:
         _clone_aliasing_params(owner, {prior.untyped_storage().data_ptr()})
@@ -413,38 +463,55 @@ def resolve_packable_projections(
     *,
     require_cuda: bool = True,
     fp8_mode: FrozenFP8BaseMode | None = None,
-) -> tuple[torch.Tensor | FrozenFP8PackedBase, tuple[int, ...], list[bool]] | None:
-    """Validate frozen unhooked base weights and lazily pack (or row-wise FP8-quantize) them once in-place."""
+    nvfp4_mode: FrozenNVFP4BaseMode | None = None,
+) -> tuple[torch.Tensor | FrozenQuantizedPackedBase, tuple[int, ...], list[bool]] | None:
+    """Validate frozen base weights and pack or quantize them, releasing their source storages."""
     if not projs or is_fsdp_module(owner):
         return None
     mode = frozen_fp8_base_mode() if fp8_mode is None else fp8_mode
+    nvfp4_mode = frozen_nvfp4_base_mode() if nvfp4_mode is None else nvfp4_mode
+    if nvfp4_mode != "off" and mode == "off":
+        mode = "fp8_bwd"
 
     cached = getattr(owner, cache_attr, None)
-    if isinstance(cached, FrozenFP8PackedBase):
+    if isinstance(cached, FrozenQuantizedPackedBase):
         if cached.restored or cached.projs != projs:
             if not cached.restored:
-                _detach_fp8_base(cached, overwrite_weights=True)
+                _detach_quantized_base(cached, overwrite_weights=True)
             elif getattr(owner, cache_attr, None) is cached:
                 delattr(owner, cache_attr)
         else:
-            fp8_w = cached.fp8_weight
-            dev, dt = fp8_w.device, fp8_w.orig_dtype
+            weight = cached.weight
+            dev, dt = weight.device, weight.orig_dtype
+            weight_type = _resolve_quantized_weight_type(
+                owner,
+                projs,
+                mode,
+                nvfp4_mode,
+                dev,
+                dt,
+                cached.out_dims,
+                cached.in_features,
+                require_cuda=require_cuda,
+            )
             if any(b.weight.requires_grad for b in cached.bases):
-                _detach_fp8_base(cached, overwrite_weights=True)
+                _detach_quantized_base(cached, overwrite_weights=True)
                 return None
-            if mode == "off" or not all(_base_weight_ok(b.weight, (0,), dev, dt) for b in cached.bases):
-                _detach_fp8_base(cached, overwrite_weights=True)
+            if type(weight) is not weight_type or not all(
+                _base_weight_ok(b.weight, (0,), dev, dt) for b in cached.bases
+            ):
+                _detach_quantized_base(cached, overwrite_weights=True)
             elif (validated := _validate_projection_modules(projs)) is None:
                 return None
             elif tuple(validated[0]) != cached.bases:
-                _detach_fp8_base(cached, overwrite_weights=True)
+                _detach_quantized_base(cached, overwrite_weights=True)
                 return None
             elif not _x_matches_base(x, dev, dt, cached.in_features, require_cuda=require_cuda):
                 return None
             else:
                 cached.mode = mode
-                if mode != "fp8_bwd":
-                    fp8_w.clear_col_major_cache()
+                if isinstance(weight, FrozenFP8Weight) and mode != "fp8_bwd":
+                    weight.clear_col_major_cache()
                 return cached, cached.out_dims, validated[1]
 
     if (validated := _validate_projection_modules(projs)) is None:
@@ -462,24 +529,28 @@ def resolve_packable_projections(
     out_dims = tuple(base.out_features for base in bases)
     total_out = sum(out_dims)
 
-    # FP8 row-wise frozen base path: quantize slice-by-slice and release BF16/FP16 weight storages.
-    if _can_use_fp8(mode, device, dtype, total_out, in_features, require_cuda=require_cuda):
+    weight_type = _resolve_quantized_weight_type(
+        owner, projs, mode, nvfp4_mode, device, dtype, out_dims, in_features, require_cuda=require_cuda
+    )
+    if weight_type is not None:
         prior = getattr(owner, cache_attr, None)
         already_packed = _packed_weight_matches(prior, bases, out_dims, in_features, device, dtype)
         if not already_packed and not _clear_prior_packed_and_check_storages(owner, cache_attr, bases):
             return None
         with torch.inference_mode(False), torch.no_grad():
             if already_packed and isinstance(prior, torch.Tensor):
-                fp8_weight = FrozenFP8Weight.from_tensor(prior)
+                weight = weight_type.from_tensor(prior)
                 delattr(owner, cache_attr)
             else:
-                fp8_weight = FrozenFP8Weight.from_slices([base.weight.data for base in bases])
+                weight = weight_type.from_slices([base.weight.data for base in bases])
             for base in bases:
                 base.weight.data = torch.empty((0,), device=device, dtype=dtype)
-        fp8_base = FrozenFP8PackedBase(owner, cache_attr, fp8_weight, mode, projs, tuple(bases), out_dims, in_features)
-        _store_packed_cache(owner, cache_attr, fp8_base)
-        _install_fp8_lifecycle_hooks(fp8_base)
-        return fp8_base, out_dims, is_lora_flags
+        quantized_base = FrozenQuantizedPackedBase(
+            owner, cache_attr, weight, mode, projs, tuple(bases), out_dims, in_features
+        )
+        _store_packed_cache(owner, cache_attr, quantized_base)
+        _install_quantized_lifecycle_hooks(quantized_base)
+        return quantized_base, out_dims, is_lora_flags
 
     if len(bases) == 1:
         return bases[0].weight.data, out_dims, is_lora_flags
@@ -533,7 +604,7 @@ def _is_plain_lora_linear(
 
 def forward_packed_projections(
     x: torch.Tensor,
-    packed_base: torch.Tensor | FrozenFP8PackedBase,
+    packed_base: torch.Tensor | FrozenQuantizedPackedBase,
     projs: tuple[nn.Module, ...],
     out_dims: tuple[int, ...],
     is_lora_flags: list[bool],
@@ -542,10 +613,10 @@ def forward_packed_projections(
 ) -> torch.Tensor:
     """Compute one packed (or standalone) frozen base GEMM plus per-projection PEFT LoRA deltas with exact parity."""
     extra_deltas: dict[int, torch.Tensor] = {}
-    is_fp8 = isinstance(packed_base, FrozenFP8PackedBase)
+    is_quantized = isinstance(packed_base, FrozenQuantizedPackedBase)
     device, dtype = (
-        (packed_base.fp8_weight.device, packed_base.fp8_weight.orig_dtype)
-        if is_fp8
+        (packed_base.weight.device, packed_base.weight.orig_dtype)
+        if is_quantized
         else (packed_base.device, packed_base.dtype)
     )
     autocast_active = (
@@ -623,13 +694,14 @@ def forward_packed_projections(
         for off, _, s, proj, lora_a, lora_b, dropout in fallback_candidates:
             _accum(off, (lora_b(lora_a(dropout(proj._cast_input_dtype(x, lora_a.weight.dtype)))) * s).to(dtype))
         tail = (*fused_weights, *((x_source,) if x_source is not None else ()))
-        out = (
-            FrozenFP8LinearWithFusedLoRA.apply(
-                x, packed_base.fp8_weight, packed_base.mode, fused_specs, fused_p, *tail
+        if is_quantized and isinstance(packed_base.weight, FrozenNVFP4Weight):
+            out = FrozenNVFP4LinearWithFusedLoRA.apply(x, packed_base.weight, fused_specs, fused_p, *tail)
+        elif is_quantized:
+            out = FrozenFP8LinearWithFusedLoRA.apply(
+                x, packed_base.weight, packed_base.mode, fused_specs, fused_p, *tail
             )
-            if is_fp8
-            else PackedLinearWithFusedLoRA.apply(x, packed_base, fused_specs, fused_p, *tail)
-        )
+        else:
+            out = PackedLinearWithFusedLoRA.apply(x, packed_base, fused_specs, fused_p, *tail)
     else:
         lora_specs, lora_pairs = [], []
         for off, out_f, s, proj, lora_a, lora_b, dropout in entries:
@@ -639,9 +711,11 @@ def forward_packed_projections(
                 lora_pairs.extend((h_a, lora_b.weight))
             else:
                 _accum(off, (lora_b(h_a) * s).to(dtype))
-        if is_fp8:
+        if is_quantized and isinstance(packed_base.weight, FrozenNVFP4Weight):
+            out = FrozenNVFP4LinearWithLoRA.apply(x, packed_base.weight, tuple(lora_specs), *lora_pairs)
+        elif is_quantized:
             out = FrozenFP8LinearWithLoRA.apply(
-                x, packed_base.fp8_weight, packed_base.mode, tuple(lora_specs), *lora_pairs
+                x, packed_base.weight, packed_base.mode, tuple(lora_specs), *lora_pairs
             )
         else:
             out = (
@@ -667,8 +741,11 @@ def run_packed_projection(
     *,
     require_cuda: bool = True,
     fp8_mode: FrozenFP8BaseMode | None = None,
+    nvfp4_mode: FrozenNVFP4BaseMode | None = None,
     x_source: tuple | None = None,
 ) -> torch.Tensor | None:
     """Resolve and execute a packed or standalone frozen-base projection group, or return ``None`` if ineligible."""
-    info = resolve_packable_projections(owner, cache_attr, projs, x, require_cuda=require_cuda, fp8_mode=fp8_mode)
+    info = resolve_packable_projections(
+        owner, cache_attr, projs, x, require_cuda=require_cuda, fp8_mode=fp8_mode, nvfp4_mode=nvfp4_mode
+    )
     return None if info is None else forward_packed_projections(x, info[0], projs, info[1], info[2], x_source=x_source)

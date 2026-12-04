@@ -21,6 +21,7 @@ from halo.env import (
     muse_glimmer_fused_norms_enabled,
 )
 from halo.kernels.frozen_lora_linear import warm_frozen_fp8_kernels
+from halo.kernels.frozen_nvfp4_linear import warm_frozen_nvfp4_kernels
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled, is_silu_activation
 from halo.kernels.lora_dropout_linear import (
     X_SRC_CENTERED_RMSNORM,
@@ -451,7 +452,12 @@ def apply_muse_glimmer_patches() -> None:
         ("MuseGlimmerTextDecoderLayer", _patch_decoder_layer),
     )
     patched = [name for name, fn in patchers if fn()]
-    for warmup in (warm_muse_glimmer_kernels, warm_frozen_fp8_kernels, warm_lora_dropout_kernels):
+    for warmup in (
+        warm_muse_glimmer_kernels,
+        warm_frozen_fp8_kernels,
+        warm_frozen_nvfp4_kernels,
+        warm_lora_dropout_kernels,
+    ):
         register_kernel_warmup(warmup)
     if patched and is_global_main_process():
         logger.info(f"Patched Muse Glimmer forwards onto fused CUDA kernels: {', '.join(patched)}")

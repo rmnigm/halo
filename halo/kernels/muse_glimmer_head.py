@@ -22,6 +22,7 @@ from halo.kernels.frozen_lora_linear import (
     scale_and_quantize_rowwise_fp8,
     transpose_fp8_col_major,
 )
+from halo.kernels.frozen_nvfp4_linear import FrozenNVFP4Weight, _nvfp4_mm
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 
 # Liger FLCE already syncs on target_mask.sum().item(), so compacting masked rows pays off down to short sequences.
@@ -53,21 +54,22 @@ def _resolve_chunk_mem_const(
     )
 
 
-def _resolve_fp8_chunk_size(
+def _resolve_quantized_chunk_size(
     num_tokens: int,
     vocab_size: int,
     element_size: int,
     *,
-    needs_fp8_bwd: bool,
+    needs_quantized_bwd: bool,
     target_logits_bytes: int = _TARGET_LOGITS_BYTES,
 ) -> int:
-    """Power-of-two chunk size capping transient ``logits`` (+ ``dy_fp8`` when multi-chunk) within ``target_logits_bytes``."""
+    """Bound logits and quantized-gradient storage by a power-of-two chunk size."""
     if num_tokens <= 0 or vocab_size <= 0 or element_size <= 0:
         return max(num_tokens, 1)
     if num_tokens <= _floor_pow2(target_logits_bytes // (vocab_size * element_size)):
         return num_tokens
     return min(
-        num_tokens, max(_floor_pow2(target_logits_bytes // (vocab_size * (element_size + int(needs_fp8_bwd)))), 1)
+        num_tokens,
+        max(_floor_pow2(target_logits_bytes // (vocab_size * (element_size + int(needs_quantized_bwd)))), 1),
     )
 
 
@@ -94,29 +96,32 @@ def _eager_ce_chunk(
         return torch.autograd.grad(loss_1d.sum(), (lf,))[0].to(dtype=logits_chunk.dtype) if needs_grad else None
 
 
-class _FrozenFP8MuseHeadLoss(torch.autograd.Function):
-    """Chunked row-wise FP8 ``lm_head`` forward + Liger CE + adjoint FP8/BF16 ``dx`` without materializing full
-    ``[BT, V]`` logits or storing a BF16 ``[V, H]`` head weight."""
+class _FrozenQuantizedMuseHeadLoss(torch.autograd.Function):
+    """Chunked frozen quantized head loss without full logits or a dense head weight."""
 
     @staticmethod
     def forward(
         ctx,
         x: torch.Tensor,
         targets: torch.Tensor,
-        fp8_weight: FrozenFP8Weight,
+        quantized_weight: FrozenFP8Weight | FrozenNVFP4Weight,
         bwd_mode: FrozenFP8BaseMode,
         softcap: float | None,
         ignore_index: int,
         label_smoothing: float,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        if bwd_mode not in ("fp8_bwd", "bf16_bwd"):
-            raise ValueError(f"_FrozenFP8MuseHeadLoss expected 'fp8_bwd' or 'bf16_bwd', got {bwd_mode!r}")
+        is_nvfp4 = isinstance(quantized_weight, FrozenNVFP4Weight)
+        if not is_nvfp4 and bwd_mode not in ("fp8_bwd", "bf16_bwd"):
+            raise ValueError(f"_FrozenQuantizedMuseHeadLoss expected 'fp8_bwd' or 'bf16_bwd', got {bwd_mode!r}")
 
         x_2d, targets_1d = x.contiguous(), targets.contiguous()
-        num_tokens, vocab, device, dtype = x_2d.shape[0], fp8_weight.out_features, x_2d.device, x_2d.dtype
+        num_tokens, vocab, device, dtype = x_2d.shape[0], quantized_weight.out_features, x_2d.device, x_2d.dtype
         needs_dx = ctx.needs_input_grad[0]
-        chunk_size = _resolve_fp8_chunk_size(
-            num_tokens, vocab, x_2d.element_size(), needs_fp8_bwd=needs_dx and bwd_mode == "fp8_bwd"
+        chunk_size = _resolve_quantized_chunk_size(
+            num_tokens,
+            vocab,
+            x_2d.element_size(),
+            needs_quantized_bwd=needs_dx and (is_nvfp4 or bwd_mode == "fp8_bwd"),
         )
 
         loss_1d = torch.zeros(num_tokens, dtype=torch.float32, device=device)
@@ -129,7 +134,11 @@ class _FrozenFP8MuseHeadLoss(torch.autograd.Function):
 
         for start_idx in range(0, num_tokens, chunk_size):
             end_idx = min(start_idx + chunk_size, num_tokens)
-            logits_chunk = fp8_rowwise_forward(x_2d[start_idx:end_idx], fp8_weight)
+            logits_chunk = (
+                quantized_weight.forward(x_2d[start_idx:end_idx])
+                if is_nvfp4
+                else fp8_rowwise_forward(x_2d[start_idx:end_idx], quantized_weight)
+            )
 
             target_chunk = targets_1d[start_idx:end_idx]
             loss_slice, acc_slice = loss_1d[start_idx:end_idx], token_accuracy_1d[start_idx:end_idx]
@@ -181,27 +190,38 @@ class _FrozenFP8MuseHeadLoss(torch.autograd.Function):
 
             if needs_dx:
                 assert grad_input is not None and d_logits is not None
-                if bwd_mode == "fp8_bwd":
-                    dy_fp8, scale_dy = scale_and_quantize_rowwise_fp8(d_logits, fp8_weight.w_scale_norm)
+                if is_nvfp4:
+                    grad_input[start_idx:end_idx].copy_(quantized_weight.backward_dx(d_logits))
+                    del d_logits
+                elif bwd_mode == "fp8_bwd" and quantized_weight.w_nvfp4_bwd_cache is not None:
+                    w_nv, scale_nv, global_nv, hadamard = quantized_weight.w_nvfp4_bwd_cache
+                    grad_input[start_idx:end_idx].copy_(
+                        _nvfp4_mm(d_logits, w_nv, scale_nv, global_nv, hadamard=hadamard)
+                    )
+                    del d_logits
+                elif bwd_mode == "fp8_bwd":
+                    dy_fp8, scale_dy = scale_and_quantize_rowwise_fp8(d_logits, quantized_weight.w_scale_norm)
                     del d_logits
                     # Lazily transpose once after freeing d_logits so single-chunk peak stays below BF16.
                     if w_bwd is None:
                         w_bwd = (
-                            fp8_weight.w_col_cache
-                            if fp8_weight.w_col_cache is not None
-                            else transpose_fp8_col_major(fp8_weight.w_fp8)
+                            quantized_weight.w_col_cache
+                            if quantized_weight.w_col_cache is not None
+                            else transpose_fp8_col_major(quantized_weight.w_fp8)
                         )
                     dx_chunk = (
-                        _scaled_mm_rowwise(dy_fp8, w_bwd, scale_dy, fp8_weight.s_median_1xK, dtype)
+                        _scaled_mm_rowwise(dy_fp8, w_bwd, scale_dy, quantized_weight.s_median_1xK, dtype)
                         if dy_fp8.is_cuda
-                        else ((dy_fp8.float() @ w_bwd.float()) * scale_dy * fp8_weight.s_median_1xK).to(dtype)
+                        else ((dy_fp8.float() @ w_bwd.float()) * scale_dy * quantized_weight.s_median_1xK).to(dtype)
                     )
                     del dy_fp8, scale_dy
                     grad_input[start_idx:end_idx].copy_(dx_chunk)
                     del dx_chunk
                 else:
                     if w_bwd is None:
-                        w_bwd = dequantize_rowwise_fp8(fp8_weight.w_fp8, fp8_weight.w_scale, out_dtype=dtype)
+                        w_bwd = dequantize_rowwise_fp8(
+                            quantized_weight.w_fp8, quantized_weight.w_scale, out_dtype=dtype
+                        )
                     if d_logits.is_cuda:
                         torch.mm(d_logits, w_bwd, out=grad_input[start_idx:end_idx])
                     else:
@@ -249,14 +269,14 @@ def fused_muse_head_loss(
     softcap: float | None,
     num_items_in_batch: torch.Tensor | int | None = None,
     sparse_compaction: bool = False,
-    fp8_weight: FrozenFP8Weight | None = None,
+    quantized_weight: FrozenFP8Weight | FrozenNVFP4Weight | None = None,
     fp8_bwd_mode: FrozenFP8BaseMode | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Chunked fp32 cross-entropy loss and next-token accuracy for a bias-free softcapped head with
     ``output_multiplier`` folded onto ``hidden_states``. Matches ``ForCausalLMLoss`` normalization with or without
     ``num_items_in_batch``."""
-    weight_requires_grad = False if fp8_weight is not None else weight.requires_grad
-    weight_dtype = fp8_weight.orig_dtype if fp8_weight is not None else weight.dtype
+    weight_requires_grad = False if quantized_weight is not None else weight.requires_grad
+    weight_dtype = quantized_weight.orig_dtype if quantized_weight is not None else weight.dtype
 
     if shift_labels is None:
         if labels is None:
@@ -293,10 +313,10 @@ def fused_muse_head_loss(
         scaled_hidden = scaled_hidden.to(weight_dtype)
 
     targets = active_targets.to(dtype=torch.long).contiguous()
-    if fp8_weight is not None:
+    if quantized_weight is not None:
         bwd_mode = frozen_fp8_base_mode() if fp8_bwd_mode is None else fp8_bwd_mode
-        loss_sum, raw_acc = _FrozenFP8MuseHeadLoss.apply(
-            scaled_hidden.contiguous(), targets, fp8_weight, bwd_mode, softcap, LABEL_IGNORE_INDEX, 0.0
+        loss_sum, raw_acc = _FrozenQuantizedMuseHeadLoss.apply(
+            scaled_hidden.contiguous(), targets, quantized_weight, bwd_mode, softcap, LABEL_IGNORE_INDEX, 0.0
         )
     else:
         result = liger_fused_linear_cross_entropy(

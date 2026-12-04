@@ -18,7 +18,7 @@ from halo.kernels.muse_glimmer_head import fused_muse_head_loss
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.head_transform import MuseHeadTransform
 from halo.models.packed_lora import (
-    FrozenFP8PackedBase,
+    FrozenQuantizedPackedBase,
     has_module_hooks,
     resolve_packable_projections,
     restore_packed_base_weights,
@@ -80,15 +80,15 @@ def _shares_input_embeddings(model: nn.Module, lm_head: nn.Linear) -> bool:
     )
 
 
-def _resolve_fp8_lm_head(
+def _resolve_quantized_lm_head(
     model: nn.Module, lm_head: nn.Linear, hidden_states: torch.Tensor
-) -> FrozenFP8PackedBase | None:
-    """Lazily quantize an untied frozen BF16/FP16 ``lm_head`` to row-wise FP8 via ``packed_lora`` lifecycle hooks."""
+) -> FrozenQuantizedPackedBase | None:
+    """Quantize an untied frozen head through the packed projection lifecycle."""
     if _shares_input_embeddings(model, lm_head):
         return None
     if (
         info := resolve_packable_projections(model, _PACKED_LM_HEAD_ATTR, (lm_head,), hidden_states)
-    ) is not None and isinstance(info[0], FrozenFP8PackedBase):
+    ) is not None and isinstance(info[0], FrozenQuantizedPackedBase):
         return info[0]
     if lm_head.weight.numel() == 0:
         restore_packed_base_weights(model, _PACKED_LM_HEAD_ATTR)
@@ -174,7 +174,7 @@ def apply_muse_glimmer_head_patch() -> None:
         num_items_in_batch = _arg("num_items_in_batch")
 
         if last_hidden_state.is_cuda and last_hidden_state.dtype in _FUSED_DTYPES:
-            fp8_base = _resolve_fp8_lm_head(self, lm_head, last_hidden_state)
+            quantized_base = _resolve_quantized_lm_head(self, lm_head, last_hidden_state)
             loss, token_accuracy = fused_muse_head_loss(
                 last_hidden_state,
                 lm_head.weight,
@@ -184,8 +184,8 @@ def apply_muse_glimmer_head_patch() -> None:
                 softcap=transform.softcap,
                 num_items_in_batch=num_items_in_batch,
                 sparse_compaction=muse_glimmer_sparse_head_enabled(),
-                fp8_weight=fp8_base.fp8_weight if fp8_base is not None else None,
-                fp8_bwd_mode=fp8_base.mode if fp8_base is not None else None,
+                quantized_weight=quantized_base.weight if quantized_base is not None else None,
+                fp8_bwd_mode=quantized_base.mode if quantized_base is not None else None,
             )
             return _build_output(
                 output_cls, output_fields, outputs, loss=loss, logits=None, token_accuracy=token_accuracy

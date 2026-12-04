@@ -14,10 +14,13 @@ from halo.callbacks.factory import build_run_callbacks
 from halo.callbacks.gradient_checkpointing_plan import MemoryReader
 from halo.callbacks.selective_checkpointing import (
     FP8_COL_CACHE_SAFETY_RESERVE_BYTES,
+    NVFP4_BWD_TRADE_MIN_LAYER_BYTES,
     SelectiveCheckpointingCallback,
     _predict_selective_peak,
     _resolve_selective_checkpointed_layers,
 )
+from halo.env import env_pinned
+from halo.kernels import frozen_lora_linear as fl
 from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpointing
 from halo.models.gradient_checkpointing_plan import (
     StepMemory,
@@ -28,7 +31,7 @@ from halo.models.gradient_checkpointing_plan import (
     scale_step_memory_for_max_tokens,
     select_checkpointed_layer_indices,
 )
-from halo.models.packed_lora import FrozenFP8PackedBase, resolve_packable_projections
+from halo.models.packed_lora import FrozenQuantizedPackedBase, resolve_packable_projections
 from tests.common.parallelism import make_parallelism_config
 
 _NO_PAR = make_parallelism_config(world_size=1, gpus_per_node=1)
@@ -243,9 +246,9 @@ def test_selective_checkpointing_fp8_col_cache_headroom_and_safety_reserve():
             proj.weight.requires_grad_(False)
         projs = (mlp.gate_proj, mlp.up_proj)
         info = resolve_packable_projections(mlp, "_halo_packed_gate_up_w", projs, x, require_cuda=False, fp8_mode=mode)
-        assert info is not None and isinstance(info[0], FrozenFP8PackedBase)
+        assert info is not None and isinstance(info[0], FrozenQuantizedPackedBase)
 
-    fw0, fw1 = layers[0].mlp._halo_packed_gate_up_w.fp8_weight, layers[1].mlp._halo_packed_gate_up_w.fp8_weight
+    fw0, fw1 = layers[0].mlp._halo_packed_gate_up_w.weight, layers[1].mlp._halo_packed_gate_up_w.weight
     fw0_bytes = fw0.w_fp8.numel() * fw0.w_fp8.element_size()
     ids = torch.randint(0, 256, (1, 16), generator=torch.Generator().manual_seed(1))
 
@@ -272,6 +275,71 @@ def test_selective_checkpointing_fp8_col_cache_headroom_and_safety_reserve():
         res = _run_probe(model, roomy, max_tok=16, meas_tok=16, total=total_b, base=40_000)
         assert bool(res.checkpointed_indices) is exp_ckpt and res.cached_fp8_col_count == exp_cached
         assert (fw0.w_col_cache is not None) is (exp_cached == 1)
+
+
+def test_selective_checkpointing_nvfp4_bwd_trade_rules(monkeypatch):
+    gib = 2**30
+    assert 2 * gib == NVFP4_BWD_TRADE_MIN_LAYER_BYTES
+    torch.manual_seed(0)
+    kw = {
+        "vocab_size": 256,
+        "hidden_size": 128,
+        "intermediate_size": 256,
+        "num_hidden_layers": 8,
+        "num_attention_heads": 4,
+        "num_key_value_heads": 2,
+        "head_dim": 32,
+        "max_position_embeddings": 256,
+        "use_sliding_window": True,
+        "sliding_window": 16,
+    }
+    cfg = Qwen3Config(**kw, tie_word_embeddings=False, attn_implementation="sdpa")
+    cfg.layer_types = ["full_attention" if (7 - i) % 4 == 0 else "sliding_attention" for i in range(8)]
+    model = Qwen3ForCausalLM(cfg).train().bfloat16()
+    enable_scoped_gradient_checkpointing(model, gradient_checkpointing_kwargs={"use_reentrant": False})
+    layers, x = plan_layers(model), torch.randn(1, 4, 128, dtype=torch.bfloat16)
+    mlp = layers[0].mlp
+    for proj in (mlp.gate_proj, mlp.up_proj):
+        proj.weight.requires_grad_(False)
+    info = resolve_packable_projections(
+        mlp, "_halo_packed_gate_up_w", (mlp.gate_proj, mlp.up_proj), x, require_cuda=False, fp8_mode="fp8_bwd"
+    )
+    assert info is not None
+    fw = mlp._halo_packed_gate_up_w.weight
+    monkeypatch.setattr(fl, "supports_frozen_nvfp4_device", lambda _d: True)
+
+    with env_pinned("HALO_FROZEN_FP8_BWD_NVFP4", "1"):
+        nv_bytes = fw.col_cache_bytes
+        # 16k-like: layer_recompute >= 2 GiB, sliding layers uncheckpointed -> trade sliding for NVFP4, keep full_attn.
+        step_16k = _sm(
+            peak=40 * gib, head=36 * gib, bwd=40 * gib, rec=int(2.5 * gib), inp=int(0.1 * gib), res=40 * gib
+        )
+        # Baseline budget allows 4 uncheckpointed layers (2 full_attn + 2 sliding): 40 + 3 * 2.4 = 47.2 GiB.
+        budget_16k = int(47.5 * gib)
+        fw.clear_col_major_cache()
+        res_16k = _run_probe(model, step_16k, max_tok=16, meas_tok=16, total=budget_16k, base=30 * gib)
+        assert res_16k.cached_fp8_col_count == 1 and fw.w_nvfp4_bwd_cache is not None
+        assert {3, 7}.isdisjoint(res_16k.checkpointed_indices)
+
+        # 32k-like: only full_attention layers uncheckpointed (2/2) -> never trade full_attention layers away.
+        step_32k = _sm(
+            peak=60 * gib, head=55 * gib, bwd=60 * gib, rec=int(5.2 * gib), inp=int(0.2 * gib), res=60 * gib
+        )
+        # Baseline allows 2 uncheckpointed (both full_attn: 60 + 1*5.0 = 65 GiB), leaving 1.5 GiB < 2 GiB reserve.
+        budget_32k = int(66.5 * gib)
+        fw.clear_col_major_cache()
+        res_32k = _run_probe(model, step_32k, max_tok=16, meas_tok=16, total=budget_32k, base=50 * gib)
+        assert {3, 7}.isdisjoint(res_32k.checkpointed_indices)
+        assert res_32k.cached_fp8_col_count == 0 and fw.w_nvfp4_bwd_cache is None
+
+        # 8k-like: layer_recompute < 2 GiB with checkpointing active -> do not trade layers away.
+        step_8k = _sm(peak=40 * gib, head=36 * gib, bwd=40 * gib, rec=int(1.3 * gib), inp=int(0.1 * gib), res=40 * gib)
+        # Baseline allows 4 uncheckpointed (40 + 3*1.2 = 43.6 GiB), leaving 1.0 GiB < 2 GiB reserve.
+        budget_8k = int(44.6 * gib)
+        fw.clear_col_major_cache()
+        res_8k = _run_probe(model, step_8k, max_tok=16, meas_tok=16, total=budget_8k, base=30 * gib)
+        assert len(res_8k.checkpointed_indices) == 4 and res_8k.cached_fp8_col_count == 0
+        assert nv_bytes == fl.nvfp4_quantized_nbytes(128, 512)
 
 
 if __name__ == "__main__":

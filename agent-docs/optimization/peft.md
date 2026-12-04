@@ -461,6 +461,29 @@ any adapter. The shared tensor matters where the trained policy is written out a
 
 The embedding trainer injects LoRA into its backbone in place, on data parallelism only, and on a MoE whose family has an EP layer only at `use_grouped_gemm: false` (its stock experts): [Embedding — PEFT / LoRA](../training-methods/embedding.md#peft--lora).
 
+## Frozen quantized linear bases
+
+`halo/models/packed_lora.py` packs frozen, bias-free linear projections while leaving their LoRA
+parameters in the model's dtype. The optional NVFP4 backend stores independent forward and backward
+weights with 1×16 E4M3 block scales in PyTorch's `SWIZZLE_32_4_4` layout and dispatches GEMMs through
+native two-level `F.scaled_mm` (with an optional 16-point Walsh-Hadamard block rotation controlled by
+`HALO_FROZEN_NVFP4_HADAMARD`). On Blackwell SM100+, `FrozenFP8Weight` in `fp8_bwd` mode also supports
+caching half-size NVFP4 backward weights (`HALO_FROZEN_FP8_BWD_NVFP4`, enabled by default) so forward
+remains row-wise FP8 while cached backward `dX` runs in NVFP4. Selective checkpointing assigns backward
+caches only to FP8-backed weights (caching NVFP4 backward weights in leftover headroom, or trading
+sliding-layer recompute at large per-layer activation footprints without reducing uncheckpointed
+`full_attention` layers).
+
+The [environment variable catalog](../reference/configuration-reference.md#environment-variables)
+defines the projection scopes, including Muse Glimmer's fused head loss. Packing excludes
+FSDP-managed or DTensor weights, trainable bases, biases and custom module hooks. The backend is an
+approximation to BF16 training; kernel parity does not establish training-loss parity.
+
+Saving a full state dict, moving a module's dtype or device, and merging adapters use the same
+dequantized forward weight. Dequantization reconstructs the stored quantized values; it cannot recover
+the source BF16 values discarded during quantization. Adapter-only checkpoints keep PEFT's names and
+shapes and reload on the selected base model.
+
 ## Quantized training (QLoRA)
 
 QLoRA combines LoRA with 4-bit/8-bit base quantization under DDP/FSDP (a MoE base whose family has an EP layer

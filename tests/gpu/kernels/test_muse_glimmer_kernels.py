@@ -23,7 +23,7 @@ from halo.models.attention.selection import flash_kernel, preferred_flash_impl
 from halo.models.families import muse_glimmer as _mg
 from halo.models.families import muse_glimmer_head as _mghf
 from halo.models.head_transform import MuseHeadTransform
-from halo.models.packed_lora import FrozenFP8PackedBase, restore_all_packed_base_weights
+from halo.models.packed_lora import FrozenQuantizedPackedBase, restore_all_packed_base_weights
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.numerics import fro_rel_err
 from tests.common.tiny_models import TINY_DENSE_FAMILIES, tiny_family_model
@@ -534,7 +534,7 @@ def test_frozen_fp8_muse_head_loss_and_restoration() -> None:
                 output_multiplier=tr.logit_scale,
                 softcap=tr.softcap,
                 sparse_compaction=sp,
-                fp8_weight=fp8_w,
+                quantized_weight=fp8_w,
                 fp8_bwd_mode=mode,
             )
             loss.backward()
@@ -553,7 +553,7 @@ def test_frozen_fp8_muse_head_loss_and_restoration() -> None:
     with env_pinned("HALO_MUSE_GLIMMER_FUSED_HEAD", "1"), env_pinned("HALO_FROZEN_FP8_BASE", "fp8_bwd"):
         model(input_ids=ids, labels=ids, use_cache=False).loss.backward()
     assert (
-        isinstance(getattr(model, _mghf._PACKED_LM_HEAD_ATTR, None), FrozenFP8PackedBase)
+        isinstance(getattr(model, _mghf._PACKED_LM_HEAD_ATTR, None), FrozenQuantizedPackedBase)
         and model.lm_head.weight.numel() == 0
     )
     assert model.state_dict()["lm_head.weight"].shape == orig_w.shape and restore_all_packed_base_weights(model) >= 1

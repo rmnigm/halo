@@ -4,7 +4,11 @@
 from __future__ import annotations
 
 import copy
+import functools
 import inspect
+import os
+import subprocess
+import sys
 from types import SimpleNamespace
 from unittest.mock import patch
 
@@ -18,11 +22,15 @@ from transformers.integrations import flash_attention as fa_mod
 from transformers.models.muse_glimmer import modeling_muse_glimmer
 
 import halo.env as _env
+from halo.kernels import frozen_lora_linear as _fl
+from halo.kernels import fused_glu as _fg
 from halo.kernels import muse_glimmer as _mk
 from halo.kernels.frozen_lora_linear import PackedLinearWithLoRA
+from halo.kernels.lora_dropout_linear import X_SRC_CENTERED_RMSNORM, X_SRC_PACKED_SILU_MUL, X_SRC_SIGMOID_MUL
 from halo.kernels.muse_glimmer_head import _SPARSE_COMPACTION_MIN_TOKENS
 from halo.models import packed_lora as _pl
 from halo.models.families import muse_glimmer as _mg
+from tests.common.repo import REPO_ROOT
 from tests.common.tiny_models import TINY_DENSE_FAMILIES, tiny_family_model
 
 _close, _gc = torch.testing.assert_close, torch.autograd.gradcheck
@@ -56,6 +64,236 @@ def _ref_qk(q, k, cos, sin, eps, scale, *, head_first=True):
 def _unique_bytes(module: torch.nn.Module, extra: tuple[torch.Tensor, ...] = ()) -> int:
     seen = {t.untyped_storage().data_ptr(): t.untyped_storage().nbytes() for t in (*module.parameters(), *extra)}
     return sum(seen.values())
+
+
+def _fp8_producer(kind, values, *, fused: bool, interpreter: bool = False):
+    if kind == "norm":
+        x, w = values
+        if fused:
+            y, rstd, q, scale = _mk.centered_rms_norm_with_fp8(x, w, 1e-5)
+        else:
+            y, rstd = _mk._centered_rms_norm_with_rstd(x, w, 1e-5)
+        outputs, source = (y,), (X_SRC_CENTERED_RMSNORM, x, w, rstd)
+    elif kind == "sandwich":
+        x, residual, w, w_pre = values
+        if fused:
+            h, y, rstd, q, scale = _mk.fused_post_norm_add_pre_norm_with_fp8(x, residual, w, 1e-8, w_pre, 1e-5)
+        else:
+            h, y, rstd = _mk._fused_post_norm_add_pre_norm_with_rstd(x, residual, w, 1e-8, w_pre, 1e-5)
+        outputs, source = (h, y), (X_SRC_CENTERED_RMSNORM, h, w_pre, rstd)
+    elif kind == "sigmoid":
+        x, gate = values
+        if fused:
+            y, q, scale = _mk.sigmoid_mul_with_fp8(x, gate)
+        else:
+            y = _mk.sigmoid_mul(x, gate)
+        outputs, source = (y,), (X_SRC_SIGMOID_MUL, x, gate)
+    else:
+        (packed,) = values
+        if fused:
+            y, q, scale = _mk.packed_silu_mul_with_fp8(packed)
+        elif interpreter:
+            y = _fg._FusedPackedGLU.apply(packed, _fg.GluCombine.silu())
+        else:
+            y = _fg.GluCombine.silu().packed(packed)
+        outputs, source = (y,), (X_SRC_PACKED_SILU_MUL, packed)
+    return outputs, (q, scale) if fused else None, source
+
+
+def _fp8_inputs(kind: str, width: int, *, nonfinite: bool) -> tuple[torch.Tensor, ...]:
+    gen = torch.Generator().manual_seed(83)
+    x = torch.randn(6, width, generator=gen, dtype=torch.bfloat16)
+    other = torch.randn(6, width, generator=gen, dtype=torch.bfloat16)
+    w = torch.randn(width, generator=gen, dtype=torch.bfloat16) * 0.1
+    x[1].zero_()
+    if nonfinite:
+        x[2, -1], x[3, 0], x[4, -1] = float("nan"), float("inf"), -float("inf")
+    if kind == "norm":
+        return x, w
+    if kind == "sandwich":
+        other[1].zero_()
+        return x, other, w, w.clone()
+    if kind == "sigmoid":
+        return x, other
+    return (torch.cat((other, x), dim=-1),)
+
+
+def _assert_fp8_bytes(actual: torch.Tensor, expected: torch.Tensor) -> None:
+    assert actual.shape == expected.shape and actual.dtype == expected.dtype
+    assert torch.equal(
+        actual.contiguous().reshape(-1).view(torch.uint8), expected.contiguous().reshape(-1).view(torch.uint8)
+    )
+
+
+@pytest.mark.parametrize("kind", ["norm", "sandwich", "sigmoid", "silu"])
+def test_fp8_producer_cpu_fallback(kind):
+    values = tuple(t.requires_grad_(True) for t in _fp8_inputs(kind, 31, nonfinite=False))
+    refs = tuple(t.detach().clone().requires_grad_(True) for t in values)
+    outputs, pair, _ = _fp8_producer(kind, values, fused=True)
+    expected, _, _ = _fp8_producer(kind, refs, fused=False)
+    for out, ref in zip(outputs, expected, strict=True):
+        _assert_fp8_bytes(out, ref)
+    q, scale = _fl.quantize_rowwise_fp8(expected[-1])
+    _assert_fp8_bytes(pair[0], q)
+    _assert_fp8_bytes(pair[1], scale)
+    assert not pair[0].requires_grad and not pair[1].requires_grad
+    grads = tuple(torch.ones_like(out) for out in outputs)
+    torch.autograd.backward(outputs, grads)
+    torch.autograd.backward(expected, grads)
+    for value, ref in zip(values, refs, strict=True):
+        _assert_fp8_bytes(value.grad, ref.grad)
+
+
+@pytest.mark.parametrize("kind", ["norm", "sandwich", "sigmoid", "silu"])
+def test_fp8_producer_cpu_nonfinite(kind):
+    values = _fp8_inputs(kind, 31, nonfinite=True)
+    outputs, pair, _ = _fp8_producer(kind, values, fused=True)
+    expected, _, _ = _fp8_producer(kind, values, fused=False)
+    for actual, ref in zip(outputs, expected, strict=True):
+        _assert_fp8_bytes(actual, ref)
+    for actual, ref in zip(pair, _fl.quantize_rowwise_fp8(expected[-1]), strict=True):
+        _assert_fp8_bytes(actual, ref)
+    assert torch.isnan(pair[0][2].float()).all() and torch.isnan(pair[1][2]).all()
+
+
+def _check_fp8_epilogues_interpreter() -> None:
+    with patch.object(_mk, "_can_run_triton", return_value=True):
+        for kind in ("norm", "sandwich", "sigmoid", "silu"):
+            widths = (1, 31, 4096, 6656, 8192) if kind != "silu" else (1, 31, 2049, 8192, 8193, 19968)
+            for width in widths:
+                values = _fp8_inputs(kind, width, nonfinite=True)
+                outputs, pair, _ = _fp8_producer(kind, values, fused=True, interpreter=True)
+                expected, _, _ = _fp8_producer(kind, values, fused=False, interpreter=True)
+                for out, ref in zip(outputs, expected, strict=True):
+                    _assert_fp8_bytes(out, ref)
+                y = expected[-1]
+                q, scale = torch.empty_like(y, dtype=torch.float8_e4m3fn), torch.empty((y.shape[0], 1))
+                block, single_pass, warps = _fl._row_quant_launch_config(width)
+                _fl._quantize_rowwise_fp8_kernel[(y.shape[0],)](
+                    y,
+                    q,
+                    scale,
+                    width,
+                    y.stride(0),
+                    q.stride(0),
+                    BLOCK_K=block,
+                    SINGLE_PASS=single_pass,
+                    num_warps=warps,
+                )
+                _assert_fp8_bytes(pair[0], q)
+                _assert_fp8_bytes(pair[1], scale)
+                assert torch.count_nonzero(pair[0][1].float()) == 0
+                assert pair[1][1].item() == torch.tensor(_fl.FP8_SCALE_EPS).item()
+                # Triton's interpreter maps E4M3 NaN to byte 124; the GPU test checks its native NaN encoding.
+                assert torch.isnan(outputs[-1][2, -1]) and torch.isnan(pair[1][2]).all()
+                assert not pair[0].requires_grad and not pair[1].requires_grad
+
+
+def _check_fp8_epilogue_lora_backward_interpreter() -> None:
+    torch.manual_seed(89)
+    weight = _fl.FrozenFP8Weight.from_tensor(torch.randn(32, 64, dtype=torch.float16) * 0.1)
+    wa_base, wb_base = torch.randn(8, 64, dtype=torch.float16), torch.randn(32, 8, dtype=torch.float16)
+    cot = torch.randn(6, 32, dtype=torch.float16)
+    with patch.object(_mk, "_can_run_triton", return_value=True):
+        for kind in ("norm", "sandwich", "sigmoid", "silu"):
+            base = tuple(t.to(torch.float16) for t in _fp8_inputs(kind, 64, nonfinite=False))
+            for dropout in (0.0, 0.05):
+                runs = []
+                for fused in (False, True):
+                    values = tuple(t.clone().requires_grad_(True) for t in base)
+                    wa, wb = wa_base.clone().requires_grad_(), wb_base.clone().requires_grad_()
+                    outputs, pair, source = _fp8_producer(kind, values, fused=fused, interpreter=True)
+                    x = outputs[-1]
+                    torch.manual_seed(97)
+                    out = _fl.FrozenFP8LinearWithFusedLoRA.apply(
+                        x, weight, "bf16_bwd", ((0, 32, 0.5),), dropout, wa, wb, source
+                    )
+                    saved = {t.data_ptr() for t in out.grad_fn.saved_tensors}
+                    assert x.data_ptr() not in saved and source[1].data_ptr() in saved
+                    if pair is not None:
+                        assert all(t.data_ptr() not in saved for t in pair)
+                    out.backward(cot)
+                    runs.append((out, *(v.grad for v in values), wa.grad, wb.grad))
+                for actual, expected in zip(*runs, strict=True):
+                    _assert_fp8_bytes(actual, expected)
+
+
+def test_fp8_epilogues_interpreter_parity_and_lora_backward():
+    env = {**os.environ, "TRITON_INTERPRET": "1", "CUDA_VISIBLE_DEVICES": "", "PYTHONPATH": str(REPO_ROOT)}
+    code = (
+        "from tests.cpu.kernels.test_muse_glimmer_kernels_cpu import "
+        "_check_fp8_epilogues_interpreter, _check_fp8_epilogue_lora_backward_interpreter; "
+        "_check_fp8_epilogues_interpreter(); _check_fp8_epilogue_lora_backward_interpreter()"
+    )
+    result = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=False)
+    assert result.returncode == 0, f"stdout:\n{result.stdout}\nstderr:\n{result.stderr}"
+
+
+def test_prequant_fp8_rejects_cpu_inputs():
+    x = torch.zeros(2, 16, dtype=torch.bfloat16)
+    weight = _fl.FrozenFP8Weight.from_tensor(torch.zeros(16, 16, dtype=torch.bfloat16))
+    with pytest.raises(ValueError, match="CUDA"):
+        _fl.fp8_rowwise_forward(x, weight, prequant_fp8=_fl.quantize_rowwise_fp8(x))
+
+
+@pytest.mark.parametrize("kind", ["norm", "sandwich", "sigmoid", "silu"])
+def test_fp8_producer_empty_rows(kind):
+    values = tuple(t[:0] if t.ndim == 2 else t for t in _fp8_inputs(kind, 31, nonfinite=False))
+    outputs, pair, _ = _fp8_producer(kind, values, fused=True)
+    assert all(out.shape == (0, 31) for out in outputs)
+    assert pair[0].shape == (0, 31) and pair[1].shape == (0, 1)
+
+
+@pytest.mark.parametrize("case", ["flag_off", "cpu", "owner_hook", "projection_hook", "trainable", "bf16"])
+def test_fp8_consumer_guards(case):
+    owner = torch.nn.Module()
+    owner.proj = torch.nn.Linear(64, 32, bias=False, dtype=torch.bfloat16)
+    owner.proj.weight.requires_grad_(case == "trainable")
+    x = torch.zeros(2, 64, dtype=torch.bfloat16)
+    hook = None
+    if case in ("owner_hook", "projection_hook"):
+        module = owner if case == "owner_hook" else owner.proj
+        hook = module.register_forward_hook(lambda *_args: None)
+    try:
+        with (
+            patch.object(torch.Tensor, "is_cuda", case != "cpu"),
+            _env.env_pinned("HALO_MUSE_GLIMMER_FUSED_FP8_ACT", "0" if case == "flag_off" else "1"),
+            _env.env_pinned("HALO_FROZEN_FP8_BASE", "off" if case == "bf16" else "fp8_bwd"),
+            patch.object(
+                _mg, "resolve_packable_projections", wraps=functools.partial(_res, require_cuda=False)
+            ) as resolve,
+        ):
+            assert _mg._resolve_fp8_consumer(owner, "_halo_test_fp8", (owner.proj,), x) is None
+            if case in ("flag_off", "cpu", "owner_hook", "bf16"):
+                resolve.assert_not_called()
+            else:
+                resolve.assert_called_once()
+    finally:
+        if hook is not None:
+            hook.remove()
+
+
+def test_mlp_ineligible_consumer_emits_no_fp8():
+    cls = _mg._resolve_mlp_class()
+    original = cls.forward
+    try:
+        _mg._patch_mlp()
+        model = tiny_family_model(TINY_DENSE_FAMILIES["muse_glimmer"]).float()
+        mlp = model.model.language_model.layers[0].mlp
+        x = torch.randn(2, 3, model.config.text_config.hidden_size)
+        gate_up = torch.cat((mlp.gate_proj(x), mlp.up_proj(x)), dim=-1)
+        with (
+            patch.object(torch.Tensor, "is_cuda", True),
+            patch.object(_mg, "_resolve_fp8_consumer", return_value=None),
+            patch.object(_mg, "run_packed_projection", side_effect=(gate_up, None)),
+            patch.object(_mg, "packed_silu_mul_with_fp8", side_effect=AssertionError("ineligible FP8 producer")),
+            patch.object(
+                _fg.GluCombine, "packed", return_value=torch.zeros_like(gate_up[..., : gate_up.shape[-1] // 2])
+            ),
+        ):
+            assert mlp(x).shape == x.shape
+    finally:
+        cls.forward = original
 
 
 @pytest.mark.parametrize("train_w", [False, True], ids=["frozen", "trainable"])
@@ -500,6 +738,7 @@ def test_decoder_attention_patches_bshd_kwargs_and_env_helpers():
         ("HALO_MUSE_GLIMMER_FUSED_NORMS", _env.muse_glimmer_fused_norms_enabled),
         ("HALO_MUSE_GLIMMER_FUSED_MLP", _env.muse_glimmer_fused_mlp_enabled),
         ("HALO_MUSE_GLIMMER_FUSED_ATTN", _env.muse_glimmer_fused_attn_enabled),
+        ("HALO_MUSE_GLIMMER_FUSED_FP8_ACT", _env.muse_glimmer_fused_fp8_act_enabled),
         ("HALO_MUSE_GLIMMER_SPARSE_HEAD", _env.muse_glimmer_sparse_head_enabled),
     ):
         for raw, exp in (("", True), ("0", False), ("1", True)):

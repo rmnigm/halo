@@ -114,6 +114,14 @@ def _to_fp8_nan_preserving(vals):
 
 
 @_triton_jit
+def quantize_fp8_row_values(values_f32):
+    """Quantize one register-resident row, with zero in masked lanes, preserving NaNs."""
+    amax = tl.reduce(tl.abs(values_f32), axis=0, combine_fn=_max_nan_combine)
+    scale = tl.maximum(amax * (1.0 / _FP8_E4M3_MAX_CE), _FP8_SCALE_EPS_CE, propagate_nan=tl.PropagateNan.ALL)
+    return _to_fp8_nan_preserving(values_f32 * (1.0 / scale)), scale
+
+
+@_triton_jit
 def _load_scaled_f32(x_row, w_scale_ptr, cols, mask, HAS_W_SCALE: tl.constexpr):
     v = tl.load(x_row + cols, mask=mask, other=0.0).to(tl.float32)
     return v * tl.load(w_scale_ptr + cols, mask=mask, other=0.0).to(tl.float32) if HAS_W_SCALE else v
@@ -138,9 +146,8 @@ def _rowwise_fp8_quant_impl(
         cols = tl.arange(0, BLOCK_K)
         mask = cols < n_cols
         vals_in = _load_scaled_f32(x_row, w_scale_ptr, cols, mask, HAS_W_SCALE)
-        amax = tl.reduce(tl.abs(vals_in), axis=0, combine_fn=_max_nan_combine)
-        scale = tl.maximum(amax * (1.0 / _FP8_E4M3_MAX_CE), _FP8_SCALE_EPS_CE, propagate_nan=tl.PropagateNan.ALL)
-        tl.store(out_row + cols, _to_fp8_nan_preserving(vals_in * (1.0 / scale)), mask=mask)
+        values_fp8, scale = quantize_fp8_row_values(vals_in)
+        tl.store(out_row + cols, values_fp8, mask=mask)
         tl.store(scale_ptr + row, scale)
     else:
         amax_acc = tl.zeros((BLOCK_K,), dtype=tl.float32)
@@ -461,9 +468,54 @@ def _scaled_mm_rowwise(
     return out if mm_out_dtype == out_dtype else out.to(out_dtype)
 
 
-def fp8_rowwise_forward(x_2d: torch.Tensor, fp8_weight: FrozenFP8Weight) -> torch.Tensor:
-    """Compute ``x_2d @ W^T`` using row-wise FP8 ``torch._scaled_mm`` on CUDA (eager FP8 simulation on CPU)."""
-    x_fp8, scale_x = quantize_rowwise_fp8(x_2d)
+def _validate_prequant_fp8(
+    x_2d: torch.Tensor, fp8_weight: FrozenFP8Weight, prequant_fp8: tuple[torch.Tensor, torch.Tensor]
+) -> None:
+    """Validate producer FP8 shapes, dtypes and CUDA layouts without normalizing or copying tensors."""
+    if not isinstance(prequant_fp8, tuple) or len(prequant_fp8) != 2:
+        raise ValueError("prequant_fp8 must be an (FP8 activation, FP32 row scale) tuple.")
+    x_fp8, scale_x = prequant_fp8
+    if (
+        not isinstance(fp8_weight, FrozenFP8Weight)
+        or not x_2d.is_cuda
+        or x_2d.ndim != 2
+        or x_2d.dtype not in FP8_SUPPORTED_DTYPES
+        or not _is_plain_tensor(x_2d)
+        or fp8_weight.device != x_2d.device
+        or x_2d.shape[1] != fp8_weight.in_features
+        or not isinstance(x_fp8, torch.Tensor)
+        or not isinstance(scale_x, torch.Tensor)
+        or not _is_plain_tensor(x_fp8)
+        or not _is_plain_tensor(scale_x)
+        or x_fp8.device != x_2d.device
+        or scale_x.device != x_2d.device
+        or x_fp8.dtype != torch.float8_e4m3fn
+        or scale_x.dtype != torch.float32
+        or x_fp8.shape != x_2d.shape
+        or scale_x.shape != (x_2d.shape[0], 1)
+        or x_fp8.stride(1) != 1
+        or x_fp8.stride(0) < x_2d.shape[1]
+        or not scale_x.is_contiguous()
+    ):
+        raise ValueError(
+            "prequant_fp8 requires a matching CUDA FrozenFP8Weight, row-major float8_e4m3fn [M, K] activation "
+            "and contiguous float32 [M, 1] scale on the input device."
+        )
+
+
+def fp8_rowwise_forward(
+    x_2d: torch.Tensor,
+    fp8_weight: FrozenFP8Weight,
+    prequant_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
+) -> torch.Tensor:
+    """Compute ``x_2d @ W^T``, optionally consuming a CUDA producer's forward-only row-wise FP8 activation."""
+    if prequant_fp8 is None:
+        x_fp8, scale_x = quantize_rowwise_fp8(x_2d)
+    else:
+        _validate_prequant_fp8(x_2d, fp8_weight, prequant_fp8)
+        x_fp8, scale_x = prequant_fp8
+        if x_2d.shape[0] == 0:
+            return x_2d.new_empty((0, fp8_weight.out_features))
     w_t = fp8_weight.w_fp8.t()
     scale_b = fp8_weight.w_scale.view(1, fp8_weight.out_features)
     if x_fp8.is_cuda:
@@ -494,12 +546,22 @@ def fp8_rowwise_backward_dx(
     raise ValueError(f"fp8_rowwise_backward_dx expected 'fp8_bwd' or 'bf16_bwd', got {bwd_mode!r}")
 
 
-def _base_forward_2d(x_2d: torch.Tensor, base_w: torch.Tensor | FrozenFP8Weight | FrozenNVFP4Weight) -> torch.Tensor:
+def _base_forward_2d(
+    x_2d: torch.Tensor,
+    base_w: torch.Tensor | FrozenFP8Weight | FrozenNVFP4Weight,
+    prequant_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
+) -> torch.Tensor:
+    if isinstance(base_w, FrozenFP8Weight):
+        if x_2d.shape[0] == 0 and prequant_fp8 is None:
+            return x_2d.new_empty((0, base_w.out_features))
+        return fp8_rowwise_forward(x_2d, base_w, prequant_fp8=prequant_fp8)
+    if prequant_fp8 is not None:
+        raise ValueError("prequant_fp8 requires a FrozenFP8Weight consumer.")
     if isinstance(base_w, torch.Tensor):
         return F.linear(x_2d, base_w)
     if x_2d.shape[0] == 0:
         return x_2d.new_empty((0, base_w.out_features))
-    return fp8_rowwise_forward(x_2d, base_w) if isinstance(base_w, FrozenFP8Weight) else base_w.forward(x_2d)
+    return base_w.forward(x_2d)
 
 
 def _base_backward_dx_2d(
@@ -591,11 +653,17 @@ def _out_features(base_w: torch.Tensor | FrozenFP8Weight | FrozenNVFP4Weight) ->
 
 
 def lora_linear_forward(
-    ctx, x: torch.Tensor, base_w: torch.Tensor | FrozenFP8Weight | FrozenNVFP4Weight, bwd_mode, lora_specs, lora_pairs
+    ctx,
+    x: torch.Tensor,
+    base_w: torch.Tensor | FrozenFP8Weight | FrozenNVFP4Weight,
+    bwd_mode,
+    lora_specs,
+    lora_pairs,
+    prequant_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Apply a frozen base and precomputed LoRA branches, saving only tensors needed by their backward."""
     x_shape = x.shape
-    out_2d = _base_forward_2d(x.reshape(-1, x_shape[-1]), base_w)
+    out_2d = _base_forward_2d(x.reshape(-1, x_shape[-1]), base_w, prequant_fp8=prequant_fp8)
     saved: list[torch.Tensor] = [base_w] if isinstance(base_w, torch.Tensor) else []
     save_meta, a_shapes = [], []
     for idx, (offset, length, scaling) in enumerate(lora_specs):
@@ -652,6 +720,7 @@ def fused_lora_linear_forward(
     dropout_p: float,
     rest,
     lora_arg_offset: int,
+    prequant_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Apply a frozen base with fused LoRA dropout and optional activation reconstruction for backward."""
     n_b = len(lora_specs)
@@ -661,7 +730,7 @@ def fused_lora_linear_forward(
         raise ValueError(f"Expected {2 * n_b} LoRA weight tensors for {n_b} slices, got {len(lora_weights)}")
 
     x_shape, x_2d = x.shape, _as_2d_row_major(x)
-    out_2d = _base_forward_2d(x_2d, base_w)
+    out_2d = _base_forward_2d(x_2d, base_w, prequant_fp8=prequant_fp8)
     saved: list[torch.Tensor] = [base_w] if isinstance(base_w, torch.Tensor) else []
     eff_p, x_idx = float(dropout_p), None
     x_src_kind, x_src_indices, save_meta, seeds, use_triton = X_SRC_IDENTITY, (), [], (), False
@@ -792,17 +861,23 @@ class PackedLinearWithLoRA(torch.autograd.Function):
 
 
 class FrozenFP8LinearWithLoRA(torch.autograd.Function):
-    """Row-wise FP8 E4M3 frozen-base linear via ``torch._scaled_mm`` plus exact-precision in-place ``addmm`` LoRA."""
+    """Row-wise FP8 base plus LoRA; ``apply`` accepts a final forward-only ``prequant_fp8`` tuple."""
 
     @staticmethod
     def forward(ctx, x: torch.Tensor, fp8_weight: FrozenFP8Weight, bwd_mode, lora_specs, *lora_pairs: torch.Tensor):
-        return lora_linear_forward(ctx, x, fp8_weight, bwd_mode, lora_specs, lora_pairs)
+        ctx.has_prequant_arg = len(lora_pairs) == 2 * len(lora_specs) + 1
+        prequant_fp8 = None
+        if ctx.has_prequant_arg:
+            lora_pairs, prequant_fp8 = lora_pairs[:-1], lora_pairs[-1]
+        if len(lora_pairs) != 2 * len(lora_specs):
+            raise ValueError(f"Expected {2 * len(lora_specs)} LoRA tensors, got {len(lora_pairs)}")
+        return lora_linear_forward(ctx, x, fp8_weight, bwd_mode, lora_specs, lora_pairs, prequant_fp8=prequant_fp8)
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_out: torch.Tensor):
         dx, lora_grads = lora_linear_backward(ctx, grad_out, lora_arg_offset=4)
-        return dx, None, None, None, *lora_grads
+        return dx, None, None, None, *lora_grads, *((None,) if ctx.has_prequant_arg else ())
 
 
 class PackedLinearWithFusedLoRA(torch.autograd.Function):
@@ -821,18 +896,29 @@ class PackedLinearWithFusedLoRA(torch.autograd.Function):
 
 
 class FrozenFP8LinearWithFusedLoRA(torch.autograd.Function):
-    """Row-wise FP8 E4M3 frozen-base linear via ``torch._scaled_mm`` plus stateless Philox LoRA ``dropout + lora_A``
-    and exact-precision in-place ``addmm`` LoRA-B updates."""
+    """Row-wise FP8 base plus fused LoRA; optional ``x_source`` and ``prequant_fp8`` are final ``apply`` arguments."""
 
     @staticmethod
     def forward(ctx, x: torch.Tensor, fp8_weight: FrozenFP8Weight, bwd_mode, lora_specs, dropout_p: float, *rest):
-        return fused_lora_linear_forward(ctx, x, fp8_weight, bwd_mode, lora_specs, dropout_p, rest, lora_arg_offset=5)
+        n_weights = 2 * len(lora_specs)
+        ctx.has_prequant_arg = len(rest) == n_weights + 2 or (
+            len(rest) == n_weights + 1
+            and isinstance(rest[-1], tuple)
+            and len(rest[-1]) > 0
+            and isinstance(rest[-1][0], torch.Tensor)
+        )
+        prequant_fp8 = None
+        if ctx.has_prequant_arg:
+            rest, prequant_fp8 = rest[:-1], rest[-1]
+        return fused_lora_linear_forward(
+            ctx, x, fp8_weight, bwd_mode, lora_specs, dropout_p, rest, lora_arg_offset=5, prequant_fp8=prequant_fp8
+        )
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_out: torch.Tensor):
         dx, tail = fused_lora_linear_backward(ctx, grad_out, lora_arg_offset=5)
-        return dx, None, None, None, None, *tail
+        return dx, None, None, None, None, *tail, *((None,) if ctx.has_prequant_arg else ())
 
 
 class FrozenNVFP4LinearWithLoRA(torch.autograd.Function):

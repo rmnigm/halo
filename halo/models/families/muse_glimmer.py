@@ -16,11 +16,13 @@ from transformers.integrations import flash_attention as flash_attention_integra
 from transformers.models.muse_glimmer import modeling_muse_glimmer
 
 from halo.env import (
+    frozen_fp8_base_mode,
     muse_glimmer_fused_attn_enabled,
+    muse_glimmer_fused_fp8_act_enabled,
     muse_glimmer_fused_mlp_enabled,
     muse_glimmer_fused_norms_enabled,
 )
-from halo.kernels.frozen_lora_linear import warm_frozen_fp8_kernels
+from halo.kernels.frozen_lora_linear import FrozenFP8Weight, warm_frozen_fp8_kernels
 from halo.kernels.frozen_nvfp4_linear import warm_frozen_nvfp4_kernels
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled, is_silu_activation
 from halo.kernels.lora_dropout_linear import (
@@ -33,14 +35,19 @@ from halo.kernels.muse_glimmer import (
     _centered_rms_norm_with_rstd,
     _fused_post_norm_add_pre_norm_with_rstd,
     centered_rms_norm,
+    centered_rms_norm_with_fp8,
     fused_post_norm_add,
+    fused_post_norm_add_pre_norm_with_fp8,
+    packed_silu_mul_with_fp8,
     qk_norm_rope,
     sigmoid_mul,
+    sigmoid_mul_with_fp8,
     warm_muse_glimmer_kernels,
 )
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.packed_lora import (
+    FrozenQuantizedPackedBase,
     forward_packed_projections,
     has_module_hooks,
     resolve_packable_projections,
@@ -59,9 +66,52 @@ _PACKED_DOWN_ATTR = "_halo_packed_down_w"
 _PACKED_ATTN_ATTR = "_halo_packed_qkvg_w"
 _PACKED_OUT_ATTR = "_halo_packed_o_w"
 _PENDING_X_SOURCE_ATTR = "_halo_pending_x_source"
+_PENDING_FP8_ATTR = "_halo_pending_prequant_fp8"
 _MLP_CLASS_NAMES = ("MuseGlimmerTextMLP", "MuseGlimmerMLP")
 _SANDWICH_NORM_ATTRS = ("post_attention_layernorm", "pre_feedforward_layernorm", "post_feedforward_layernorm")
 _SILU_GLU = GluCombine.silu()
+
+
+def _can_accept_x_source(module: nn.Module) -> bool:
+    return (
+        not has_module_hooks(module)
+        and "forward" not in module.__dict__
+        and getattr(type(module).forward, _PATCHED_ATTR, False)
+    )
+
+
+def _resolve_fp8_consumer(owner: nn.Module, cache_attr: str, projs: tuple[nn.Module, ...], x: torch.Tensor):
+    if (
+        not x.is_cuda
+        or not muse_glimmer_fused_fp8_act_enabled()
+        or frozen_fp8_base_mode() == "off"
+        or has_module_hooks(owner)
+    ):
+        return None
+    info = resolve_packable_projections(owner, cache_attr, projs, x)
+    return (
+        info
+        if info is not None
+        and isinstance(info[0], FrozenQuantizedPackedBase)
+        and isinstance(info[0].weight, FrozenFP8Weight)
+        else None
+    )
+
+
+def _is_weightless_norm(norm: torch.nn.Module) -> bool:
+    return getattr(norm, "weight", None) is None or not getattr(norm, "with_scale", True)
+
+
+def _can_fuse_attention(module: nn.Module, hidden_states: torch.Tensor, position_embeddings, cache) -> bool:
+    return (
+        muse_glimmer_fused_attn_enabled()
+        and hidden_states.is_cuda
+        and hidden_states.dtype in _SUPPORTED_DTYPES
+        and cache is None
+        and _is_weightless_norm(module.qk_norm)
+        and not has_module_hooks(module.qk_norm)
+        and (position_embeddings is None or position_embeddings[0].shape[-1] == module.head_dim)
+    )
 
 
 def _norm_epsilon(module: torch.nn.Module) -> float:
@@ -88,6 +138,14 @@ def _resolve_mlp_class() -> type:
         if isinstance(cls := getattr(modeling_muse_glimmer, name, None), type):
             return cls
     raise AttributeError(f"modeling_muse_glimmer defines none of {_MLP_CLASS_NAMES}.")
+
+
+def _is_silu_mlp(module: nn.Module) -> bool:
+    is_silu = getattr(module, _SILU_PROBE_ATTR, None)
+    if is_silu is None:
+        is_silu = is_silu_activation(getattr(module, "act_fn", None))
+        setattr(module, _SILU_PROBE_ATTR, is_silu)
+    return is_silu
 
 
 def _patch_centered_rms_norm() -> bool:
@@ -140,31 +198,40 @@ def _patch_mlp() -> bool:
     @functools.wraps(original)
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         gate_up_x_source = self.__dict__.pop(_PENDING_X_SOURCE_ATTR, None)
-        if muse_glimmer_fused_mlp_enabled() and x.is_cuda and x.dtype in _SUPPORTED_DTYPES:
-            is_silu = getattr(self, _SILU_PROBE_ATTR, None)
-            if is_silu is None:
-                is_silu = is_silu_activation(getattr(self, "act_fn", None))
-                setattr(self, _SILU_PROBE_ATTR, is_silu)
-            if is_silu:
-                gate_up = run_packed_projection(
-                    self, _PACKED_MLP_ATTR, (self.gate_proj, self.up_proj), x, x_source=gate_up_x_source
+        gate_up_fp8 = self.__dict__.pop(_PENDING_FP8_ATTR, None)
+        if muse_glimmer_fused_mlp_enabled() and x.is_cuda and x.dtype in _SUPPORTED_DTYPES and _is_silu_mlp(self):
+            gate_up = run_packed_projection(
+                self,
+                _PACKED_MLP_ATTR,
+                (self.gate_proj, self.up_proj),
+                x,
+                x_source=gate_up_x_source,
+                prequant_fp8=gate_up_fp8,
+            )
+            down_fp8 = None
+            if gate_up is not None:
+                down_info = (
+                    _resolve_fp8_consumer(
+                        self, _PACKED_DOWN_ATTR, (self.down_proj,), gate_up[..., : gate_up.shape[-1] // 2]
+                    )
+                    if fused_glu_enabled()
+                    else None
                 )
-                if gate_up is not None:
-                    mlp_hidden = _SILU_GLU.packed(gate_up)
-                    down_x_source = (X_SRC_PACKED_SILU_MUL, gate_up) if fused_glu_enabled() else None
+                if down_info is not None:
+                    mlp_hidden, x_fp8, scale_x = packed_silu_mul_with_fp8(gate_up)
+                    down_fp8 = (x_fp8, scale_x)
                 else:
-                    mlp_hidden, down_x_source = _SILU_GLU(self.gate_proj(x), self.up_proj(x)), None
-                down_out = run_packed_projection(
-                    self, _PACKED_DOWN_ATTR, (self.down_proj,), mlp_hidden, x_source=down_x_source
-                )
-                return down_out if down_out is not None else self.down_proj(mlp_hidden)
+                    mlp_hidden = _SILU_GLU.packed(gate_up)
+                down_x_source = (X_SRC_PACKED_SILU_MUL, gate_up) if fused_glu_enabled() else None
+            else:
+                mlp_hidden, down_x_source = _SILU_GLU(self.gate_proj(x), self.up_proj(x)), None
+            down_out = run_packed_projection(
+                self, _PACKED_DOWN_ATTR, (self.down_proj,), mlp_hidden, x_source=down_x_source, prequant_fp8=down_fp8
+            )
+            return down_out if down_out is not None else self.down_proj(mlp_hidden)
         return original(self, x)
 
     return _install_patch(cls, forward)
-
-
-def _is_weightless_norm(norm: torch.nn.Module) -> bool:
-    return getattr(norm, "weight", None) is None or not getattr(norm, "with_scale", True)
 
 
 def _run_bshd_flash_attention(
@@ -230,15 +297,8 @@ def _patch_attention() -> bool:
         **kwargs,
     ):
         qkvg_x_source = self.__dict__.pop(_PENDING_X_SOURCE_ATTR, None)
-        can_fuse = (
-            muse_glimmer_fused_attn_enabled()
-            and hidden_states.is_cuda
-            and hidden_states.dtype in _SUPPORTED_DTYPES
-            and cache is None
-            and _is_weightless_norm(self.qk_norm)
-            and not has_module_hooks(self.qk_norm)
-            and (position_embeddings is None or position_embeddings[0].shape[-1] == self.head_dim)
-        )
+        qkvg_fp8 = self.__dict__.pop(_PENDING_FP8_ATTR, None)
+        can_fuse = _can_fuse_attention(self, hidden_states, position_embeddings, cache)
         if not can_fuse:
             fb = dict(kwargs)
             if cache is not None:
@@ -267,7 +327,7 @@ def _patch_attention() -> bool:
         packed_info = resolve_packable_projections(self, _PACKED_ATTN_ATTR, projs, hidden_states)
         if packed_info is not None:
             q_flat, k_flat, v_flat, gate = forward_packed_projections(
-                hidden_states, *packed_info[:1], projs, *packed_info[1:], x_source=qkvg_x_source
+                hidden_states, *packed_info[:1], projs, *packed_info[1:], x_source=qkvg_x_source, prequant_fp8=qkvg_fp8
             ).split(packed_info[1], dim=-1)
             query_states, key_states, value_raw = (
                 q_flat.view(hidden_shape),
@@ -312,9 +372,20 @@ def _patch_attention() -> bool:
             )
 
         attn_raw = attn_output.reshape(*input_shape, -1)
-        attn_gated = sigmoid_mul(attn_raw, gate)
+        out_info = _resolve_fp8_consumer(self, _PACKED_OUT_ATTR, (self.o_proj,), attn_raw)
+        out_fp8 = None
+        if out_info is not None:
+            attn_gated, x_fp8, scale_x = sigmoid_mul_with_fp8(attn_raw, gate)
+            out_fp8 = (x_fp8, scale_x)
+        else:
+            attn_gated = sigmoid_mul(attn_raw, gate)
         out_proj = run_packed_projection(
-            self, _PACKED_OUT_ATTR, (self.o_proj,), attn_gated, x_source=(X_SRC_SIGMOID_MUL, attn_raw, gate)
+            self,
+            _PACKED_OUT_ATTR,
+            (self.o_proj,),
+            attn_gated,
+            x_source=(X_SRC_SIGMOID_MUL, attn_raw, gate),
+            prequant_fp8=out_fp8,
         )
         return (out_proj if out_proj is not None else self.o_proj(attn_gated)), attn_weights
 
@@ -333,22 +404,16 @@ def _can_fuse_sandwich_norm(norm: torch.nn.Module | None, device: torch.device) 
     )
 
 
-def _can_accept_x_source(module: nn.Module) -> bool:
-    return (
-        not has_module_hooks(module)
-        and "forward" not in module.__dict__
-        and getattr(type(module).forward, _PATCHED_ATTR, False)
-    )
-
-
-def _call_with_x_source(module: nn.Module, x_source: tuple | None, *args, **kwargs):
-    if x_source is None:
+def _call_with_x_source(module: nn.Module, x_source: tuple | None, *args, prequant_fp8=None, **kwargs):
+    if x_source is None and prequant_fp8 is None:
         return module(*args, **kwargs)
     module.__dict__[_PENDING_X_SOURCE_ATTR] = x_source
+    module.__dict__[_PENDING_FP8_ATTR] = prequant_fp8
     try:
         return module(*args, **kwargs)
     finally:
         module.__dict__.pop(_PENDING_X_SOURCE_ATTR, None)
+        module.__dict__.pop(_PENDING_FP8_ATTR, None)
 
 
 def run_sandwich_decoder_block(
@@ -363,27 +428,69 @@ def run_sandwich_decoder_block(
     """Execute one Gemma-2-style sandwich decoder block using ``fused_post_norm_add_pre_norm`` and
     ``fused_post_norm_add``, forwarding saved norm inputs as ``x_source`` to eliminate duplicate GEMM activations."""
     residual, input_norm, qkvg_x_source = hidden_states, layer.input_layernorm, None
+    qkvg_fp8 = None
     if _can_fuse_sandwich_norm(input_norm, residual.device) and not has_module_hooks(layer.self_attn):
-        hidden_states, rstd = _centered_rms_norm_with_rstd(residual, input_norm.weight, _norm_epsilon(input_norm))
+        attn = layer.self_attn
+        fp8_info = (
+            _resolve_fp8_consumer(
+                attn, _PACKED_ATTN_ATTR, (attn.q_proj, attn.k_proj, attn.v_proj, attn.gate_proj), residual
+            )
+            if _can_accept_x_source(attn)
+            and _can_fuse_attention(attn, residual, attn_kwargs.get("position_embeddings"), None)
+            else None
+        )
+        if fp8_info is not None:
+            hidden_states, rstd, x_fp8, scale_x = centered_rms_norm_with_fp8(
+                residual, input_norm.weight, _norm_epsilon(input_norm)
+            )
+            qkvg_fp8 = (x_fp8, scale_x)
+        else:
+            hidden_states, rstd = _centered_rms_norm_with_rstd(residual, input_norm.weight, _norm_epsilon(input_norm))
         if rstd is not None and _can_accept_x_source(layer.self_attn):
             qkvg_x_source = (X_SRC_CENTERED_RMSNORM, residual, input_norm.weight, rstd)
     else:
         hidden_states = input_norm(hidden_states)
 
-    attn_out, _ = _call_with_x_source(layer.self_attn, qkvg_x_source, hidden_states=hidden_states, **attn_kwargs)
+    attn_out, _ = _call_with_x_source(
+        layer.self_attn, qkvg_x_source, hidden_states=hidden_states, prequant_fp8=qkvg_fp8, **attn_kwargs
+    )
     post_attn = getattr(layer, post_attn_norm_attr)
     pre_mlp = getattr(layer, pre_mlp_norm_attr)
     post_mlp = getattr(layer, post_mlp_norm_attr)
-    h_mid, mlp_in, rstd_pre = _fused_post_norm_add_pre_norm_with_rstd(
-        attn_out, residual, post_attn.weight, _norm_epsilon(post_attn), pre_mlp.weight, _norm_epsilon(pre_mlp)
+    mlp = layer.mlp
+    mlp_fp8_info = (
+        _resolve_fp8_consumer(mlp, _PACKED_MLP_ATTR, (mlp.gate_proj, mlp.up_proj), residual)
+        if _can_accept_x_source(mlp)
+        and residual.is_cuda
+        and muse_glimmer_fused_fp8_act_enabled()
+        and muse_glimmer_fused_mlp_enabled()
+        and _is_silu_mlp(mlp)
+        else None
     )
+    mlp_fp8 = None
+    norm_args = (
+        attn_out,
+        residual,
+        post_attn.weight,
+        _norm_epsilon(post_attn),
+        pre_mlp.weight,
+        _norm_epsilon(pre_mlp),
+    )
+    if mlp_fp8_info is not None:
+        h_mid, mlp_in, rstd_pre, x_fp8, scale_x = fused_post_norm_add_pre_norm_with_fp8(*norm_args)
+        mlp_fp8 = (x_fp8, scale_x)
+    else:
+        h_mid, mlp_in, rstd_pre = _fused_post_norm_add_pre_norm_with_rstd(*norm_args)
     mlp_src = (
         (X_SRC_CENTERED_RMSNORM, h_mid, pre_mlp.weight, rstd_pre)
         if rstd_pre is not None and _can_accept_x_source(layer.mlp)
         else None
     )
     return fused_post_norm_add(
-        _call_with_x_source(layer.mlp, mlp_src, mlp_in), h_mid, post_mlp.weight, _norm_epsilon(post_mlp)
+        _call_with_x_source(layer.mlp, mlp_src, mlp_in, prequant_fp8=mlp_fp8),
+        h_mid,
+        post_mlp.weight,
+        _norm_epsilon(post_mlp),
     )
 
 

@@ -8,16 +8,19 @@ import copy
 from contextlib import ExitStack, contextmanager
 from unittest.mock import patch
 
+import pytest
 import torch
 import torch.nn.functional as F
 from peft import LoraConfig, get_peft_model
 from transformers.models.muse_glimmer.configuration_muse_glimmer import MuseGlimmerTextConfig
 
 from halo.env import env_pinned, muse_glimmer_sparse_head_enabled
+from halo.kernels import frozen_lora_linear as fl
 from halo.kernels import muse_glimmer as mk
 from halo.kernels.frozen_lora_linear import FrozenFP8Weight, supports_frozen_fp8_device
 from halo.kernels.fused_glu import GluCombine
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
+from halo.kernels.lora_dropout_linear import X_SRC_CENTERED_RMSNORM, X_SRC_PACKED_SILU_MUL, X_SRC_SIGMOID_MUL
 from halo.kernels.muse_glimmer_head import _SPARSE_COMPACTION_MIN_TOKENS, fused_muse_head_loss
 from halo.models.attention.selection import flash_kernel, preferred_flash_impl
 from halo.models.families import muse_glimmer as _mg
@@ -43,6 +46,8 @@ _KERNELS = (
     mk._qk_norm_rope_bwd_kernel,
     mk._sigmoid_mul_fwd_kernel,
     mk._sigmoid_mul_bwd_kernel,
+    mk._packed_silu_mul_fp8_fwd_kernel,
+    mk._packed_silu_mul_bwd_kernel,
 )
 
 
@@ -258,6 +263,11 @@ def test_warmup_prevents_mid_step_recompilation() -> None:
                 x.detach().requires_grad_(), res.detach().requires_grad_(), wp, _POST_EPS, wpr, _RMS_EPS
             )
             (hm.sum() + pr.sum()).backward()
+            mk.centered_rms_norm_with_fp8(x, wp, _RMS_EPS)[0].sum().backward()
+            hm8, pr8, *_ = mk.fused_post_norm_add_pre_norm_with_fp8(
+                x.detach().requires_grad_(), res.detach().requires_grad_(), wp, _POST_EPS, wpr, _RMS_EPS
+            )
+            (hm8.sum() + pr8.sum()).backward()
         q, k = _cr(1, seq, _HQ, _D, grad=True), _cr(1, seq, _HK, _D, grad=True)
         cos, sin = (
             torch.ones(1, seq, _D, device="cuda", dtype=BF16),
@@ -271,6 +281,8 @@ def test_warmup_prevents_mid_step_recompilation() -> None:
         mk.sigmoid_mul(a, torch.randn_like(a, requires_grad=True)).sum().backward()
         mk.sigmoid_mul(a, _cr(1, seq, 8704)[..., 4608:].detach().requires_grad_(True)).sum().backward()
         GluCombine.silu().packed(_cr(seq, 2 * 19968, grad=True)).sum().backward()
+        mk.sigmoid_mul_with_fp8(a, _cr(1, seq, 8704)[..., 4608:].detach().requires_grad_(True))[0].sum().backward()
+        mk.packed_silu_mul_with_fp8(_cr(seq, 2 * 19968, grad=True))[0].sum().backward()
     assert _compiled_binaries() == wc
 
 
@@ -561,6 +573,199 @@ def test_frozen_fp8_muse_head_loss_and_restoration() -> None:
     _close_rel(model.lm_head.weight, orig_w, 5e-2, "restored lm_head")
 
 
+def _assert_bitwise(actual: torch.Tensor, expected: torch.Tensor) -> None:
+    assert actual.shape == expected.shape and actual.dtype == expected.dtype
+    assert torch.equal(
+        actual.contiguous().reshape(-1).view(torch.uint8), expected.contiguous().reshape(-1).view(torch.uint8)
+    )
+
+
+def _cuda_fp8_producer(kind: str, values, *, fused: bool):
+    if kind == "norm":
+        x, w = values
+        if fused:
+            y, rstd, q, scale = mk.centered_rms_norm_with_fp8(x, w, _RMS_EPS)
+        else:
+            y, rstd = mk._centered_rms_norm_with_rstd(x, w, _RMS_EPS)
+        outputs, source = (y,), (X_SRC_CENTERED_RMSNORM, x, w, rstd)
+    elif kind == "sandwich":
+        x, residual, w, w_pre = values
+        if fused:
+            h, y, rstd, q, scale = mk.fused_post_norm_add_pre_norm_with_fp8(x, residual, w, _POST_EPS, w_pre, _RMS_EPS)
+        else:
+            h, y, rstd = mk._fused_post_norm_add_pre_norm_with_rstd(x, residual, w, _POST_EPS, w_pre, _RMS_EPS)
+        outputs, source = (h, y), (X_SRC_CENTERED_RMSNORM, h, w_pre, rstd)
+    elif kind == "sigmoid":
+        x, gate = values
+        if fused:
+            y, q, scale = mk.sigmoid_mul_with_fp8(x, gate)
+        else:
+            y = mk.sigmoid_mul(x, gate)
+        outputs, source = (y,), (X_SRC_SIGMOID_MUL, x, gate)
+    else:
+        (packed,) = values
+        if fused:
+            y, q, scale = mk.packed_silu_mul_with_fp8(packed)
+        else:
+            y = GluCombine.silu().packed(packed)
+        outputs, source = (y,), (X_SRC_PACKED_SILU_MUL, packed)
+    return outputs, (q, scale) if fused else None, source
+
+
+def _cuda_fp8_inputs(kind: str, width: int, *, nonfinite: bool):
+    gen = torch.Generator(device="cuda").manual_seed(83)
+    x, other = _cr(6, width + 16, gen=gen)[:, 8:-8], _cr(6, width + 16, gen=gen)[:, 8:-8]
+    w = _cr(width, gen=gen, scale=0.1)
+    x[1].zero_()
+    if nonfinite:
+        x[2, -1], x[3, 0], x[4, -1] = float("nan"), float("inf"), -float("inf")
+    if kind == "norm":
+        return x, w
+    if kind == "sandwich":
+        other[1].zero_()
+        return x, other, w, w.clone()
+    if kind == "sigmoid":
+        return x, other
+    return (torch.cat((other, x), dim=-1),)
+
+
+def test_fused_fp8_producer_bitwise_parity() -> None:
+    for kind in ("norm", "sandwich", "sigmoid", "silu"):
+        widths = (1, 127, 4096, 6656, 8192) if kind != "silu" else (1, 127, 8192, 8193, 19968)
+        for width in widths:
+            values = _cuda_fp8_inputs(kind, width, nonfinite=True)
+            outputs, pair, _ = _cuda_fp8_producer(kind, values, fused=True)
+            expected, _, _ = _cuda_fp8_producer(kind, values, fused=False)
+            for out, ref in zip(outputs, expected, strict=True):
+                _assert_bitwise(out, ref)
+            q, scale = fl.quantize_rowwise_fp8(expected[-1])
+            _assert_bitwise(pair[0], q)
+            _assert_bitwise(pair[1], scale)
+            assert torch.count_nonzero(pair[0][1].float()) == 0
+            assert torch.isnan(pair[0][2].float()).all() and torch.isnan(pair[1][2]).all()
+
+
+def test_fused_fp8_lora_backward_and_activation_pruning() -> None:
+    if not supports_frozen_fp8_device(torch.device("cuda")):
+        return
+    gen = torch.Generator(device="cuda").manual_seed(89)
+    weight = FrozenFP8Weight.from_tensor(_cr(32, 64, gen=gen, scale=0.1))
+    wa_base, wb_base, cot = _cr(8, 64, gen=gen), _cr(32, 8, gen=gen), _cr(6, 32, gen=gen)
+    for kind in ("norm", "sandwich", "sigmoid", "silu"):
+        values_base = _cuda_fp8_inputs(kind, 64, nonfinite=False)
+        for mode in ("bf16_bwd", "fp8_bwd"):
+            for dropout in (0.0, 0.05):
+                runs = []
+                for fused in (False, True):
+                    values = tuple(t.clone().requires_grad_(True) for t in values_base)
+                    wa, wb = wa_base.clone().requires_grad_(), wb_base.clone().requires_grad_()
+                    outputs, pair, source = _cuda_fp8_producer(kind, values, fused=fused)
+                    x = outputs[-1]
+                    torch.manual_seed(97)
+                    args = (x, weight, mode, ((0, 32, 0.5),), dropout, wa, wb, source)
+                    if fused:
+                        with patch.object(
+                            fl, "quantize_rowwise_fp8", side_effect=AssertionError("duplicate quantize")
+                        ):
+                            out = fl.FrozenFP8LinearWithFusedLoRA.apply(*args, pair)
+                    else:
+                        out = fl.FrozenFP8LinearWithFusedLoRA.apply(*args)
+                    saved = {t.data_ptr() for t in out.grad_fn.saved_tensors}
+                    assert x.data_ptr() not in saved and source[1].data_ptr() in saved
+                    if pair is not None:
+                        assert all(t.data_ptr() not in saved for t in pair)
+                    out.backward(cot)
+                    runs.append((out, *(v.grad for v in values), wa.grad, wb.grad))
+                for actual, expected in zip(*runs, strict=True):
+                    _assert_bitwise(actual, expected)
+
+
+def test_prequant_fp8_validation_and_plain_lora() -> None:
+    if not supports_frozen_fp8_device(torch.device("cuda")):
+        return
+    gen = torch.Generator(device="cuda").manual_seed(99)
+    x_base, a_base, wb_base, cot = _cr(16, 64, gen=gen), _cr(16, 8, gen=gen), _cr(32, 8, gen=gen), _cr(16, 32, gen=gen)
+    weight = FrozenFP8Weight.from_tensor(_cr(32, 64, gen=gen))
+    pair = fl.quantize_rowwise_fp8(x_base)
+    runs = []
+    for fused in (False, True):
+        x, a, wb = (t.clone().requires_grad_() for t in (x_base, a_base, wb_base))
+        args = (x, weight, "bf16_bwd", ((0, 32, 0.5),), a, wb)
+        if fused:
+            with patch.object(fl, "quantize_rowwise_fp8", side_effect=AssertionError("duplicate quantize")):
+                out = fl.FrozenFP8LinearWithLoRA.apply(*args, pair)
+        else:
+            out = fl.FrozenFP8LinearWithLoRA.apply(*args)
+        saved = {t.data_ptr() for t in out.grad_fn.saved_tensors}
+        assert all(t.data_ptr() not in saved for t in pair)
+        out.backward(cot)
+        runs.append((out, x.grad, a.grad, wb.grad))
+    for actual, expected in zip(*runs, strict=True):
+        _assert_bitwise(actual, expected)
+    q, scale = pair
+    for invalid in (
+        (q.float(), scale),
+        (q[:, :-1], scale),
+        (q.t().contiguous().t(), scale),
+        (q[:1].expand_as(q), scale),
+        (q.cpu(), scale),
+        (q, scale.bfloat16()),
+        (q, scale.flatten()),
+        (q, scale.cpu()),
+    ):
+        with pytest.raises(ValueError, match="prequant_fp8"):
+            fl.fp8_rowwise_forward(x_base, weight, prequant_fp8=invalid)
+
+
+def test_packed_silu_fp8_register_spills() -> None:
+    gu = _cr(1, 39936)
+    y = torch.empty((1, 19968), device="cuda", dtype=BF16)
+    q, scale = torch.empty_like(y, dtype=torch.float8_e4m3fn), torch.empty((1, 1), device="cuda")
+    compiled = mk._packed_silu_mul_fp8_fwd_kernel[(1,)](
+        gu, y, q, scale, 19968, gu.stride(0), BLOCK_N=32768, num_warps=16
+    )
+    assert compiled.n_spills == 0, f"packed SiLU FP8 uses {compiled.n_spills} spilled registers"
+    print(
+        f"packed SiLU FP8: capability={torch.cuda.get_device_capability()}, registers={compiled.n_regs}, spills={compiled.n_spills}"
+    )
+
+
+def _fused_fp8_model_step(model, ids, flag: str):
+    model.zero_grad(set_to_none=True)
+    torch.manual_seed(101)
+    with env_pinned("HALO_MUSE_GLIMMER_FUSED_FP8_ACT", flag):
+        with patch.object(fl, "quantize_rowwise_fp8", wraps=fl.quantize_rowwise_fp8) as quantize:
+            loss = model(input_ids=ids, labels=ids, use_cache=False).loss
+        loss.backward()
+    return (
+        loss.detach(),
+        {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None},
+        quantize.call_count,
+    )
+
+
+def test_tiny_model_fused_fp8_activation_parity() -> None:
+    if not supports_frozen_fp8_device(torch.device("cuda")):
+        return
+    _mg.apply_muse_glimmer_patches()
+    torch.manual_seed(103)
+    base = tiny_family_model(TINY_DENSE_FAMILIES["muse_glimmer"]).cuda().bfloat16().train()
+    base.config._attn_implementation = base.config.text_config._attn_implementation = "sdpa"
+    for p in base.parameters():
+        p.requires_grad_(False)
+    model = _make_peft(base, 0.05, seed=107).bfloat16()
+    ids = torch.randint(0, base.config.text_config.vocab_size, (2, 16), device="cuda")
+    with _muse_env("1", fp8="fp8_bwd"):
+        with torch.no_grad():
+            model(input_ids=ids, labels=ids, use_cache=False)
+        ref_loss, ref_grads, ref_calls = _fused_fp8_model_step(model, ids, "0")
+        loss, grads, calls = _fused_fp8_model_step(model, ids, "1")
+    _assert_bitwise(loss, ref_loss)
+    assert grads.keys() == ref_grads.keys() and ref_calls - calls == 4 * base.config.text_config.num_hidden_layers
+    for name, grad in grads.items():
+        _assert_bitwise(grad, ref_grads[name])
+
+
 @gpu_test_main(exact_world_size=1, prefix="muse_glimmer_kernels", partial_state=False)
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
@@ -583,6 +788,11 @@ def run(ctx) -> dict:
     record_check(checks, "tiny_model_and_lora", test_tiny_muse_glimmer_model_and_lora_parity)
     record_check(checks, "tiny_head_and_sandwich", test_tiny_muse_glimmer_head_and_sandwich_parity)
     record_check(checks, "frozen_fp8_head_and_restore", test_frozen_fp8_muse_head_loss_and_restoration)
+    record_check(checks, "fused_fp8_producer_bitwise", test_fused_fp8_producer_bitwise_parity)
+    record_check(checks, "fused_fp8_lora_backward", test_fused_fp8_lora_backward_and_activation_pruning)
+    record_check(checks, "prequant_fp8_validation_and_plain_lora", test_prequant_fp8_validation_and_plain_lora)
+    record_check(checks, "packed_silu_fp8_no_spills", test_packed_silu_fp8_register_spills)
+    record_check(checks, "tiny_model_fused_fp8_activation", test_tiny_model_fused_fp8_activation_parity)
     return {"checks": checks}
 
 

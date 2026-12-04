@@ -9,10 +9,13 @@ import torch.nn as nn
 from torch.autograd.function import once_differentiable
 
 from halo.env import (
+    frozen_fp8_base_mode,
     muse_glimmer_fused_attn_enabled,
+    muse_glimmer_fused_fp8_act_enabled,
     muse_glimmer_fused_mlp_enabled,
     muse_glimmer_fused_norms_enabled,
 )
+from halo.kernels.frozen_lora_linear import quantize_fp8_row_values, quantize_rowwise_fp8
 from halo.kernels.fused_glu import GluCombine
 
 try:
@@ -31,6 +34,7 @@ _MAX_SINGLE_BLOCK = 8192
 # Deterministic partial-reduction groups for trainable norm weight gradients (no fp32 atomics).
 _DW_GROUPS = 256
 _SIGMOID_BLOCK = 1024
+_MAX_FP8_GLU_BLOCK = 32768
 
 
 def _triton_jit(*args, **kwargs):
@@ -60,6 +64,15 @@ def _as_2d(tensor: torch.Tensor) -> torch.Tensor:
         except RuntimeError:
             pass
     return tensor.contiguous().reshape(-1, tensor.shape[-1])
+
+
+def _empty_rowwise_fp8(x: torch.Tensor, width: int | None = None) -> tuple[torch.Tensor, torch.Tensor]:
+    n_cols = x.shape[-1] if width is None else width
+    n_rows = x.numel() // x.shape[-1] if x.shape[-1] else x.shape[:-1].numel()
+    return (
+        torch.empty((n_rows, n_cols), device=x.device, dtype=torch.float8_e4m3fn),
+        torch.empty((n_rows, 1), device=x.device, dtype=torch.float32),
+    )
 
 
 def _require_norm_shapes(x: torch.Tensor, weight: torch.Tensor, name: str) -> None:
@@ -120,6 +133,9 @@ def _centered_rms_norm_fwd_kernel(
     eps,
     HAS_RESIDUAL: tl.constexpr,
     BLOCK_N: tl.constexpr,
+    fp8_ptr=None,
+    scale_ptr=None,
+    EMIT_FP8: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK_N)
@@ -132,7 +148,12 @@ def _centered_rms_norm_fwd_kernel(
     if HAS_RESIDUAL:
         r = tl.load(r_ptr + row * stride_r + cols, mask=mask, other=0.0).to(tl.float32)
         out = r + out.to(x_ptr.dtype.element_ty).to(tl.float32)
-    tl.store(y_ptr + row * n_cols + cols, out.to(y_ptr.dtype.element_ty), mask=mask)
+    rounded = out.to(y_ptr.dtype.element_ty)
+    tl.store(y_ptr + row * n_cols + cols, rounded, mask=mask)
+    if EMIT_FP8:
+        quantized, scale = quantize_fp8_row_values(tl.where(mask, rounded.to(tl.float32), 0.0))
+        tl.store(fp8_ptr + row * n_cols + cols, quantized, mask=mask)
+        tl.store(scale_ptr + row, scale)
 
 
 @_triton_jit(do_not_specialize=["n_rows", "num_groups"])
@@ -159,7 +180,7 @@ def _centered_rms_norm_bwd_kernel(
     dx_dtype = dx_ptr.dtype.element_ty
     dw_acc = tl.zeros((BLOCK_N,), dtype=tl.float32) if COMPUTE_DW else 0.0
     for row_i in range(pid, n_rows, num_groups):
-        row = row_i.to(tl.int64)
+        row = tl.cast(row_i, tl.int64)
         dy = tl.load(dy_ptr + row * stride_dy + cols, mask=mask, other=0.0).to(tl.float32)
         x = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)
         rstd = tl.load(rstd_ptr + row)
@@ -176,7 +197,12 @@ def _centered_rms_norm_bwd_kernel(
 class _CenteredRMSNorm(torch.autograd.Function):
     @staticmethod
     def forward(
-        ctx, x: torch.Tensor, weight: torch.Tensor, eps: float, residual: torch.Tensor | None = None
+        ctx,
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        eps: float,
+        residual: torch.Tensor | None = None,
+        fp8_out: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         shape, x_2d, w, has_res = x.shape, _as_2d(x), weight.contiguous(), residual is not None
         r_2d = _as_2d(residual) if has_res else x_2d
@@ -188,7 +214,14 @@ class _CenteredRMSNorm(torch.autograd.Function):
             block, num_warps = _norm_launch_config(n_cols)
             ptrs, dims = (x_2d, r_2d, w, y_2d, rstd), (n_cols, x_2d.stride(0), r_2d.stride(0), float(eps))
             _centered_rms_norm_fwd_kernel[(n_rows,)](
-                *ptrs, *dims, HAS_RESIDUAL=has_res, BLOCK_N=block, num_warps=num_warps
+                *ptrs,
+                *dims,
+                HAS_RESIDUAL=has_res,
+                BLOCK_N=block,
+                fp8_ptr=fp8_out[0] if fp8_out is not None else None,
+                scale_ptr=fp8_out[1] if fp8_out is not None else None,
+                EMIT_FP8=fp8_out is not None,
+                num_warps=num_warps,
             )
         ctx.mark_non_differentiable(rstd)
         ctx.save_for_backward(x_2d, w, rstd)
@@ -204,14 +237,15 @@ class _CenteredRMSNorm(torch.autograd.Function):
         dr = grad_out.to(ctx.res_dtype) if (ctx.res_dtype is not None and ctx.needs_input_grad[3]) else None
         n_rows, n_cols = x_2d.shape
         if not need_dx and not need_dw:
-            return None, None, None, dr
+            return (None, None, None, dr, None)[: len(ctx.needs_input_grad)]
         if n_rows == 0:
             return (
                 (torch.empty_like(x_2d).view(ctx.shape) if need_dx else None),
                 (torch.zeros_like(w) if need_dw else None),
                 None,
                 dr,
-            )
+                None,
+            )[: len(ctx.needs_input_grad)]
         dy_2d = _as_2d(grad_out)
         block, num_warps = _norm_launch_config(n_cols)
         dx = torch.empty_like(x_2d, memory_format=torch.contiguous_format) if need_dx else None
@@ -227,7 +261,8 @@ class _CenteredRMSNorm(torch.autograd.Function):
             (pdw.sum(dim=0).to(w.dtype) if pdw is not None else None),
             None,
             dr,
-        )
+            None,
+        )[: len(ctx.needs_input_grad)]
 
 
 def _centered_rms_norm_eager(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
@@ -250,6 +285,19 @@ def centered_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torc
     """``((x.float() * rstd) * (1 + weight.float())).to(x.dtype)``, Gemma-2 style. Backward never mutates ``grad_out``
     and skips weight-gradient reduction when ``weight`` is frozen."""
     return _centered_rms_norm_with_rstd(x, weight, eps)[0]
+
+
+def centered_rms_norm_with_fp8(
+    x: torch.Tensor, weight: torch.Tensor, eps: float
+) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor]:
+    """Return the centered norm, saved rstd, and forward-only row-wise FP8 of its rounded output."""
+    _require_norm_shapes(x, weight, "centered_rms_norm_with_fp8")
+    if _can_run_triton(x, weight) and 0 < x.shape[-1] <= _MAX_SINGLE_BLOCK:
+        fp8_out = _empty_rowwise_fp8(x)
+        y, rstd = _CenteredRMSNorm.apply(x, weight, float(eps), None, fp8_out)
+        return y, rstd, *fp8_out
+    y, rstd = _centered_rms_norm_with_rstd(x, weight, eps)
+    return y, rstd, *quantize_rowwise_fp8(_as_2d(y.detach()))
 
 
 def fused_post_norm_add(
@@ -284,6 +332,9 @@ def _fused_post_norm_add_pre_norm_fwd_kernel(
     eps_post,
     eps_pre,
     BLOCK_N: tl.constexpr,
+    fp8_ptr=None,
+    scale_ptr=None,
+    EMIT_FP8: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK_N)
@@ -303,7 +354,12 @@ def _fused_post_norm_add_pre_norm_fwd_kernel(
     rstd_pre = tl.rsqrt(tl.sum(h_f32 * h_f32, axis=0) / n_cols + eps_pre)
     tl.store(rstd_pre_ptr + row, rstd_pre)
     w_pre = tl.load(w_pre_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-    tl.store(p_ptr + row * n_cols + cols, ((h_f32 * rstd_pre) * (1.0 + w_pre)).to(h_dtype), mask=mask)
+    rounded = ((h_f32 * rstd_pre) * (1.0 + w_pre)).to(h_dtype)
+    tl.store(p_ptr + row * n_cols + cols, rounded, mask=mask)
+    if EMIT_FP8:
+        quantized, scale = quantize_fp8_row_values(tl.where(mask, rounded.to(tl.float32), 0.0))
+        tl.store(fp8_ptr + row * n_cols + cols, quantized, mask=mask)
+        tl.store(scale_ptr + row, scale)
 
 
 @_triton_jit(do_not_specialize=["n_rows", "num_groups"])
@@ -343,7 +399,7 @@ def _fused_post_norm_add_pre_norm_bwd_kernel(
     dw_pre_acc = tl.zeros((BLOCK_N,), dtype=tl.float32) if NEED_DW_PRE else 0.0
 
     for row_i in range(pid, n_rows, num_groups):
-        row = row_i.to(tl.int64)
+        row = tl.cast(row_i, tl.int64)
         dp = tl.load(dp_ptr + row * stride_dp + cols, mask=mask, other=0.0).to(tl.float32)
         h = tl.load(h_ptr + row * n_cols + cols, mask=mask, other=0.0).to(tl.float32)
         rstd_pre = tl.load(rstd_pre_ptr + row)
@@ -374,7 +430,14 @@ def _fused_post_norm_add_pre_norm_bwd_kernel(
 class _FusedPostNormAddPreNorm(torch.autograd.Function):
     @staticmethod
     def forward(
-        ctx, sublayer_out: torch.Tensor, residual: torch.Tensor, w_post, eps_post: float, w_pre, eps_pre: float
+        ctx,
+        sublayer_out: torch.Tensor,
+        residual: torch.Tensor,
+        w_post,
+        eps_post: float,
+        w_pre,
+        eps_pre: float,
+        fp8_out: tuple[torch.Tensor, torch.Tensor] | None = None,
     ):
         shape, dev = sublayer_out.shape, sublayer_out.device
         out_dtype = torch.promote_types(sublayer_out.dtype, residual.dtype)
@@ -388,7 +451,15 @@ class _FusedPostNormAddPreNorm(torch.autograd.Function):
             block, num_warps = _norm_launch_config(n_cols)
             ptrs = (s_2d, r_2d, wp, wpr, h_2d, p_2d, rstd_post, rstd_pre)
             dims = (n_cols, s_2d.stride(0), r_2d.stride(0), float(eps_post), float(eps_pre))
-            _fused_post_norm_add_pre_norm_fwd_kernel[(n_rows,)](*ptrs, *dims, BLOCK_N=block, num_warps=num_warps)
+            _fused_post_norm_add_pre_norm_fwd_kernel[(n_rows,)](
+                *ptrs,
+                *dims,
+                BLOCK_N=block,
+                fp8_ptr=fp8_out[0] if fp8_out is not None else None,
+                scale_ptr=fp8_out[1] if fp8_out is not None else None,
+                EMIT_FP8=fp8_out is not None,
+                num_warps=num_warps,
+            )
         ctx.mark_non_differentiable(rstd_pre)
         ctx.save_for_backward(s_2d, h_2d, wp, wpr, rstd_post, rstd_pre)
         ctx.shape, ctx.res_dtype = shape, residual.dtype
@@ -398,9 +469,9 @@ class _FusedPostNormAddPreNorm(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, grad_h_mid: torch.Tensor | None, grad_pre_normed: torch.Tensor | None, _grad_rstd=None):
         s_2d, h_2d, w_post, w_pre, rstd_post, rstd_pre = ctx.saved_tensors
-        need_ds, need_dr, need_dw_post, _, need_dw_pre, _ = ctx.needs_input_grad
+        need_ds, need_dr, need_dw_post, _, need_dw_pre, _ = ctx.needs_input_grad[:6]
         if not (need_ds or need_dr or need_dw_post or need_dw_pre):
-            return None, None, None, None, None, None
+            return (None,) * len(ctx.needs_input_grad)
         n_rows, n_cols = s_2d.shape
         if n_rows == 0:
             return (
@@ -410,7 +481,8 @@ class _FusedPostNormAddPreNorm(torch.autograd.Function):
                 None,
                 torch.zeros_like(w_pre) if need_dw_pre else None,
                 None,
-            )
+                None,
+            )[: len(ctx.needs_input_grad)]
         dh_2d = _as_2d(grad_h_mid) if grad_h_mid is not None else torch.zeros_like(h_2d)
         dp_2d = _as_2d(grad_pre_normed) if grad_pre_normed is not None else torch.zeros_like(h_2d)
         block, num_warps = _norm_launch_config(n_cols)
@@ -432,7 +504,8 @@ class _FusedPostNormAddPreNorm(torch.autograd.Function):
             None,
             pdw_pre.sum(dim=0).to(w_pre.dtype) if pdw_pre is not None else None,
             None,
-        )
+            None,
+        )[: len(ctx.needs_input_grad)]
 
 
 def _fused_post_norm_add_pre_norm_with_rstd(sublayer_out, residual, w_post, eps_post: float, w_pre, eps_pre: float):
@@ -457,6 +530,28 @@ def fused_post_norm_add_pre_norm(
     """Single-pass ``h_mid = residual + centered_rms_norm(sublayer_out, w_post, eps_post)`` and
     ``pre_normed = centered_rms_norm(h_mid, w_pre, eps_pre)``."""
     return _fused_post_norm_add_pre_norm_with_rstd(sublayer_out, residual, w_post, eps_post, w_pre, eps_pre)[:2]
+
+
+def fused_post_norm_add_pre_norm_with_fp8(
+    sublayer_out: torch.Tensor,
+    residual: torch.Tensor,
+    w_post: torch.Tensor,
+    eps_post: float,
+    w_pre: torch.Tensor,
+    eps_pre: float,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor]:
+    """Return the residual sum, pre-norm, saved rstd, and FP8 of the rounded pre-norm output."""
+    _require_matching(sublayer_out, residual, "sublayer_out", "residual")
+    _require_norm_shapes(sublayer_out, w_post, "fused_post_norm_add_pre_norm_with_fp8 (w_post)")
+    _require_norm_shapes(sublayer_out, w_pre, "fused_post_norm_add_pre_norm_with_fp8 (w_pre)")
+    if _can_run_triton(sublayer_out, residual, w_post, w_pre) and 0 < sublayer_out.shape[-1] <= _MAX_SINGLE_BLOCK:
+        fp8_out = _empty_rowwise_fp8(sublayer_out)
+        h, p, rstd = _FusedPostNormAddPreNorm.apply(
+            sublayer_out, residual, w_post, float(eps_post), w_pre, float(eps_pre), fp8_out
+        )
+        return h, p, rstd, *fp8_out
+    h, p, rstd = _fused_post_norm_add_pre_norm_with_rstd(sublayer_out, residual, w_post, eps_post, w_pre, eps_pre)
+    return h, p, rstd, *quantize_rowwise_fp8(_as_2d(p.detach()))
 
 
 # --------------------------------------------------------------------------------------------------------------------
@@ -797,13 +892,30 @@ def qk_norm_rope(
 
 
 @_triton_jit(do_not_specialize=["col_tiles"])
-def _sigmoid_mul_fwd_kernel(a_ptr, g_ptr, out_ptr, n_cols, col_tiles, stride_a, stride_g, BLOCK: tl.constexpr):
+def _sigmoid_mul_fwd_kernel(
+    a_ptr,
+    g_ptr,
+    out_ptr,
+    n_cols,
+    col_tiles,
+    stride_a,
+    stride_g,
+    BLOCK: tl.constexpr,
+    fp8_ptr=None,
+    scale_ptr=None,
+    EMIT_FP8: tl.constexpr = False,
+):
     pid = tl.program_id(0).to(tl.int64)
     row, cols = pid // col_tiles, (pid % col_tiles) * BLOCK + tl.arange(0, BLOCK)
     mask = cols < n_cols
     a = tl.load(a_ptr + row * stride_a + cols, mask=mask, other=0.0).to(tl.float32)
     g = tl.load(g_ptr + row * stride_g + cols, mask=mask, other=0.0).to(tl.float32)
-    tl.store(out_ptr + row * n_cols + cols, (a * tl.sigmoid(g)).to(out_ptr.dtype.element_ty), mask=mask)
+    rounded = (a * tl.sigmoid(g)).to(out_ptr.dtype.element_ty)
+    tl.store(out_ptr + row * n_cols + cols, rounded, mask=mask)
+    if EMIT_FP8:
+        quantized, scale = quantize_fp8_row_values(tl.where(mask, rounded.to(tl.float32), 0.0))
+        tl.store(fp8_ptr + row * n_cols + cols, quantized, mask=mask)
+        tl.store(scale_ptr + row, scale)
 
 
 @_triton_jit(do_not_specialize=["col_tiles"])
@@ -836,14 +948,27 @@ def _sigmoid_mul_bwd_kernel(
 
 class _SigmoidMul(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, attn_output: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+    def forward(
+        ctx,
+        attn_output: torch.Tensor,
+        gate: torch.Tensor,
+        fp8_out: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
         shape, a_2d, g_2d = attn_output.shape, _as_2d(attn_output), _as_2d(gate)
         n_rows, n_cols = a_2d.shape
         out_2d = torch.empty((n_rows, n_cols), device=a_2d.device, dtype=a_2d.dtype)
         if n_rows > 0 and n_cols > 0:
-            col_tiles = triton.cdiv(n_cols, _SIGMOID_BLOCK)
+            block, num_warps = _norm_launch_config(n_cols) if fp8_out is not None else (_SIGMOID_BLOCK, 4)
+            col_tiles = triton.cdiv(n_cols, block)
             args = (a_2d, g_2d, out_2d, n_cols, col_tiles, a_2d.stride(0), g_2d.stride(0))
-            _sigmoid_mul_fwd_kernel[(n_rows * col_tiles,)](*args, BLOCK=_SIGMOID_BLOCK, num_warps=4)
+            _sigmoid_mul_fwd_kernel[(n_rows * col_tiles,)](
+                *args,
+                BLOCK=block,
+                fp8_ptr=fp8_out[0] if fp8_out is not None else None,
+                scale_ptr=fp8_out[1] if fp8_out is not None else None,
+                EMIT_FP8=fp8_out is not None,
+                num_warps=num_warps,
+            )
         ctx.save_for_backward(a_2d, g_2d)
         ctx.shape = shape
         return out_2d.view(shape)
@@ -854,7 +979,7 @@ class _SigmoidMul(torch.autograd.Function):
         a_2d, g_2d = ctx.saved_tensors
         need_da, need_dg = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
         if not need_da and not need_dg:
-            return None, None
+            return (None,) * len(ctx.needs_input_grad)
         n_rows, n_cols = a_2d.shape
         da_2d = torch.empty((n_rows, n_cols), device=a_2d.device, dtype=a_2d.dtype) if need_da else None
         dg_2d = torch.empty((n_rows, n_cols), device=g_2d.device, dtype=g_2d.dtype) if need_dg else None
@@ -867,9 +992,11 @@ class _SigmoidMul(torch.autograd.Function):
             _sigmoid_mul_bwd_kernel[(n_rows * col_tiles,)](
                 *ptrs, *dims, BLOCK=_SIGMOID_BLOCK, COMPUTE_DA=need_da, COMPUTE_DG=need_dg, num_warps=4
             )
-        return (da_2d.view(ctx.shape) if da_2d is not None else None), (
-            dg_2d.view(ctx.shape) if dg_2d is not None else None
-        )
+        return (
+            da_2d.view(ctx.shape) if da_2d is not None else None,
+            dg_2d.view(ctx.shape) if dg_2d is not None else None,
+            None,
+        )[: len(ctx.needs_input_grad)]
 
 
 def sigmoid_mul(attn_output: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
@@ -879,6 +1006,100 @@ def sigmoid_mul(attn_output: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
         return _SigmoidMul.apply(attn_output, gate)
     wdtype = _work_dtype(attn_output.dtype)
     return (attn_output.to(wdtype) * torch.sigmoid(gate.to(wdtype))).to(attn_output.dtype)
+
+
+def sigmoid_mul_with_fp8(
+    attn_output: torch.Tensor, gate: torch.Tensor
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return sigmoid gating and forward-only FP8 quantized from the rounded output."""
+    _require_matching(attn_output, gate, "attn_output", "gate")
+    if _can_run_triton(attn_output, gate) and 0 < attn_output.shape[-1] <= _MAX_SINGLE_BLOCK:
+        fp8_out = _empty_rowwise_fp8(attn_output)
+        y = _SigmoidMul.apply(attn_output, gate, fp8_out)
+        return y, *fp8_out
+    y = sigmoid_mul(attn_output, gate)
+    return y, *quantize_rowwise_fp8(_as_2d(y.detach()))
+
+
+@_triton_jit
+def _packed_silu_mul_fp8_fwd_kernel(
+    gu_ptr, out_ptr, fp8_ptr, scale_ptr, n_cols: tl.constexpr, stride_gu, BLOCK_N: tl.constexpr
+):
+    row = tl.program_id(0).to(tl.int64)
+    cols = tl.arange(0, BLOCK_N)
+    mask = cols < n_cols
+    gate = tl.load(gu_ptr + row * stride_gu + cols, mask=mask, other=0.0).to(tl.float32)
+    up = tl.load(gu_ptr + row * stride_gu + n_cols + cols, mask=mask, other=0.0).to(tl.float32)
+    rounded = (gate * tl.sigmoid(gate) * up).to(out_ptr.dtype.element_ty)
+    tl.store(out_ptr + row * n_cols + cols, rounded, mask=mask)
+    quantized, scale = quantize_fp8_row_values(tl.where(mask, rounded.to(tl.float32), 0.0))
+    tl.store(fp8_ptr + row * n_cols + cols, quantized, mask=mask)
+    tl.store(scale_ptr + row, scale)
+
+
+@_triton_jit(do_not_specialize=["n_rows"])
+def _packed_silu_mul_bwd_kernel(
+    gu_ptr, dout_ptr, dgu_ptr, n_rows, n_cols, stride_gu, stride_dout, BLOCK_N: tl.constexpr, ROWS: tl.constexpr
+):
+    row0 = tl.program_id(0).to(tl.int64) * ROWS
+    cols = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
+    for r in tl.static_range(ROWS):
+        row = row0 + r
+        mask = (cols < n_cols) & (row < n_rows)
+        gate = tl.load(gu_ptr + row * stride_gu + cols, mask=mask, other=0.0).to(tl.float32)
+        up = tl.load(gu_ptr + row * stride_gu + n_cols + cols, mask=mask, other=0.0).to(tl.float32)
+        dout = tl.load(dout_ptr + row * stride_dout + cols, mask=mask, other=0.0).to(tl.float32)
+        sigmoid = tl.sigmoid(gate)
+        activated = gate * sigmoid
+        dgate = dout * up * (sigmoid * (1.0 + gate * (1.0 - sigmoid)))
+        dup = dout * activated
+        tl.store(dgu_ptr + row * (2 * n_cols) + cols, dgate, mask=mask)
+        tl.store(dgu_ptr + row * (2 * n_cols) + n_cols + cols, dup, mask=mask)
+
+
+class _PackedSiluMulFP8(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, gate_up: torch.Tensor, fp8_out: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
+        gu_2d = _as_2d(gate_up)
+        n_rows, packed_width = gu_2d.shape
+        width = packed_width // 2
+        y = torch.empty((n_rows, width), device=gate_up.device, dtype=gate_up.dtype)
+        if n_rows:
+            block = max(triton.next_power_of_2(width), 64)
+            _packed_silu_mul_fp8_fwd_kernel[(n_rows,)](
+                gu_2d, y, *fp8_out, width, gu_2d.stride(0), BLOCK_N=block, num_warps=16 if block > 8192 else 8
+            )
+        ctx.save_for_backward(gu_2d)
+        ctx.shape = gate_up.shape
+        return y.view(*gate_up.shape[:-1], width)
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_out: torch.Tensor):
+        (gu_2d,) = ctx.saved_tensors
+        n_rows, packed_width = gu_2d.shape
+        width = packed_width // 2
+        dgu = torch.empty_like(gu_2d, memory_format=torch.contiguous_format)
+        if n_rows:
+            grad_2d = _as_2d(grad_out)
+            block, rows = (1024, 4) if width <= 1024 else (512, 8)
+            _packed_silu_mul_bwd_kernel[(triton.cdiv(n_rows, rows), triton.cdiv(width, block))](
+                gu_2d, grad_2d, dgu, n_rows, width, gu_2d.stride(0), grad_2d.stride(0), BLOCK_N=block, ROWS=rows
+            )
+        return dgu.view(ctx.shape), None
+
+
+def packed_silu_mul_with_fp8(gate_up: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return SiLU of packed ``[gate | up]`` and FP8 of its rounded output; backward saves only the packed input."""
+    if gate_up.ndim < 1 or gate_up.shape[-1] % 2:
+        raise ValueError("packed_silu_mul_with_fp8 requires an even last dimension containing [gate | up]")
+    width = gate_up.shape[-1] // 2
+    if _can_run_triton(gate_up) and 0 < width <= _MAX_FP8_GLU_BLOCK:
+        fp8_out = _empty_rowwise_fp8(gate_up, width)
+        y = _PackedSiluMulFP8.apply(gate_up, fp8_out)
+        return y, *fp8_out
+    y = GluCombine.silu().packed(gate_up)
+    return y, *quantize_rowwise_fp8(_as_2d(y.detach()))
 
 
 # --------------------------------------------------------------------------------------------------------------------
@@ -939,6 +1160,7 @@ def warm_muse_glimmer_kernels(model: nn.Module) -> None:
     rms_eps = float(getattr(text_config, "rms_norm_eps", 1e-5))
     post_eps = float(getattr(text_config, "post_norm_eps", 1e-8))
     qk_scale = float(getattr(text_config, "qk_scale_factor", 1.0))
+    warm_fp8 = muse_glimmer_fused_fp8_act_enabled() and frozen_fp8_base_mode() != "off"
 
     def _zeros(shape, dt, req_grad=True):
         return torch.zeros(shape, device=device, dtype=dt, requires_grad=req_grad)
@@ -955,12 +1177,20 @@ def warm_muse_glimmer_kernels(model: nn.Module) -> None:
                 w_post, w_pre = _zeros((hidden_size,), norm_dtype, w_grad), _zeros((hidden_size,), norm_dtype, w_grad)
                 y = centered_rms_norm(x, w_post, rms_eps)
                 torch.autograd.grad(y, (x, w_post) if w_grad else (x,), torch.ones_like(y))
+                if warm_fp8 and dt in (torch.bfloat16, torch.float16):
+                    y, _, _, _ = centered_rms_norm_with_fp8(x, w_post, rms_eps)
+                    torch.autograd.grad(y, (x, w_post) if w_grad else (x,), torch.ones_like(y))
                 h = fused_post_norm_add(x, res, w_post, post_eps)
                 torch.autograd.grad(h, (x, res, w_post) if w_grad else (x, res), torch.ones_like(h))
                 for r_in, r_grad in ((res, True), (res_fr, False)):
                     h_mid, pre = fused_post_norm_add_pre_norm(x, r_in, w_post, post_eps, w_pre, rms_eps)
                     targets = (x, *((r_in,) if r_grad else ()), *((w_post, w_pre) if w_grad else ()))
                     torch.autograd.grad((h_mid, pre), targets, (torch.ones_like(h_mid), torch.ones_like(pre)))
+                    if warm_fp8 and dt in (torch.bfloat16, torch.float16):
+                        h_mid, pre, _, _, _ = fused_post_norm_add_pre_norm_with_fp8(
+                            x, r_in, w_post, post_eps, w_pre, rms_eps
+                        )
+                        torch.autograd.grad((h_mid, pre), targets, (torch.ones_like(h_mid), torch.ones_like(pre)))
 
         if head_dim > 0 and num_q_heads > 0 and num_kv_heads > 0 and muse_glimmer_fused_attn_enabled():
             q, k = _zeros((1, 2, num_q_heads, head_dim), dt), _zeros((1, 2, num_kv_heads, head_dim), dt)
@@ -974,6 +1204,9 @@ def warm_muse_glimmer_kernels(model: nn.Module) -> None:
                 g = _zeros((1, 2, num_q_heads * head_dim), dt, g_grad)
                 gated = sigmoid_mul(a, g)
                 torch.autograd.grad(gated, (a, g) if g_grad else (a,), torch.ones_like(gated))
+                if warm_fp8 and dt in (torch.bfloat16, torch.float16):
+                    gated, _, _ = sigmoid_mul_with_fp8(a, g)
+                    torch.autograd.grad(gated, (a, g) if g_grad else (a,), torch.ones_like(gated))
 
         if intermediate_size > 0 and muse_glimmer_fused_mlp_enabled():
             gate, up, gate_up = (
@@ -985,3 +1218,6 @@ def warm_muse_glimmer_kernels(model: nn.Module) -> None:
             torch.autograd.grad(out, (gate, up), torch.ones_like(out))
             packed_out = GluCombine.silu().packed(gate_up)
             torch.autograd.grad(packed_out, (gate_up,), torch.ones_like(packed_out))
+            if warm_fp8 and dt in (torch.bfloat16, torch.float16):
+                packed_out, _, _ = packed_silu_mul_with_fp8(gate_up)
+                torch.autograd.grad(packed_out, (gate_up,), torch.ones_like(packed_out))

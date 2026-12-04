@@ -236,6 +236,11 @@ def muse_glimmer_fused_attn_enabled() -> bool:
     return env_flag("HALO_MUSE_GLIMMER_FUSED_ATTN", True)
 
 
+def muse_glimmer_fused_fp8_act_enabled() -> bool:
+    """Whether Muse Glimmer producers emit row-wise FP8 inputs for frozen CUDA projections."""
+    return env_flag("HALO_MUSE_GLIMMER_FUSED_FP8_ACT", True)
+
+
 def frozen_fp8_base_mode() -> FrozenFP8BaseMode:
     """Row-wise FP8 E4M3 mode for frozen packed/standalone LoRA base weights (``off``, ``bf16_bwd``, ``fp8_bwd``);
     invalid values warn once and fall back to ``fp8_bwd``."""

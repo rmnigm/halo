@@ -539,10 +539,13 @@ def forward_packed_projections(
     is_lora_flags: list[bool],
     *,
     x_source: tuple | None = None,
+    prequant_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Compute one packed (or standalone) frozen base GEMM plus per-projection PEFT LoRA deltas with exact parity."""
     extra_deltas: dict[int, torch.Tensor] = {}
     is_fp8 = isinstance(packed_base, FrozenFP8PackedBase)
+    if prequant_fp8 is not None and not is_fp8:
+        raise ValueError("prequant_fp8 requires a FrozenFP8Weight consumer.")
     device, dtype = (
         (packed_base.fp8_weight.device, packed_base.fp8_weight.orig_dtype)
         if is_fp8
@@ -623,6 +626,8 @@ def forward_packed_projections(
         for off, _, s, proj, lora_a, lora_b, dropout in fallback_candidates:
             _accum(off, (lora_b(lora_a(dropout(proj._cast_input_dtype(x, lora_a.weight.dtype)))) * s).to(dtype))
         tail = (*fused_weights, *((x_source,) if x_source is not None else ()))
+        if prequant_fp8 is not None:
+            tail = (*fused_weights, x_source, prequant_fp8)
         out = (
             FrozenFP8LinearWithFusedLoRA.apply(
                 x, packed_base.fp8_weight, packed_base.mode, fused_specs, fused_p, *tail
@@ -641,7 +646,12 @@ def forward_packed_projections(
                 _accum(off, (lora_b(h_a) * s).to(dtype))
         if is_fp8:
             out = FrozenFP8LinearWithLoRA.apply(
-                x, packed_base.fp8_weight, packed_base.mode, tuple(lora_specs), *lora_pairs
+                x,
+                packed_base.fp8_weight,
+                packed_base.mode,
+                tuple(lora_specs),
+                *lora_pairs,
+                *((prequant_fp8,) if prequant_fp8 is not None else ()),
             )
         else:
             out = (
@@ -668,7 +678,16 @@ def run_packed_projection(
     require_cuda: bool = True,
     fp8_mode: FrozenFP8BaseMode | None = None,
     x_source: tuple | None = None,
+    prequant_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor | None:
     """Resolve and execute a packed or standalone frozen-base projection group, or return ``None`` if ineligible."""
     info = resolve_packable_projections(owner, cache_attr, projs, x, require_cuda=require_cuda, fp8_mode=fp8_mode)
-    return None if info is None else forward_packed_projections(x, info[0], projs, info[1], info[2], x_source=x_source)
+    if prequant_fp8 is not None and info is None:
+        raise ValueError("prequant_fp8 requires an eligible frozen FP8 projection group.")
+    return (
+        None
+        if info is None
+        else forward_packed_projections(
+            x, info[0], projs, info[1], info[2], x_source=x_source, prequant_fp8=prequant_fp8
+        )
+    )

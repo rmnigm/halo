@@ -110,11 +110,24 @@ def _resolve_branch_scales(
 
 @functools.lru_cache(maxsize=64)
 def _resolve_tile_config(
-    max_r: int, num_branches: int, dtype: torch.dtype, *, is_dx: bool = False, is_dwa: bool = False
+    max_r: int,
+    num_branches: int,
+    dtype: torch.dtype,
+    *,
+    is_dx: bool = False,
+    is_dwa: bool = False,
+    x_transform: int = X_SRC_IDENTITY,
 ) -> tuple[int, int, int, int, int]:
-    """Return ``(BM, BK, BLOCK_R, num_warps, num_stages)`` keeping SMEM well within SM120's 101 KB ceiling
-    and eliminating 255-register spills on multi-branch (``B >= 2``) kernels."""
+    """Return ``(BM, BK, BLOCK_R, num_warps, num_stages)`` within SM120's shared-memory and register limits."""
     block_r = max(16, triton.next_power_of_2(max(max_r, 1)))
+    if block_r == 64 and dtype != torch.float32:
+        if is_dx:
+            return 64, 64, block_r, 4, 1
+        if is_dwa:
+            stages = 3 if num_branches == 1 and x_transform != X_SRC_SIGMOID_MUL else 2
+            return 64, 32 if num_branches == 3 else 64, block_r, 4, stages
+        if num_branches == 2:
+            return 32, 64, block_r, 4, 2
     is_fwd = not is_dx and not is_dwa
     block_m = 32 if (block_r > 64 or num_branches >= 2) else 64
     if dtype == torch.float32:
@@ -708,7 +721,9 @@ def _launch_dwa(
     ranks = tuple(d.shape[1] for d in d_ha_list)
     if k == 0 or m == 0:
         return tuple((torch.empty if k == 0 else torch.zeros)((r, k), device=device, dtype=dtype) for r in ranks)
-    bm, bk, _, shape_args, drop_args, kw = _common_launch_meta(m, k, ranks, dtype, p, seeds, row_offset, is_dwa=True)
+    bm, bk, _, shape_args, drop_args, kw = _common_launch_meta(
+        m, k, ranks, dtype, p, seeds, row_offset, is_dwa=True, x_transform=xt
+    )
     tot = triton.cdiv(m, bm)
     split_m, m_tps = (
         _resolve_dwa_split_m(m, k, bm, bk)

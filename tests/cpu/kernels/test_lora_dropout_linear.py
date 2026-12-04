@@ -1,8 +1,11 @@
 #!/usr/bin/env python
 """CPU tests for ``halo/kernels/lora_dropout_linear.py``: support predicates, CPU seeds, validation, eager fallback,
-AOT compilation for sm_90/sm_100/sm_120, warmup, and Triton interpreter numerical parity + mask stats + X_TRANSFORM."""
+AOT compilation for sm_90/sm_100/sm_103/sm_120, warmup, and Triton interpreter parity + mask stats + X_TRANSFORM."""
 
 from __future__ import annotations
+
+import re
+import subprocess
 
 import pytest
 import torch
@@ -16,7 +19,7 @@ from tests.common.repo import probe_findings
 
 BF16, FP16, FP32 = torch.bfloat16, torch.float16, torch.float32
 _MARKER = "LORA_DROPOUT_FINDINGS:"
-_TARGETS = tuple(GPUTarget("cuda", arch, 32) for arch in (90, 100, 120))
+_TARGETS = tuple(GPUTarget("cuda", arch, 32) for arch in (90, 100, 103, 120))
 
 
 class _ReportsCuda(torch.Tensor):
@@ -117,41 +120,55 @@ def test_seeds_thresholds_splits_eager_fallback_and_validation():
             fn()
 
 
-@pytest.mark.parametrize("target", _TARGETS, ids=lambda t: f"sm_{t.arch}")
-def test_kernels_compile_for_sm90_sm100_sm120(target):
-    def _compile(kernel, dt, pty, nb, has_drop, flag, *, is_dx=False, is_dwa=False, xt=0, i64=False):
-        bm, bk, br, warps, stages = kernels._resolve_tile_config(64, nb, dt, is_dx=is_dx, is_dwa=is_dwa)
-        ce = {
-            "NUM_BRANCHES": nb,
-            "HAS_DROPOUT": has_drop,
-            "EVEN_R": True,
-            "USE_I64_OFFSET": i64,
-            "BM": bm,
-            "BK": bk,
-            "BLOCK_R": br,
-        }
-        if kernel is kernels._lora_dropout_fwd_kernel:
-            ce["HAS_SPLIT_K"], out_ty = flag, ("*fp32" if flag else pty)
-        elif kernel is kernels._lora_dropout_dwa_kernel:
-            ce["HAS_SPLIT_M"], ce["X_TRANSFORM"], out_ty = flag, xt, ("*fp32" if flag else pty)
+def _compile_kernel(target, kernel, dt, pty, nb, has_drop, flag, *, xt=0, i64=False, aligned=False):
+    bm, bk, br, warps, stages = kernels._resolve_tile_config(
+        64,
+        nb,
+        dt,
+        is_dx=kernel is kernels._lora_dropout_dx_kernel,
+        is_dwa=kernel is kernels._lora_dropout_dwa_kernel,
+        x_transform=xt,
+    )
+    ce = {
+        "NUM_BRANCHES": nb,
+        "HAS_DROPOUT": has_drop,
+        "EVEN_R": True,
+        "USE_I64_OFFSET": i64,
+        "BM": bm,
+        "BK": bk,
+        "BLOCK_R": br,
+    }
+    if kernel is kernels._lora_dropout_fwd_kernel:
+        ce["HAS_SPLIT_K"], out_ty = flag, ("*fp32" if flag else pty)
+    elif kernel is kernels._lora_dropout_dwa_kernel:
+        ce["HAS_SPLIT_M"], ce["X_TRANSFORM"], out_ty = flag, xt, ("*fp32" if flag else pty)
+    else:
+        ce["ACCUMULATE_DX"], out_ty = flag, None
+    sig = {}
+    for p in kernel.params:
+        if p.name in ce:
+            sig[p.name] = "constexpr"
+        elif p.name.endswith("_ptr"):
+            is_out = out_ty and (p.name.startswith("h") or p.name.startswith("dwa"))
+            sig[p.name] = "*fp32" if (p.name == "src2_ptr" and xt == 1) else (out_ty if is_out else pty)
         else:
-            ce["ACCUMULATE_DX"], out_ty = flag, None
-        sig = {}
-        for p in kernel.params:
-            if p.name in ce:
-                sig[p.name] = "constexpr"
-            elif p.name.endswith("_ptr"):
-                is_out = out_ty and (p.name.startswith("h") or p.name.startswith("dwa"))
-                sig[p.name] = "*fp32" if (p.name == "src2_ptr" and xt == 1) else (out_ty if is_out else pty)
-            else:
-                sig[p.name] = p.annotation_type or "i32"
-        c = triton.compile(
-            ASTSource(fn=kernel, signature=sig, constexprs=ce),
-            target=target,
-            options={"num_warps": warps, "num_stages": stages},
-        )
-        assert f'ttg.target = "cuda:{target.arch}"' in c.asm["ttgir"] and c.metadata.shared <= 98304
+            sig[p.name] = p.annotation_type or "i32"
+    attrs = {
+        (kernel.arg_names.index(name),): [["tt.divisibility", 16]]
+        for name in sig
+        if aligned and (name.endswith("_ptr") or name.startswith("stride_") or name == "K")
+    }
+    compiled = triton.compile(
+        ASTSource(fn=kernel, signature=sig, constexprs=ce, attrs=attrs),
+        target=target,
+        options={"num_warps": warps, "num_stages": stages},
+    )
+    assert f'ttg.target = "cuda:{target.arch}"' in compiled.asm["ttgir"] and compiled.metadata.shared <= 98304
+    return compiled
 
+
+@pytest.mark.parametrize("target", _TARGETS, ids=lambda t: f"sm_{t.arch}")
+def test_kernels_compile_for_supported_architectures(target):
     specs = (
         (BF16, "*bf16", ((1, False, False), (2, True, True), (3, True, True))),
         (FP16, "*fp16", ((3, True, True),)),
@@ -159,12 +176,14 @@ def test_kernels_compile_for_sm90_sm100_sm120(target):
     )
     for dt, pty, variants in specs:
         for nb, drop, flag in variants:
-            _compile(kernels._lora_dropout_fwd_kernel, dt, pty, nb, drop, flag)
-            _compile(kernels._lora_dropout_dwa_kernel, dt, pty, nb, drop, flag, is_dwa=True)
-            _compile(kernels._lora_dropout_dx_kernel, dt, pty, nb, drop, flag, is_dx=True)
+            _compile_kernel(target, kernels._lora_dropout_fwd_kernel, dt, pty, nb, drop, flag)
+            _compile_kernel(target, kernels._lora_dropout_dwa_kernel, dt, pty, nb, drop, flag)
+            _compile_kernel(target, kernels._lora_dropout_dx_kernel, dt, pty, nb, drop, flag)
     for xt in (kernels.X_SRC_CENTERED_RMSNORM, kernels.X_SRC_PACKED_SILU_MUL, kernels.X_SRC_SIGMOID_MUL):
-        _compile(kernels._lora_dropout_dwa_kernel, BF16, "*bf16", 3 if xt == 1 else 1, True, True, is_dwa=True, xt=xt)
-    _compile(kernels._lora_dropout_fwd_kernel, BF16, "*bf16", 1, True, False, i64=True)
+        _compile_kernel(
+            target, kernels._lora_dropout_dwa_kernel, BF16, "*bf16", 3 if xt == 1 else 1, True, True, xt=xt
+        )
+    _compile_kernel(target, kernels._lora_dropout_fwd_kernel, BF16, "*bf16", 1, True, False, i64=True)
 
     red_ce = {"NUM_BRANCHES": 3, "BLOCK": kernels._SPLIT_REDUCE_BLOCK}
     red_sig = {
@@ -181,6 +200,48 @@ def test_kernels_compile_for_sm90_sm100_sm120(target):
         options={"num_warps": 4},
     )
     assert f'ttg.target = "cuda:{target.arch}"' in red.asm["ttgir"]
+
+
+@pytest.mark.parametrize("num_branches", (1, 2, 3))
+@pytest.mark.parametrize(
+    ("kernel", "x_transform"),
+    (
+        (kernels._lora_dropout_fwd_kernel, kernels.X_SRC_IDENTITY),
+        (kernels._lora_dropout_dx_kernel, kernels.X_SRC_IDENTITY),
+        (kernels._lora_dropout_dwa_kernel, kernels.X_SRC_IDENTITY),
+        (kernels._lora_dropout_dwa_kernel, kernels.X_SRC_CENTERED_RMSNORM),
+        (kernels._lora_dropout_dwa_kernel, kernels.X_SRC_PACKED_SILU_MUL),
+        (kernels._lora_dropout_dwa_kernel, kernels.X_SRC_SIGMOID_MUL),
+    ),
+    ids=("fwd", "dx", "dwa", "dwa-rmsnorm", "dwa-silu", "dwa-sigmoid"),
+)
+def test_sm120_aligned_kernels_vectorize_without_spills(tmp_path, kernel, x_transform, num_branches):
+    compiled = _compile_kernel(
+        GPUTarget("cuda", 120, 32), kernel, BF16, "*bf16", num_branches, True, True, xt=x_transform, aligned=True
+    )
+    ptx = compiled.asm["ptx"]
+    assert re.search(r"ld\.global(?:\.[a-z]+)*\.v4\.", ptx) or re.search(
+        r"cp\.async\.(?:ca|cg)\.shared\.global\s+\[[^]]+\],\s*\[[^]]+\],\s*(?:16|0x10)[,;]", ptx
+    )
+    assert re.search(r"st\.global(?:\.[a-z]+)*\.v4\.", ptx)
+    ptx_path = tmp_path / "kernel.ptx"
+    ptx_path.write_text(ptx)
+    result = subprocess.run(
+        [
+            triton.knobs.nvidia.ptxas.path,
+            "-v",
+            "--regAllocOptLevel=2",
+            "--gpu-name=sm_120a",
+            str(ptx_path),
+            "-o",
+            str(tmp_path / "kernel.cubin"),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    spills = re.findall(r"(\d+) bytes spill stores, (\d+) bytes spill loads", result.stderr)
+    assert spills and all(stores == loads == "0" for stores, loads in spills), result.stderr
 
 
 def test_do_not_specialize_covers_dynamic_m_seeds_and_splits():

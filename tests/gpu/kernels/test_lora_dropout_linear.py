@@ -4,10 +4,13 @@
 
 from __future__ import annotations
 
+from functools import partial
+
 import torch
 import torch.nn.functional as F
 import triton
 import triton.language as tl
+from triton.testing import do_bench_cudagraph
 
 from halo.kernels import lora_dropout_linear as kernels
 from halo.kernels.lora_dropout_linear import (
@@ -16,6 +19,7 @@ from halo.kernels.lora_dropout_linear import (
     X_SRC_SIGMOID_MUL,
     fused_add_dropout_lora_a_dx_,
     fused_dropout_lora_a_dwa,
+    fused_dropout_lora_a_dx,
     fused_dropout_lora_a_fwd,
     fused_dropout_lora_a_group,
     sample_lora_dropout_seeds,
@@ -72,6 +76,149 @@ def _ref_mask(m: int, k: int, p: float, seed: int, *, row_offset: int = 0) -> to
         out, m, k, kernels._normalize_seed(seed), row_offset, kernels._dropout_thresh_u16(p), BM=64, BK=64
     )
     return out
+
+
+@triton.jit
+def _dropout_tile_probe_kernel(
+    x_ptr,
+    out_ptr,
+    M: tl.int32,
+    K: tl.int32,
+    seed: tl.int64,
+    row_offset: tl.int64,
+    thresh_u16: tl.int32,
+    USE_I64: tl.constexpr,
+    BM: tl.constexpr,
+    BK: tl.constexpr,
+):
+    rm = tl.program_id(0) * BM + tl.arange(0, BM)
+    rk = tl.program_id(1) * BK + tl.arange(0, BK)
+    offsets = rm[:, None].to(tl.int64) * K + rk[None, :]
+    valid = (rm[:, None] < M) & (rk[None, :] < K)
+    values = tl.load(x_ptr + offsets, mask=valid, other=0.0)
+    dropped = kernels._philox_drop_8x(
+        values, 0.0, seed, rm, tl.program_id(1), tl.cdiv(K, 8), row_offset, thresh_u16, True, USE_I64, BM, BK
+    )
+    tl.store(out_ptr + offsets, dropped, mask=valid)
+
+
+def test_philox_tile_invariance() -> None:
+    tiles = {(32, 32), (32, 64), (64, 64), (64, 128), (128, 64)}
+    for dtype, _ in DTYPE_TOLS:
+        for nb in (1, 2, 3):
+            for flags in ({}, {"is_dx": True}, {"is_dwa": True}):
+                bm, bk, *_ = kernels._resolve_tile_config(64, nb, dtype, **flags)
+                tiles.add((bm, bk))
+    m, k = 67, 137
+    x = torch.arange(1, m * k + 1, device="cuda", dtype=FP32).reshape(m, k)
+    x[:, 1::8], x[:, 2::8], x[:, 3::8] = float("nan"), float("inf"), -float("inf")
+    for seed, row_offset in ((0, 0), (-1, -7), ((1 << 63) + 17, 600_000_000)):
+        for p in (0.05, 0.3):
+            mask = _ref_mask(m, k, p, seed, row_offset=row_offset).bool()
+            expected = torch.where(mask, x, 0.0)
+            for bm, bk in sorted(tiles):
+                actual = torch.empty_like(x)
+                _dropout_tile_probe_kernel[(triton.cdiv(m, bm), triton.cdiv(k, bk))](
+                    x,
+                    actual,
+                    m,
+                    k,
+                    kernels._normalize_seed(seed),
+                    row_offset,
+                    kernels._dropout_thresh_u16(p),
+                    USE_I64=kernels._use_i64_philox_offset(m, k, bm, bk, row_offset),
+                    BM=bm,
+                    BK=bk,
+                )
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
+
+
+def test_nonfinite_dropout_parity(dtype: torch.dtype) -> None:
+    m, k, rank, p = 33, 65, 64, 0.5
+    seeds = (123456789012345, -1, (1 << 63) + 17)
+    masks = [_ref_mask(m, k, p, seed).bool() for seed in seeds]
+    x = torch.ones((m, k), device="cuda", dtype=dtype)
+    for row, value in enumerate((float("nan"), float("inf"), -float("inf"))):
+        x[row, torch.nonzero(~masks[0][row])[0, 0]] = value
+        x[row + 3, torch.nonzero(masks[0][row + 3])[0, 0]] = value
+    weights = tuple(torch.ones((rank, k), device="cuda", dtype=dtype) for _ in seeds)
+    dhas = tuple(torch.ones((m, rank), device="cuda", dtype=dtype) for _ in seeds)
+    inv_keep = 1.0 / (1.0 - p)
+    for nb in (1, 2, 3):
+        for split in (1, 2):
+            outputs = kernels._launch_fwd(x, weights[:nb], p, seeds[:nb], 0, split_k_override=split)
+            for actual, mask, weight in zip(outputs, masks[:nb], weights[:nb], strict=True):
+                expected = ((torch.where(mask, x.float(), 0.0) @ weight.float().T) * inv_keep).to(dtype)
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
+        sources = (
+            (None, x),
+            (
+                (
+                    X_SRC_CENTERED_RMSNORM,
+                    x,
+                    torch.zeros(k, device="cuda", dtype=FP32),
+                    torch.ones(m, device="cuda", dtype=FP32),
+                ),
+                x,
+            ),
+            ((X_SRC_PACKED_SILU_MUL, torch.cat((torch.zeros_like(x), x), dim=1)), (0.0 * x).to(dtype)),
+            ((X_SRC_SIGMOID_MUL, x, torch.zeros_like(x)), (0.5 * x).to(dtype)),
+        )
+        for source, materialized in sources:
+            for split in (1, 2):
+                outputs = kernels._launch_dwa(
+                    x if source is None else None,
+                    dhas[:nb],
+                    p,
+                    seeds[:nb],
+                    0,
+                    x_source=source,
+                    split_m_override=split,
+                )
+                for actual, mask, dha in zip(outputs, masks[:nb], dhas[:nb], strict=True):
+                    expected = ((dha.float().T @ torch.where(mask, materialized.float(), 0.0)) * inv_keep).to(dtype)
+                    torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
+    for weight in weights:
+        weight[0, :3] = torch.tensor([float("nan"), float("inf"), -float("inf")], device="cuda", dtype=dtype)
+    for nb in (1, 2, 3):
+        expected = torch.zeros_like(x, dtype=FP32)
+        for mask, dha, weight in zip(masks[:nb], dhas[:nb], weights[:nb], strict=True):
+            expected += torch.where(mask, dha.float() @ weight.float(), 0.0) * inv_keep
+        actual = fused_dropout_lora_a_dx(dhas[:nb], weights[:nb], p, seeds[:nb])
+        torch.testing.assert_close(actual, expected.to(dtype), rtol=0, atol=0, equal_nan=True)
+        actual = torch.ones_like(x)
+        returned = fused_add_dropout_lora_a_dx_(actual, dhas[:nb], weights[:nb], p, seeds[:nb])
+        assert returned.data_ptr() == actual.data_ptr()
+        torch.testing.assert_close(actual, (1.0 + expected).to(dtype), rtol=0, atol=0, equal_nan=True)
+
+
+def test_empty_tensors() -> None:
+    for dtype, _ in DTYPE_TOLS:
+        for m, k in ((0, 65), (33, 0), (0, 0)):
+            x = torch.empty((m, k), device="cuda", dtype=dtype)
+            weights = tuple(torch.empty((64, k), device="cuda", dtype=dtype) for _ in range(3))
+            dhas = tuple(torch.empty((m, 64), device="cuda", dtype=dtype) for _ in range(3))
+            seeds = (1, 2, 3)
+            for output in fused_dropout_lora_a_fwd(x, weights, 0.05, seeds):
+                assert output.shape == (m, 64) and torch.equal(output, torch.zeros_like(output))
+            sources = (
+                None,
+                (
+                    X_SRC_CENTERED_RMSNORM,
+                    x,
+                    torch.empty(k, device="cuda", dtype=FP32),
+                    torch.empty(m, device="cuda", dtype=FP32),
+                ),
+                (X_SRC_PACKED_SILU_MUL, torch.empty((m, 2 * k), device="cuda", dtype=dtype)),
+                (X_SRC_SIGMOID_MUL, x, x),
+            )
+            for source in sources:
+                outputs = fused_dropout_lora_a_dwa(x if source is None else None, dhas, 0.05, seeds, x_source=source)
+                for output in outputs:
+                    assert output.shape == (64, k) and torch.equal(output, torch.zeros_like(output))
+            output = fused_dropout_lora_a_dx(dhas, weights, 0.05, seeds)
+            assert output.shape == x.shape and output.numel() == 0
+            assert fused_add_dropout_lora_a_dx_(x, dhas, weights, 0.05, seeds) is x
 
 
 def _assert_close_rel(actual: torch.Tensor, ref: torch.Tensor, tol: float, label: str) -> None:
@@ -262,13 +409,19 @@ def test_warmup_prevents_mid_step_recompilation() -> None:
         fn.device_caches.clear()
     assert _compiled_binaries() == 0
     warm_lora_dropout_linear(
-        torch.device("cuda"), BF16, branch_counts=(1, 2, 3), ranks=(64,), dropout_modes=(False, True), k_values=(64,)
+        torch.device("cuda"),
+        BF16,
+        branch_counts=(1, 2, 3),
+        ranks=(48, 64),
+        dropout_modes=(False, True),
+        k_values=(64,),
     )
     wc = _compiled_binaries()
     assert wc > 0
     for m, k, nb in ((1, 2304, 1), (37, 4096, 2), (512, 6656, 3), (4097, 6656, 3), (8192, 19968, 1), (16384, 6656, 2)):
         x = _cr(m, k)
-        ws, dhas = [_cr(64, k) for _ in range(nb)], [_cr(m, 64) for _ in range(nb)]
+        ranks = (48, 64, 48)[:nb] if m == 4097 else (64,) * nb
+        ws, dhas = [_cr(rank, k) for rank in ranks], [_cr(m, rank) for rank in ranks]
         dx, z_k, o_m = torch.zeros_like(x), torch.zeros(k, device="cuda", dtype=BF16), torch.ones(m, device="cuda")
         for p in (0.0, 0.05):
             seeds = tuple((1 << 50) + 17 * i + (m % 13) for i in range(nb)) if p > 0 else (0,) * nb
@@ -283,44 +436,49 @@ def test_warmup_prevents_mid_step_recompilation() -> None:
     assert _compiled_binaries() == wc
 
 
-def _bench_ms(fn, *, warmup: int = 10, iters: int = 40) -> float:
-    for _ in range(warmup):
-        fn()
-    torch.cuda.synchronize()
-    st, en = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-    st.record()
-    for _ in range(iters):
-        fn()
-    en.record()
-    torch.cuda.synchronize()
-    return st.elapsed_time(en) / iters
-
-
 def run_microbenchmarks() -> dict[str, float]:
     metrics: dict[str, float] = {}
-    for label, m, k, nb in (
-        ("4096x6656_3b", 4096, 6656, 3),
-        ("4096x6656_2b", 4096, 6656, 2),
-        ("4096x19968_1b", 4096, 19968, 1),
-    ):
-        x, ws, dhas = _cr(m, k), [_cr(64, k) for _ in range(nb)], [_cr(m, 64) for _ in range(nb)]
-        dx_b, seeds = torch.randn_like(x), sample_lora_dropout_seeds(nb)
-
-        def fused_step(x=x, ws=ws, dhas=dhas, dx_b=dx_b, seeds=seeds):
-            fused_dropout_lora_a_fwd(x, ws, 0.05, seeds)
-            fused_dropout_lora_a_dwa(x, dhas, 0.05, seeds)
-            fused_add_dropout_lora_a_dx_(dx_b, dhas, ws, 0.05, seeds)
-
-        def unfused_step(x=x, ws=ws, dhas=dhas, dx_b=dx_b):
-            xr, wsr = x.detach().requires_grad_(True), [w.detach().requires_grad_(True) for w in ws]
-            torch.autograd.backward([F.linear(F.dropout(xr, p=0.05, training=True), w) for w in wsr], dhas)
-            dx_b.add_(xr.grad)
-
-        f_ms, u_ms = _bench_ms(fused_step), _bench_ms(unfused_step)
-        metrics[f"bench_{label}_fused_ms"] = round(f_ms, 4)
-        metrics[f"bench_{label}_unfused_ms"] = round(u_ms, 4)
-        metrics[f"bench_{label}_speedup"] = round(u_ms / f_ms, 3)
-        log(f"[bench {label}] fused={f_ms:.3f} ms vs unfused={u_ms:.3f} ms ({u_ms / f_ms:.2f}x speedup)")
+    gen = torch.Generator(device="cuda").manual_seed(79)
+    for m in (4096, 8192):
+        for label, k, nb, kind in (
+            ("qkv", 6656, 3, X_SRC_CENTERED_RMSNORM),
+            ("o", 4096, 1, X_SRC_SIGMOID_MUL),
+            ("gate_up", 6656, 2, X_SRC_CENTERED_RMSNORM),
+            ("down", 19968, 1, X_SRC_PACKED_SILU_MUL),
+        ):
+            if kind == X_SRC_CENTERED_RMSNORM:
+                h, weight = _cr(m, k, gen=gen, scale=0.1), _cr(k, gen=gen, scale=0.1)
+                rstd = torch.rsqrt(h.float().square().mean(dim=-1) + 1e-5)
+                x = ((h.float() * rstd[:, None]) * (1.0 + weight.float()[None, :])).to(BF16)
+                source = (kind, h, weight, rstd)
+            elif kind == X_SRC_SIGMOID_MUL:
+                attention = _cr(m, k, gen=gen, scale=0.1)
+                gate = _cr(m, 2 * k + 512, gen=gen, scale=0.1)[:, k + 512 :]
+                x = (attention.float() * torch.sigmoid(gate.float())).to(BF16)
+                source = (kind, attention, gate)
+            else:
+                packed = _cr(m, 2 * k, gen=gen, scale=0.1)
+                gate, up = packed[:, :k].float(), packed[:, k:].float()
+                x = (gate * torch.sigmoid(gate) * up).to(BF16)
+                source = (kind, packed)
+            ws = tuple(_cr(64, k, gen=gen, scale=0.01) for _ in range(nb))
+            dhas = tuple(_cr(m, 64, gen=gen, scale=0.01) for _ in range(nb))
+            dx, seeds = torch.zeros_like(x), tuple(10001 + i for i in range(nb))
+            operations = (
+                ("fwd", partial(fused_dropout_lora_a_fwd, x, ws, 0.05, seeds)),
+                ("dwa", partial(fused_dropout_lora_a_dwa, None, dhas, 0.05, seeds, x_source=source)),
+                ("dx", partial(fused_add_dropout_lora_a_dx_, dx, dhas, ws, 0.05, seeds)),
+            )
+            for operation, fn in operations:
+                for _ in range(5):
+                    fn()
+                torch.cuda.synchronize()
+                samples = [float(do_bench_cudagraph(fn, rep=20)) for _ in range(3)]
+                ordered = sorted(samples)
+                key = f"bench_{label}_{m}_{operation}"
+                for statistic, value in zip(("min", "median", "max"), ordered, strict=True):
+                    metrics[f"{key}_ms_{statistic}"] = value
+                log(f"[{key}] median={ordered[1]:.6f} ms, samples_ms={samples}")
     return metrics
 
 
@@ -333,6 +491,9 @@ def run(ctx) -> dict:
             checks, f"dropout_autograd[{dt}]", lambda d=dt, t=tol: test_dropout_mask_autograd_consistency(d, t)
         )
         record_check(checks, f"x_transform_dwa[{dt}]", lambda d=dt, t=tol: test_x_transform_dwa_parity(d, t))
+        record_check(checks, f"nonfinite_dropout[{dt}]", lambda d=dt: test_nonfinite_dropout_parity(d))
+    record_check(checks, "philox_tile_invariance", test_philox_tile_invariance)
+    record_check(checks, "empty_tensors", test_empty_tensors)
     record_check(checks, "grouped_split_reduce_cast", test_grouped_split_reduce_cast_parity)
     record_check(checks, "bitwise_determinism", test_bitwise_determinism)
     record_check(checks, "statistical_distribution", test_statistical_distribution)

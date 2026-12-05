@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 from functools import partial
+from unittest.mock import patch
 
 import torch
 import torch.nn.functional as F
@@ -13,9 +14,11 @@ import triton.language as tl
 from triton.testing import do_bench_cudagraph
 
 from halo.kernels import lora_dropout_linear as kernels
+from halo.kernels.frozen_lora_linear import PackedLinearWithFusedLoRA
 from halo.kernels.lora_dropout_linear import (
     X_SRC_CENTERED_RMSNORM,
     X_SRC_PACKED_SILU_MUL,
+    X_SRC_PACKED_SILU_MUL_FP8,
     X_SRC_SIGMOID_MUL,
     fused_add_dropout_lora_a_dx_,
     fused_dropout_lora_a_dwa,
@@ -26,6 +29,7 @@ from halo.kernels.lora_dropout_linear import (
     supports_fused_lora_dropout_linear,
     warm_lora_dropout_linear,
 )
+from halo.kernels.muse_glimmer import packed_silu_mul_with_fp8_saved
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.numerics import fro_rel_err
 from tests.common.rank_log import log
@@ -399,6 +403,64 @@ def test_x_transform_dwa_parity(dtype: torch.dtype, tol: float) -> None:
                     _assert_close_rel(got[i], ref[i], tol, f"xt[{name},{dtype},p={p},B={nb}]")
 
 
+def test_fp8_gate_up_dwa_and_saved_tensors() -> None:
+    gen, m, k, rank, n = torch.Generator(device="cuda").manual_seed(71), 513, 19968, 64, 128
+    for dtype in (BF16, FP16):
+        gu = _cr(m, 2 * k, gen=gen, dtype=dtype, scale=0.5).requires_grad_(True)
+        y, _, _, gu_fp8, gu_scale = packed_silu_mul_with_fp8_saved(gu)
+        source = (X_SRC_PACKED_SILU_MUL_FP8, gu_fp8, gu_scale)
+        dha = _cr(m, rank, gen=gen, dtype=dtype, scale=0.3)
+        base = _cr(n, k, gen=gen, dtype=dtype, scale=0.01)
+        wa = _cr(rank, k, gen=gen, dtype=dtype, scale=0.01).requires_grad_(True)
+        wb = _cr(n, rank, gen=gen, dtype=dtype, scale=0.01).requires_grad_(True)
+        for p in (0.0, 0.05):
+            (got,) = fused_dropout_lora_a_dwa(None, (dha,), p, (70001,), x_source=source)
+            (ref,) = fused_dropout_lora_a_dwa(None, (dha,), p, (70001,), x_source=(X_SRC_PACKED_SILU_MUL, gu))
+            _assert_close_rel(got, ref, 0.04, f"fp8 gate_up dWA[{dtype},p={p}]")
+            down_out = PackedLinearWithFusedLoRA.apply(y, base, ((0, n, 1.0),), p, wa, wb, source)
+            saved = {t.untyped_storage().data_ptr() for t in down_out.grad_fn.saved_tensors}
+            assert {gu_fp8.untyped_storage().data_ptr(), gu_scale.untyped_storage().data_ptr()} <= saved
+            assert {gu.untyped_storage().data_ptr(), y.untyped_storage().data_ptr()}.isdisjoint(saved)
+            grad = torch.ones_like(down_out)
+            (dwa,) = torch.autograd.grad(down_out, (wa,), grad, retain_graph=True)
+            (expected,) = fused_dropout_lora_a_dwa(
+                None,
+                (grad @ wb.detach(),),
+                p,
+                down_out.grad_fn.seeds,
+                x_source=(X_SRC_PACKED_SILU_MUL, gu),
+            )
+            _assert_close_rel(dwa, expected, 0.04, f"fp8 gate_up down_proj dWA[{dtype},p={p}]")
+
+
+def test_sm120_fp8_gate_up_dwa_has_no_spills() -> None:
+    if torch.cuda.get_device_capability() != (12, 0):
+        return
+    m, k, rank = 513, 19968, 64
+    source = (
+        X_SRC_PACKED_SILU_MUL_FP8,
+        torch.zeros((m, 2 * k), device="cuda", dtype=torch.float8_e4m3fn),
+        torch.ones((m, 2), device="cuda", dtype=FP32),
+    )
+    dha = torch.ones((m, rank), device="cuda", dtype=BF16)
+    compiled = []
+    original_run = kernels._lora_dropout_dwa_kernel.run
+
+    def record_run(*args, **kwargs):
+        result = original_run(*args, **kwargs)
+        compiled.append(result)
+        return result
+
+    with patch.object(kernels._lora_dropout_dwa_kernel, "run", side_effect=record_run):
+        for p in (0.0, 0.05):
+            for split in (1, 2):
+                kernels._launch_dwa(None, (dha,), p, (70001,), 0, x_source=source, split_m_override=split)
+    assert len(compiled) == 4
+    assert all(kernel.n_spills == 0 for kernel in compiled), [
+        (kernel.n_regs, kernel.n_spills) for kernel in compiled
+    ]
+
+
 def _compiled_binaries() -> int:
     dev = torch.cuda.current_device()
     return sum(len(fn.device_caches[dev][0]) for fn in _KERNEL_FUNCTIONS)
@@ -432,6 +494,13 @@ def test_warmup_prevents_mid_step_recompilation() -> None:
                 z_2k = torch.zeros(m, 2 * k, device="cuda", dtype=BF16)
                 fused_dropout_lora_a_dwa(None, dhas, p, seeds, x_source=(X_SRC_PACKED_SILU_MUL, z_2k))
                 fused_dropout_lora_a_dwa(None, dhas, p, seeds, x_source=(X_SRC_SIGMOID_MUL, x, x))
+                fused_dropout_lora_a_dwa(
+                    None,
+                    dhas,
+                    p,
+                    seeds,
+                    x_source=(X_SRC_PACKED_SILU_MUL_FP8, z_2k.to(torch.float8_e4m3fn), torch.ones(m, 2, device="cuda")),
+                )
             fused_add_dropout_lora_a_dx_(dx, dhas, ws, p, seeds)
     assert _compiled_binaries() == wc
 
@@ -498,6 +567,8 @@ def run(ctx) -> dict:
     record_check(checks, "bitwise_determinism", test_bitwise_determinism)
     record_check(checks, "statistical_distribution", test_statistical_distribution)
     record_check(checks, "large_index_overflow", test_large_index_and_offset_overflow)
+    record_check(checks, "fp8_gate_up_dwa_saved_tensors", test_fp8_gate_up_dwa_and_saved_tensors)
+    record_check(checks, "sm120_fp8_gate_up_dwa_spills", test_sm120_fp8_gate_up_dwa_has_no_spills)
     record_check(checks, "warmup_no_recompile", test_warmup_prevents_mid_step_recompilation)
     return {"checks": checks, "metrics": run_microbenchmarks()}
 

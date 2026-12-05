@@ -37,6 +37,7 @@ from halo.kernels.lora_dropout_linear import (
     X_SRC_CENTERED_RMSNORM,
     X_SRC_IDENTITY,
     X_SRC_PACKED_SILU_MUL,
+    X_SRC_PACKED_SILU_MUL_FP8,
     X_SRC_SIGMOID_MUL,
     _is_plain_tensor,
     fused_add_dropout_lora_a_dx_,
@@ -709,6 +710,19 @@ def prepare_x_source_for_save(
     elif kind == X_SRC_PACKED_SILU_MUL and len(x_source) == 2:
         if (gu_2d := _ok_2d(x_source[1], (m, 2 * k))) is not None:
             return X_SRC_PACKED_SILU_MUL, (gu_2d,)
+    elif kind == X_SRC_PACKED_SILU_MUL_FP8 and len(x_source) == 3:
+        _, gu, scales = x_source
+        if (
+            _ok_src_tensor(gu, device, dtypes=(torch.float8_e4m3fn,))
+            and gu.is_cuda
+            and gu.shape == (m, 2 * k)
+            and gu.stride(1) == 1
+            and _ok_src_tensor(scales, device, dtypes=(torch.float32,))
+            and scales.is_cuda
+            and scales.shape == (m, 2)
+            and scales.is_contiguous()
+        ):
+            return X_SRC_PACKED_SILU_MUL_FP8, (gu, scales)
     elif kind == X_SRC_SIGMOID_MUL and len(x_source) == 3:
         a_2d, g_2d = _ok_2d(x_source[1], (m, k)), _ok_2d(x_source[2], (m, k))
         if a_2d is not None and g_2d is not None:

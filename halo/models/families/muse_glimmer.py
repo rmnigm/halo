@@ -18,6 +18,7 @@ from transformers.models.muse_glimmer import modeling_muse_glimmer
 from halo.env import (
     frozen_fp8_base_mode,
     frozen_fp8_bwd_nvfp4_streaming_enabled,
+    muse_glimmer_fp8_saved_gate_up_enabled,
     muse_glimmer_fused_attn_enabled,
     muse_glimmer_fused_fp8_act_enabled,
     muse_glimmer_fused_mlp_enabled,
@@ -29,6 +30,7 @@ from halo.kernels.fused_glu import GluCombine, fused_glu_enabled, is_silu_activa
 from halo.kernels.lora_dropout_linear import (
     X_SRC_CENTERED_RMSNORM,
     X_SRC_PACKED_SILU_MUL,
+    X_SRC_PACKED_SILU_MUL_FP8,
     X_SRC_SIGMOID_MUL,
     warm_lora_dropout_kernels,
 )
@@ -40,9 +42,11 @@ from halo.kernels.muse_glimmer import (
     fused_post_norm_add,
     fused_post_norm_add_pre_norm_with_fp8,
     packed_silu_mul_with_fp8,
+    packed_silu_mul_with_fp8_saved,
     qk_norm_rope,
     sigmoid_mul,
     sigmoid_mul_with_fp8,
+    supports_fp8_saved_gate_up,
     warm_muse_glimmer_kernels,
 )
 from halo.models.gradient_checkpointing import patch_layer_forward
@@ -218,12 +222,17 @@ def _patch_mlp() -> bool:
                     if fused_glu_enabled()
                     else None
                 )
+                down_x_source = (X_SRC_PACKED_SILU_MUL, gate_up) if fused_glu_enabled() else None
                 if down_info is not None:
-                    mlp_hidden, x_fp8, scale_x = packed_silu_mul_with_fp8(gate_up)
+                    if muse_glimmer_fp8_saved_gate_up_enabled() and supports_fp8_saved_gate_up(gate_up):
+                        mlp_hidden, x_fp8, scale_x, gu_fp8, gu_scale = packed_silu_mul_with_fp8_saved(gate_up)
+                        down_x_source = (X_SRC_PACKED_SILU_MUL_FP8, gu_fp8, gu_scale)
+                        del gate_up
+                    else:
+                        mlp_hidden, x_fp8, scale_x = packed_silu_mul_with_fp8(gate_up)
                     down_fp8 = (x_fp8, scale_x)
                 else:
                     mlp_hidden = _SILU_GLU.packed(gate_up)
-                down_x_source = (X_SRC_PACKED_SILU_MUL, gate_up) if fused_glu_enabled() else None
             else:
                 mlp_hidden, down_x_source = _SILU_GLU(self.gate_proj(x), self.up_proj(x)), None
             down_out = run_packed_projection(

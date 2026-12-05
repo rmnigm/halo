@@ -27,6 +27,7 @@ X_SRC_IDENTITY = 0
 X_SRC_CENTERED_RMSNORM = 1
 X_SRC_PACKED_SILU_MUL = 2
 X_SRC_SIGMOID_MUL = 3
+X_SRC_PACKED_SILU_MUL_FP8 = 4
 
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
 _MAX_BRANCHES = 3
@@ -124,7 +125,9 @@ def _resolve_tile_config(
         if is_dx:
             return 64, 64, block_r, 4, 1
         if is_dwa:
-            stages = 3 if num_branches == 1 and x_transform != X_SRC_SIGMOID_MUL else 2
+            stages = (
+                3 if num_branches == 1 and x_transform not in (X_SRC_SIGMOID_MUL, X_SRC_PACKED_SILU_MUL_FP8) else 2
+            )
             return 64, 32 if num_branches == 3 else 64, block_r, 4, stages
         if num_branches == 2:
             return 32, 64, block_r, 4, 2
@@ -438,10 +441,15 @@ def _lora_dropout_dwa_kernel(
             ht = tl.load(x_ptr + m64 * stride_xm + k1, mask=mask_mk, other=0.0).to(tl.float32)
             rs = tl.load(src2_ptr + om64, mask=mask_m, other=0.0).to(tl.float32)
             xt = ((ht * rs[:, None]) * one_plus_w[None, :]).to(compute_dt)
-        elif X_TRANSFORM == 2:
+        elif X_TRANSFORM == 2 or X_TRANSFORM == 4:
             rb = x_ptr + m64 * stride_xm
             gt = tl.load(rb + k1, mask=mask_mk, other=0.0).to(tl.float32)
             ut = tl.load(rb + (K + k1), mask=mask_mk, other=0.0).to(tl.float32)
+            if X_TRANSFORM == 4:
+                sg = tl.load(src1_ptr + om64 * 2, mask=mask_m, other=0.0)
+                su = tl.load(src1_ptr + om64 * 2 + 1, mask=mask_m, other=0.0)
+                gt = gt * sg[:, None]
+                ut = ut * su[:, None]
             xt = (gt * tl.sigmoid(gt) * ut).to(compute_dt)
         else:
             at = tl.load(x_ptr + m64 * stride_xm + k1, mask=mask_mk, other=0.0).to(tl.float32)
@@ -696,6 +704,24 @@ def _resolve_dwa_x_source(
         if gu_2d.shape[0] != m or gu_2d.shape[1] % 2 != 0:
             raise ValueError(f"X_SRC_PACKED_SILU_MUL: invalid gate_up shape {tuple(gu_2d.shape)} for M={m}")
         return X_SRC_PACKED_SILU_MUL, gu_2d.shape[1] // 2, gu_2d, gu_2d, gu_2d, gu_2d.stride(0), 0
+    if kind == X_SRC_PACKED_SILU_MUL_FP8 and len(x_source) == 3:
+        gu_2d, scales = x_source[1:]
+        if (
+            not all(isinstance(t, torch.Tensor) and _is_plain_tensor(t) for t in (gu_2d, scales))
+            or not all(t.device == device and t.is_cuda for t in (gu_2d, scales))
+            or gu_2d.dtype != torch.float8_e4m3fn
+            or gu_2d.ndim != 2
+            or gu_2d.shape[0] != m
+            or gu_2d.shape[1] % 2 != 0
+            or gu_2d.stride(1) != 1
+            or scales.dtype != torch.float32
+            or scales.shape != (m, 2)
+            or not scales.is_contiguous()
+        ):
+            raise ValueError(
+                "X_SRC_PACKED_SILU_MUL_FP8: expected CUDA row-major E4M3 [M, 2*K] and contiguous fp32 [M, 2]"
+            )
+        return X_SRC_PACKED_SILU_MUL_FP8, gu_2d.shape[1] // 2, gu_2d, scales, gu_2d, gu_2d.stride(0), 0
     if kind == X_SRC_SIGMOID_MUL and len(x_source) == 3:
         a_2d, g_2d = _ok2d(x_source[1], "x_source.attn_out"), _ok2d(x_source[2], "x_source.gate")
         if a_2d.shape != g_2d.shape or a_2d.shape[0] != m:
@@ -1020,7 +1046,13 @@ def warm_lora_dropout_linear(
     ranks: Sequence[int] = (64,),
     dropout_modes: Sequence[bool] = (False, True),
     k_values: Sequence[int] = (64,),
-    x_transforms: Sequence[int] = (X_SRC_IDENTITY, X_SRC_CENTERED_RMSNORM, X_SRC_PACKED_SILU_MUL, X_SRC_SIGMOID_MUL),
+    x_transforms: Sequence[int] = (
+        X_SRC_IDENTITY,
+        X_SRC_CENTERED_RMSNORM,
+        X_SRC_PACKED_SILU_MUL,
+        X_SRC_SIGMOID_MUL,
+        X_SRC_PACKED_SILU_MUL_FP8,
+    ),
     norm_weight_dtypes: Sequence[torch.dtype] | None = None,
 ) -> None:
     """Pre-compile every forward, ``dW_A`` (split/non-split and ``X_TRANSFORM``), split-reduce, and in-place ``dx``
@@ -1046,6 +1078,14 @@ def warm_lora_dropout_linear(
             X_SRC_PACKED_SILU_MUL: ((X_SRC_PACKED_SILU_MUL, torch.zeros((2, 2 * k), device=dev, dtype=dtype)),),
             X_SRC_SIGMOID_MUL: ((X_SRC_SIGMOID_MUL, x, torch.zeros((2, k), device=dev, dtype=dtype)),),
         }
+        if dev.type == "cuda":
+            x_sources[X_SRC_PACKED_SILU_MUL_FP8] = (
+                (
+                    X_SRC_PACKED_SILU_MUL_FP8,
+                    torch.zeros((2, 2 * k), device=dev, dtype=torch.float8_e4m3fn),
+                    torch.ones((2, 2), device=dev, dtype=torch.float32),
+                ),
+            )
         for r in (r for r in ranks if 1 <= r <= _MAX_RANK):
             w, d_ha = torch.zeros((r, k), device=dev, dtype=dtype), torch.zeros((2, r), device=dev, dtype=dtype)
             for n_b in (n for n in branch_counts if 1 <= n <= _MAX_BRANCHES):

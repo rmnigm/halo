@@ -285,6 +285,7 @@ def test_warmup_prevents_mid_step_recompilation() -> None:
         GluCombine.silu().packed(_cr(seq, 2 * 19968, grad=True)).sum().backward()
         mk.sigmoid_mul_with_fp8(a, _cr(1, seq, 8704)[..., 4608:].detach().requires_grad_(True))[0].sum().backward()
         mk.packed_silu_mul_with_fp8(_cr(seq, 2 * 19968, grad=True))[0].sum().backward()
+        mk.packed_silu_mul_with_fp8_saved(_cr(seq, 2 * 19968, grad=True))[0].sum().backward()
     assert _compiled_binaries() == wc
 
 
@@ -719,17 +720,83 @@ def test_prequant_fp8_validation_and_plain_lora() -> None:
             fl.fp8_rowwise_forward(x_base, weight, prequant_fp8=invalid)
 
 
+def test_fp8_saved_gate_up_forward_backward_and_storage() -> None:
+    gen = torch.Generator(device="cuda").manual_seed(239)
+    for dtype in (BF16, torch.float16):
+        for width in (1, 127, 1024, 8193, 19968):
+            gu = _cr(2, 3, 2 * width + 16, gen=gen, dtype=dtype)[..., 8:-8].detach().requires_grad_()
+            ref = gu.detach().clone().requires_grad_()
+            y, q, scale, gu_fp8, gu_scale = mk.packed_silu_mul_with_fp8_saved(gu)
+            ref_y, ref_q, ref_scale = mk.packed_silu_mul_with_fp8(ref)
+            for actual, expected in ((y, ref_y), (q, ref_q), (scale, ref_scale)):
+                _assert_bitwise(actual, expected)
+            assert gu_fp8.shape == (6, 2 * width) and gu_fp8.dtype == torch.float8_e4m3fn
+            assert gu_scale.shape == (6, 2) and gu_scale.dtype == FP32
+            assert gu_fp8.is_contiguous() and gu_scale.is_contiguous()
+            assert not gu_fp8.requires_grad and not gu_scale.requires_grad
+            for half in range(2):
+                ref_half = gu.detach().view(6, 2 * width)[:, half * width : (half + 1) * width]
+                q_half, scale_half = fl.quantize_rowwise_fp8(ref_half)
+                _assert_bitwise(gu_fp8[:, half * width : (half + 1) * width], q_half)
+                _assert_bitwise(gu_scale[:, half], scale_half.flatten())
+            saved = y.grad_fn.saved_tensors
+            assert len(saved) == 2 and saved[0] is gu_fp8 and saved[1] is gu_scale
+            assert all(t.untyped_storage().data_ptr() != gu.untyped_storage().data_ptr() for t in saved)
+            assert sum(t.numel() * t.element_size() for t in saved) == gu.numel() + 6 * 2 * 4
+            cot = torch.randn_like(y)
+            y.backward(cot)
+            ref_y.backward(cot)
+            assert gu.grad.shape == gu.shape and gu.grad.dtype == dtype
+            _close_rel(gu.grad, ref.grad, 0.04, f"FP8 saved gate/up dgu[{dtype},{width}]")
+
+
+def test_fp8_saved_gate_up_zero_empty_and_nonfinite() -> None:
+    for dtype in (BF16, torch.float16):
+        gu = _cuda_fp8_inputs("silu", 127, nonfinite=True)[0].to(dtype)
+        gu[1].zero_()
+        actual = mk.packed_silu_mul_with_fp8_saved(gu)
+        expected = mk.packed_silu_mul_with_fp8(gu)
+        for value, ref in zip(actual[:3], expected, strict=True):
+            _assert_bitwise(value, ref)
+        for half in range(2):
+            q, scale = fl.quantize_rowwise_fp8(gu[:, half * 127 : (half + 1) * 127])
+            _assert_bitwise(actual[3][:, half * 127 : (half + 1) * 127], q)
+            _assert_bitwise(actual[4][:, half], scale.flatten())
+        assert torch.count_nonzero(actual[3][1].float()) == 0
+        assert torch.all(actual[4][1] == fl.FP8_SCALE_EPS)
+        empty = torch.empty((2, 0, 254), device="cuda", dtype=dtype, requires_grad=True)
+        y, q, scale, gu_fp8, gu_scale = mk.packed_silu_mul_with_fp8_saved(empty)
+        assert y.shape == (2, 0, 127) and q.shape == (0, 127) and scale.shape == (0, 1)
+        assert gu_fp8.shape == (0, 254) and gu_scale.shape == (0, 2)
+        y.sum().backward()
+        assert empty.grad.shape == empty.shape and empty.grad.dtype == dtype
+
+
 def test_packed_silu_fp8_register_spills() -> None:
     gu = _cr(1, 39936)
     y = torch.empty((1, 19968), device="cuda", dtype=BF16)
     q, scale = torch.empty_like(y, dtype=torch.float8_e4m3fn), torch.empty((1, 1), device="cuda")
-    compiled = mk._packed_silu_mul_fp8_fwd_kernel[(1,)](
-        gu, y, q, scale, 19968, gu.stride(0), BLOCK_N=32768, num_warps=16
-    )
-    assert compiled.n_spills == 0, f"packed SiLU FP8 uses {compiled.n_spills} spilled registers"
-    print(
-        f"packed SiLU FP8: capability={torch.cuda.get_device_capability()}, registers={compiled.n_regs}, spills={compiled.n_spills}"
-    )
+    gu_fp8 = torch.empty_like(gu, dtype=torch.float8_e4m3fn)
+    gu_scale = torch.empty((1, 2), device="cuda")
+    for save_gu in (False, True):
+        compiled = mk._packed_silu_mul_fp8_fwd_kernel[(1,)](
+            gu,
+            y,
+            q,
+            scale,
+            19968,
+            gu.stride(0),
+            BLOCK_N=32768,
+            num_warps=16,
+            gu_fp8_ptr=gu_fp8 if save_gu else None,
+            gu_scale_ptr=gu_scale if save_gu else None,
+            SAVE_FP8_GU=save_gu,
+        )
+        assert compiled.n_spills == 0, f"packed SiLU FP8 SAVE_FP8_GU={save_gu}: {compiled.n_spills} spilled registers"
+        print(
+            f"packed SiLU FP8 SAVE_FP8_GU={save_gu}: capability={torch.cuda.get_device_capability()}, "
+            f"registers={compiled.n_regs}, spills={compiled.n_spills}"
+        )
 
 
 def _fused_fp8_model_step(model, ids, flag: str):
@@ -757,12 +824,16 @@ def test_tiny_model_fused_fp8_activation_parity() -> None:
         p.requires_grad_(False)
     model = _make_peft(base, 0.05, seed=107).bfloat16()
     ids = torch.randint(0, base.config.text_config.vocab_size, (2, 16), device="cuda")
-    with _muse_env("1", fp8="fp8_bwd"):
+    with _muse_env("1", fp8="fp8_bwd"), env_pinned("HALO_MUSE_GLIMMER_FP8_SAVED_GATE_UP", "0"):
         with torch.no_grad():
             model(input_ids=ids, labels=ids, use_cache=False)
         ref_loss, ref_grads, ref_calls = _fused_fp8_model_step(model, ids, "0")
         loss, grads, calls = _fused_fp8_model_step(model, ids, "1")
+        with env_pinned("HALO_MUSE_GLIMMER_FP8_SAVED_GATE_UP", "1"):
+            saved_loss, saved_grads, _ = _fused_fp8_model_step(model, ids, "1")
     _assert_bitwise(loss, ref_loss)
+    _assert_bitwise(saved_loss, ref_loss)
+    assert saved_grads.keys() == ref_grads.keys() and all(torch.isfinite(g).all() for g in saved_grads.values())
     assert grads.keys() == ref_grads.keys() and ref_calls - calls == 4 * base.config.text_config.num_hidden_layers
     for name, grad in grads.items():
         _assert_bitwise(grad, ref_grads[name])
@@ -942,6 +1013,8 @@ def run(ctx) -> dict:
     record_check(checks, "fused_fp8_lora_backward", test_fused_fp8_lora_backward_and_activation_pruning)
     record_check(checks, "prequant_fp8_validation_and_plain_lora", test_prequant_fp8_validation_and_plain_lora)
     record_check(checks, "packed_silu_fp8_no_spills", test_packed_silu_fp8_register_spills)
+    record_check(checks, "fp8_saved_gate_up", test_fp8_saved_gate_up_forward_backward_and_storage)
+    record_check(checks, "fp8_saved_gate_up_special_values", test_fp8_saved_gate_up_zero_empty_and_nonfinite)
     record_check(checks, "tiny_model_fused_fp8_activation", test_tiny_model_fused_fp8_activation_parity)
     record_check(checks, "norm_backward_amax_handoff", test_norm_backward_amax_handoff)
     record_check(checks, "norm_backward_amax_nvfp4", test_norm_backward_amax_reaches_nvfp4_quantization)

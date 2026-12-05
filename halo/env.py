@@ -242,6 +242,11 @@ def muse_glimmer_fused_fp8_act_enabled() -> bool:
     return env_flag("HALO_MUSE_GLIMMER_FUSED_FP8_ACT", True)
 
 
+def muse_glimmer_fp8_saved_gate_up_enabled() -> bool:
+    """Whether eligible CUDA MLPs save packed gate/up in FP8 for backward."""
+    return env_flag("HALO_MUSE_GLIMMER_FP8_SAVED_GATE_UP", True)
+
+
 def muse_glimmer_fused_bwd_amax_enabled() -> bool:
     """Whether Muse Glimmer sandwich backwards emit the projection gradient's absolute maximum."""
     return env_flag("HALO_MUSE_GLIMMER_FUSED_BWD_AMAX", True)

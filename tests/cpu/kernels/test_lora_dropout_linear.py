@@ -14,6 +14,7 @@ import triton
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 
+from halo.kernels import frozen_lora_linear as frozen
 from halo.kernels import lora_dropout_linear as kernels
 from tests.common.repo import probe_findings
 
@@ -120,6 +121,62 @@ def test_seeds_thresholds_splits_eager_fallback_and_validation():
             fn()
 
 
+def test_fp8_gate_up_source_contract(monkeypatch):
+    _plain_cuda_mock(monkeypatch)
+    m, k = 8, 64
+    gu, scales = _fe(m, 2 * k, dt=torch.float8_e4m3fn), _fe(m, 2, dt=FP32)
+    source = (kernels.X_SRC_PACKED_SILU_MUL_FP8, gu, scales)
+    resolved = kernels._resolve_dwa_x_source(None, source, gu.device, BF16, m)
+    assert resolved[:2] == (kernels.X_SRC_PACKED_SILU_MUL_FP8, k)
+    assert resolved[2] is gu and resolved[3] is scales and resolved[5] == 2 * k
+    invalid = (
+        (gu.float(), scales),
+        (gu[:, :-1], scales),
+        (gu[:-1], scales),
+        (gu[:, ::2], scales),
+        (gu.reshape(2, 4, 2 * k), scales),
+        (gu, scales.to(BF16)),
+        (gu, scales[:, 0]),
+        (gu, _fe(2, m, dt=FP32).t()),
+        (torch.empty((m, 2 * k), dtype=torch.float8_e4m3fn), scales),
+        (gu, torch.empty((m, 2), dtype=FP32)),
+        (None, scales),
+    )
+    for bad_gu, bad_scales in invalid:
+        with pytest.raises(ValueError, match="X_SRC_PACKED_SILU_MUL_FP8"):
+            kernels._resolve_dwa_x_source(
+                None, (kernels.X_SRC_PACKED_SILU_MUL_FP8, bad_gu, bad_scales), gu.device, BF16, m
+            )
+
+
+def test_prepare_fp8_gate_up_source_for_save(monkeypatch):
+    _plain_cuda_mock(monkeypatch)
+    monkeypatch.setattr(frozen, "_is_plain_tensor", kernels._is_plain_tensor)
+    m, k = 8, 64
+    x = _fe(m, k)
+    gu, scales = _fe(m, 2 * k, dt=torch.float8_e4m3fn), _fe(m, 2, dt=FP32)
+    kind = kernels.X_SRC_PACKED_SILU_MUL_FP8
+    source = (kind, gu, scales)
+    saved_kind, tensors = frozen.prepare_x_source_for_save(x, source, True)
+    assert saved_kind == kind and tensors[0] is gu and tensors[1] is scales
+    assert frozen.prepare_x_source_for_save(x, source, False) == (kernels.X_SRC_IDENTITY, ())
+    invalid = (
+        (kind, gu),
+        (kind, gu.to(BF16), scales),
+        (kind, gu[:, :-1], scales),
+        (kind, gu.reshape(2, 4, 2 * k), scales),
+        (kind, _fe(m, 4 * k, dt=gu.dtype)[:, ::2], scales),
+        (kind, gu, scales.to(BF16)),
+        (kind, gu, scales[:, 0]),
+        (kind, gu, _fe(2, m, dt=FP32).t()),
+        (kind, torch.empty((m, 2 * k), dtype=gu.dtype), scales),
+        (kind, gu, torch.empty((m, 2), dtype=FP32)),
+        (kind, None, scales),
+    )
+    for bad in invalid:
+        assert frozen.prepare_x_source_for_save(x, bad, True) == (kernels.X_SRC_IDENTITY, ())
+
+
 def _compile_kernel(target, kernel, dt, pty, nb, has_drop, flag, *, xt=0, i64=False, aligned=False):
     bm, bk, br, warps, stages = kernels._resolve_tile_config(
         64,
@@ -151,6 +208,11 @@ def _compile_kernel(target, kernel, dt, pty, nb, has_drop, flag, *, xt=0, i64=Fa
         elif p.name.endswith("_ptr"):
             is_out = out_ty and (p.name.startswith("h") or p.name.startswith("dwa"))
             sig[p.name] = "*fp32" if (p.name == "src2_ptr" and xt == 1) else (out_ty if is_out else pty)
+            if xt == kernels.X_SRC_PACKED_SILU_MUL_FP8:
+                if p.name in ("x_ptr", "src2_ptr"):
+                    sig[p.name] = "*fp8e4nv"
+                elif p.name == "src1_ptr":
+                    sig[p.name] = "*fp32"
         else:
             sig[p.name] = p.annotation_type or "i32"
     attrs = {
@@ -179,7 +241,12 @@ def test_kernels_compile_for_supported_architectures(target):
             _compile_kernel(target, kernels._lora_dropout_fwd_kernel, dt, pty, nb, drop, flag)
             _compile_kernel(target, kernels._lora_dropout_dwa_kernel, dt, pty, nb, drop, flag)
             _compile_kernel(target, kernels._lora_dropout_dx_kernel, dt, pty, nb, drop, flag)
-    for xt in (kernels.X_SRC_CENTERED_RMSNORM, kernels.X_SRC_PACKED_SILU_MUL, kernels.X_SRC_SIGMOID_MUL):
+    for xt in (
+        kernels.X_SRC_CENTERED_RMSNORM,
+        kernels.X_SRC_PACKED_SILU_MUL,
+        kernels.X_SRC_SIGMOID_MUL,
+        kernels.X_SRC_PACKED_SILU_MUL_FP8,
+    ):
         _compile_kernel(
             target, kernels._lora_dropout_dwa_kernel, BF16, "*bf16", 3 if xt == 1 else 1, True, True, xt=xt
         )
@@ -212,8 +279,9 @@ def test_kernels_compile_for_supported_architectures(target):
         (kernels._lora_dropout_dwa_kernel, kernels.X_SRC_CENTERED_RMSNORM),
         (kernels._lora_dropout_dwa_kernel, kernels.X_SRC_PACKED_SILU_MUL),
         (kernels._lora_dropout_dwa_kernel, kernels.X_SRC_SIGMOID_MUL),
+        (kernels._lora_dropout_dwa_kernel, kernels.X_SRC_PACKED_SILU_MUL_FP8),
     ),
-    ids=("fwd", "dx", "dwa", "dwa-rmsnorm", "dwa-silu", "dwa-sigmoid"),
+    ids=("fwd", "dx", "dwa", "dwa-rmsnorm", "dwa-silu", "dwa-sigmoid", "dwa-silu-fp8"),
 )
 def test_sm120_aligned_kernels_vectorize_without_spills(tmp_path, kernel, x_transform, num_branches):
     compiled = _compile_kernel(

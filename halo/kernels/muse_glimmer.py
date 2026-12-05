@@ -10,6 +10,7 @@ from torch.autograd.function import once_differentiable
 
 from halo.env import (
     frozen_fp8_base_mode,
+    muse_glimmer_fp8_saved_gate_up_enabled,
     muse_glimmer_fused_attn_enabled,
     muse_glimmer_fused_bwd_amax_enabled,
     muse_glimmer_fused_fp8_act_enabled,
@@ -1111,7 +1112,16 @@ def sigmoid_mul_with_fp8(
 
 @_triton_jit
 def _packed_silu_mul_fp8_fwd_kernel(
-    gu_ptr, out_ptr, fp8_ptr, scale_ptr, n_cols: tl.constexpr, stride_gu, BLOCK_N: tl.constexpr
+    gu_ptr,
+    out_ptr,
+    fp8_ptr,
+    scale_ptr,
+    n_cols: tl.constexpr,
+    stride_gu,
+    BLOCK_N: tl.constexpr,
+    gu_fp8_ptr=None,
+    gu_scale_ptr=None,
+    SAVE_FP8_GU: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK_N)
@@ -1123,11 +1133,28 @@ def _packed_silu_mul_fp8_fwd_kernel(
     quantized, scale = quantize_fp8_row_values(tl.where(mask, rounded.to(tl.float32), 0.0))
     tl.store(fp8_ptr + row * n_cols + cols, quantized, mask=mask)
     tl.store(scale_ptr + row, scale)
+    if SAVE_FP8_GU:
+        gate_fp8, scale_g = quantize_fp8_row_values(tl.where(mask, gate, 0.0))
+        tl.store(gu_fp8_ptr + row * (2 * n_cols) + cols, gate_fp8, mask=mask)
+        tl.store(gu_scale_ptr + row * 2, scale_g)
+        up_fp8, scale_u = quantize_fp8_row_values(tl.where(mask, up, 0.0))
+        tl.store(gu_fp8_ptr + row * (2 * n_cols) + n_cols + cols, up_fp8, mask=mask)
+        tl.store(gu_scale_ptr + row * 2 + 1, scale_u)
 
 
 @_triton_jit(do_not_specialize=["n_rows"])
 def _packed_silu_mul_bwd_kernel(
-    gu_ptr, dout_ptr, dgu_ptr, n_rows, n_cols, stride_gu, stride_dout, BLOCK_N: tl.constexpr, ROWS: tl.constexpr
+    gu_ptr,
+    dout_ptr,
+    dgu_ptr,
+    n_rows,
+    n_cols,
+    stride_gu,
+    stride_dout,
+    BLOCK_N: tl.constexpr,
+    ROWS: tl.constexpr,
+    gu_scale_ptr=None,
+    FP8_GU: tl.constexpr = False,
 ):
     row0 = tl.program_id(0).to(tl.int64) * ROWS
     cols = tl.program_id(1) * BLOCK_N + tl.arange(0, BLOCK_N)
@@ -1136,6 +1163,9 @@ def _packed_silu_mul_bwd_kernel(
         mask = (cols < n_cols) & (row < n_rows)
         gate = tl.load(gu_ptr + row * stride_gu + cols, mask=mask, other=0.0).to(tl.float32)
         up = tl.load(gu_ptr + row * stride_gu + n_cols + cols, mask=mask, other=0.0).to(tl.float32)
+        if FP8_GU:
+            gate *= tl.load(gu_scale_ptr + row * 2, mask=row < n_rows, other=0.0)
+            up *= tl.load(gu_scale_ptr + row * 2 + 1, mask=row < n_rows, other=0.0)
         dout = tl.load(dout_ptr + row * stride_dout + cols, mask=mask, other=0.0).to(tl.float32)
         sigmoid = tl.sigmoid(gate)
         activated = gate * sigmoid
@@ -1147,7 +1177,12 @@ def _packed_silu_mul_bwd_kernel(
 
 class _PackedSiluMulFP8(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, gate_up: torch.Tensor, fp8_out: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
+    def forward(
+        ctx,
+        gate_up: torch.Tensor,
+        fp8_out: tuple[torch.Tensor, torch.Tensor],
+        gu_out: tuple[torch.Tensor, torch.Tensor] | None = None,
+    ) -> torch.Tensor:
         gu_2d = _as_2d(gate_up)
         n_rows, packed_width = gu_2d.shape
         width = packed_width // 2
@@ -1155,26 +1190,46 @@ class _PackedSiluMulFP8(torch.autograd.Function):
         if n_rows:
             block = max(triton.next_power_of_2(width), 64)
             _packed_silu_mul_fp8_fwd_kernel[(n_rows,)](
-                gu_2d, y, *fp8_out, width, gu_2d.stride(0), BLOCK_N=block, num_warps=16 if block > 8192 else 8
+                gu_2d,
+                y,
+                *fp8_out,
+                width,
+                gu_2d.stride(0),
+                BLOCK_N=block,
+                gu_fp8_ptr=gu_out[0] if gu_out is not None else None,
+                gu_scale_ptr=gu_out[1] if gu_out is not None else None,
+                SAVE_FP8_GU=gu_out is not None,
+                num_warps=16 if block > 8192 else 8,
             )
-        ctx.save_for_backward(gu_2d)
+        ctx.save_for_backward(*(gu_out if gu_out is not None else (gu_2d,)))
         ctx.shape = gate_up.shape
+        ctx.gu_dtype = gate_up.dtype
         return y.view(*gate_up.shape[:-1], width)
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_out: torch.Tensor):
-        (gu_2d,) = ctx.saved_tensors
+        gu_2d, *scales = ctx.saved_tensors
         n_rows, packed_width = gu_2d.shape
         width = packed_width // 2
-        dgu = torch.empty_like(gu_2d, memory_format=torch.contiguous_format)
+        dgu = torch.empty(gu_2d.shape, device=gu_2d.device, dtype=ctx.gu_dtype)
         if n_rows:
             grad_2d = _as_2d(grad_out)
             block, rows = (1024, 4) if width <= 1024 else (512, 8)
             _packed_silu_mul_bwd_kernel[(triton.cdiv(n_rows, rows), triton.cdiv(width, block))](
-                gu_2d, grad_2d, dgu, n_rows, width, gu_2d.stride(0), grad_2d.stride(0), BLOCK_N=block, ROWS=rows
+                gu_2d,
+                grad_2d,
+                dgu,
+                n_rows,
+                width,
+                gu_2d.stride(0),
+                grad_2d.stride(0),
+                BLOCK_N=block,
+                ROWS=rows,
+                gu_scale_ptr=scales[0] if scales else None,
+                FP8_GU=bool(scales),
             )
-        return dgu.view(ctx.shape), None
+        return (dgu.view(ctx.shape), None, None)[: len(ctx.needs_input_grad)]
 
 
 def packed_silu_mul_with_fp8(gate_up: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -1188,6 +1243,39 @@ def packed_silu_mul_with_fp8(gate_up: torch.Tensor) -> tuple[torch.Tensor, torch
         return y, *fp8_out
     y = GluCombine.silu().packed(gate_up)
     return y, *quantize_rowwise_fp8(_as_2d(y.detach()))
+
+
+def supports_fp8_saved_gate_up(gate_up: torch.Tensor) -> bool:
+    """Whether packed gate/up can use the CUDA BF16/FP16 single-row FP8 save kernel."""
+    return (
+        gate_up.ndim > 0
+        and gate_up.shape[-1] % 2 == 0
+        and 0 < gate_up.shape[-1] // 2 <= _MAX_FP8_GLU_BLOCK
+        and gate_up.dtype in (torch.bfloat16, torch.float16)
+        and _can_run_triton(gate_up)
+    )
+
+
+def packed_silu_mul_with_fp8_saved(
+    gate_up: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Return exact SiLU/FP8 outputs and packed E4M3 gate/up with FP32 scales [M, 2] saved for backward.
+
+    Requires CUDA BF16/FP16 and a positive even packed width up to twice the single-row kernel limit.
+    """
+    if gate_up.ndim < 1 or gate_up.shape[-1] % 2:
+        raise ValueError("packed_silu_mul_with_fp8_saved requires an even last dimension containing [gate | up]")
+    width = gate_up.shape[-1] // 2
+    if not supports_fp8_saved_gate_up(gate_up):
+        raise ValueError("packed_silu_mul_with_fp8_saved requires CUDA BF16/FP16 with gate/up width in [1, 32768]")
+    fp8_out = _empty_rowwise_fp8(gate_up, width)
+    n_rows = fp8_out[0].shape[0]
+    gu_out = (
+        torch.empty((n_rows, 2 * width), device=gate_up.device, dtype=torch.float8_e4m3fn),
+        torch.empty((n_rows, 2), device=gate_up.device, dtype=torch.float32),
+    )
+    y = _PackedSiluMulFP8.apply(gate_up, fp8_out, gu_out)
+    return y, *fp8_out, *gu_out
 
 
 # --------------------------------------------------------------------------------------------------------------------
@@ -1314,3 +1402,6 @@ def warm_muse_glimmer_kernels(model: nn.Module) -> None:
             if warm_fp8 and dt in (torch.bfloat16, torch.float16):
                 packed_out, _, _ = packed_silu_mul_with_fp8(gate_up)
                 torch.autograd.grad(packed_out, (gate_up,), torch.ones_like(packed_out))
+                if muse_glimmer_fp8_saved_gate_up_enabled() and supports_fp8_saved_gate_up(gate_up):
+                    packed_out, _, _, _, _ = packed_silu_mul_with_fp8_saved(gate_up)
+                    torch.autograd.grad(packed_out, (gate_up,), torch.ones_like(packed_out))

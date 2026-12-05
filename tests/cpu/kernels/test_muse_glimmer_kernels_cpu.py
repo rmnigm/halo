@@ -26,7 +26,12 @@ from halo.kernels import frozen_lora_linear as _fl
 from halo.kernels import fused_glu as _fg
 from halo.kernels import muse_glimmer as _mk
 from halo.kernels.frozen_lora_linear import PackedLinearWithLoRA
-from halo.kernels.lora_dropout_linear import X_SRC_CENTERED_RMSNORM, X_SRC_PACKED_SILU_MUL, X_SRC_SIGMOID_MUL
+from halo.kernels.lora_dropout_linear import (
+    X_SRC_CENTERED_RMSNORM,
+    X_SRC_PACKED_SILU_MUL,
+    X_SRC_PACKED_SILU_MUL_FP8,
+    X_SRC_SIGMOID_MUL,
+)
 from halo.kernels.muse_glimmer_head import _SPARSE_COMPACTION_MIN_TOKENS
 from halo.models import packed_lora as _pl
 from halo.models.families import muse_glimmer as _mg
@@ -287,6 +292,7 @@ def test_mlp_ineligible_consumer_emits_no_fp8():
             patch.object(_mg, "_resolve_fp8_consumer", return_value=None),
             patch.object(_mg, "run_packed_projection", side_effect=(gate_up, None)),
             patch.object(_mg, "packed_silu_mul_with_fp8", side_effect=AssertionError("ineligible FP8 producer")),
+            patch.object(_mg, "packed_silu_mul_with_fp8_saved", side_effect=AssertionError("ineligible FP8 save")),
             patch.object(
                 _fg.GluCombine, "packed", return_value=torch.zeros_like(gate_up[..., : gate_up.shape[-1] // 2])
             ),
@@ -294,6 +300,64 @@ def test_mlp_ineligible_consumer_emits_no_fp8():
             assert mlp(x).shape == x.shape
     finally:
         cls.forward = original
+
+
+@pytest.mark.parametrize("shape", [(), (3,), (2, 0), (2, 65538), (2, 16)])
+def test_fp8_saved_gate_up_rejects_cpu(shape):
+    with pytest.raises(ValueError, match="even last dimension|CUDA BF16/FP16"):
+        _mk.packed_silu_mul_with_fp8_saved(torch.zeros(shape, dtype=torch.bfloat16))
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_fp8_saved_gate_up_rejects_dtype(dtype):
+    with patch.object(_mk, "_can_run_triton", return_value=True):
+        with pytest.raises(ValueError, match="CUDA BF16/FP16"):
+            _mk.packed_silu_mul_with_fp8_saved(torch.zeros(2, 16, dtype=dtype))
+
+
+@pytest.mark.parametrize("enabled", [False, True])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_mlp_fp8_saved_gate_up_dispatch(enabled, dtype):
+    cls = _mg._resolve_mlp_class()
+    original = cls.forward
+    try:
+        _mg._patch_mlp()
+        model = tiny_family_model(TINY_DENSE_FAMILIES["muse_glimmer"]).to(dtype=dtype)
+        mlp = model.model.language_model.layers[0].mlp
+        x = torch.zeros(2, 3, model.config.text_config.hidden_size, dtype=dtype)
+        width = model.config.text_config.intermediate_size
+        gate_up, y = torch.zeros(6, 2 * width, dtype=dtype), torch.zeros(6, width, dtype=dtype)
+        q, scale = torch.empty_like(y, dtype=torch.float8_e4m3fn), torch.ones(6, 1)
+        gu_fp8, gu_scale = torch.empty_like(gate_up, dtype=torch.float8_e4m3fn), torch.ones(6, 2)
+        use_saved = enabled and dtype != torch.float32
+        with (
+            _env.env_pinned("HALO_MUSE_GLIMMER_FP8_SAVED_GATE_UP", "1" if enabled else "0"),
+            patch.object(torch.Tensor, "is_cuda", True),
+            patch.object(_mg, "fused_glu_enabled", return_value=True),
+            patch.object(_mg, "_resolve_fp8_consumer", return_value=object()),
+            patch.object(_mg, "run_packed_projection", side_effect=(gate_up, x)) as project,
+            patch.object(_mg, "packed_silu_mul_with_fp8", return_value=(y, q, scale)) as full,
+            patch.object(_mg, "packed_silu_mul_with_fp8_saved", return_value=(y, q, scale, gu_fp8, gu_scale)) as saved,
+        ):
+            assert mlp(x) is x
+        assert saved.call_count == int(use_saved) and full.call_count == int(not use_saved)
+        source = project.call_args.kwargs["x_source"]
+        assert source[0] == (X_SRC_PACKED_SILU_MUL_FP8 if use_saved else X_SRC_PACKED_SILU_MUL)
+        assert source[1] is (gu_fp8 if use_saved else gate_up)
+        if use_saved:
+            assert source[2] is gu_scale
+        assert project.call_args.kwargs["prequant_fp8"][0] is q
+        assert project.call_args.kwargs["prequant_fp8"][1] is scale
+    finally:
+        cls.forward = original
+
+
+@pytest.mark.parametrize("width", [0, 1, 127, 19968, 32768, 32769])
+def test_fp8_saved_gate_up_width_eligibility(width):
+    gu = torch.empty(0, 2 * width, dtype=torch.bfloat16)
+    assert not _mk.supports_fp8_saved_gate_up(gu)
+    with patch.object(_mk, "_can_run_triton", return_value=True):
+        assert _mk.supports_fp8_saved_gate_up(gu) == (0 < width <= 32768)
 
 
 @pytest.mark.parametrize("train_w", [False, True], ids=["frozen", "trainable"])
@@ -619,6 +683,7 @@ def test_warmup_layer0_frozen_and_fp32_bf16_dtypes():
     seen_res, seen_gate, seen_dts = [], [], set()
     orig_sw, orig_sg = _mk.fused_post_norm_add_pre_norm, _mk.sigmoid_mul
     with (
+        _env.env_pinned("HALO_MUSE_GLIMMER_FP8_SAVED_GATE_UP", "0"),
         patch.object(_mk, "_HAS_TRITON", True),
         patch.object(torch.cuda, "is_available", return_value=True),
         patch.object(_mk, "_device_supports_bf16", return_value=True),
@@ -739,6 +804,7 @@ def test_decoder_attention_patches_bshd_kwargs_and_env_helpers():
         ("HALO_MUSE_GLIMMER_FUSED_MLP", _env.muse_glimmer_fused_mlp_enabled),
         ("HALO_MUSE_GLIMMER_FUSED_ATTN", _env.muse_glimmer_fused_attn_enabled),
         ("HALO_MUSE_GLIMMER_FUSED_FP8_ACT", _env.muse_glimmer_fused_fp8_act_enabled),
+        ("HALO_MUSE_GLIMMER_FP8_SAVED_GATE_UP", _env.muse_glimmer_fp8_saved_gate_up_enabled),
         ("HALO_MUSE_GLIMMER_SPARSE_HEAD", _env.muse_glimmer_sparse_head_enabled),
     ):
         for raw, exp in (("", True), ("0", False), ("1", True)):

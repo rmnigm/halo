@@ -31,8 +31,6 @@ _HADAMARD_GLOBAL_SCALE_DIVISOR = 672.0
 # Row-wise FP8 E4M3 weights satisfy |w_fp8 * w_scale| <= 448 * amax(w_scale), so divisor / 448 is exact (6.0 / 1.5).
 _FP8_E4M3_MAX = 448.0
 _QUANT_BLOCKS = 128
-# Elements per program of the single-pass abs-amax reduction, one atomic max each.
-_AMAX_BLOCK = 8192
 # Single-pass FP8 -> NVFP4 backward tile: BN=64 matches one 4-block SWIZZLE_32_4_4 k-tile; BK=32 matches 128 blocks.
 _BWD_FP8_BK = 32
 _BWD_FP8_BN = 64
@@ -125,33 +123,6 @@ def _wht16(vals, ROWS: tl.constexpr):
 def _global_scale_kernel(amax_ptr, out_ptr, FLOOR: tl.constexpr, DIVISOR: tl.constexpr = 2688.0):
     scale = tl.maximum(nvfp4_div_rn(tl.load(amax_ptr), DIVISOR), FLOOR, propagate_nan=tl.PropagateNan.ALL)
     tl.store(out_ptr, scale)
-
-
-@triton.jit(do_not_specialize=["m", "k", "sx0", "sx1", "n"])
-def _abs_amax_kernel(
-    x_ptr,
-    out_bits_ptr,
-    m,
-    k,
-    sx0,
-    sx1,
-    n,
-    BLOCK: tl.constexpr,
-    IS_CONTIGUOUS: tl.constexpr,
-):
-    """Single-pass ``max |x|`` into zero-initialized int32 ``out_bits_ptr`` as fp32 bits; NaN maps to ``0x7FC00000``
-    so ``NaN > +inf > finite >= 0`` in signed int32."""
-    offs = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
-    valid = offs < n
-    if IS_CONTIGUOUS:
-        vals = tl.load(x_ptr + offs, mask=valid, other=0.0).to(tl.float32)
-    else:
-        row = offs // k
-        col = offs % k
-        vals = tl.load(x_ptr + row * sx0 + col * sx1, mask=valid, other=0.0).to(tl.float32)
-    bits = vals.to(tl.int32, bitcast=True) & 0x7FFFFFFF
-    bits = tl.where(vals == vals, bits, 0x7FC00000)
-    tl.atomic_max(out_bits_ptr, tl.max(bits, axis=0))
 
 
 @triton.jit(do_not_specialize=["m", "k", "sx0", "sx1", "sq", "k_tiles", "row_offset", "block_offset"])
@@ -394,28 +365,10 @@ def _allocate_quantized(rows: int, cols: int, device: torch.device) -> tuple[tor
 
 
 def nvfp4_abs_amax(x_2d: torch.Tensor) -> torch.Tensor:
-    """Single-pass zero-allocation ``x_2d.abs().amax().float()`` returning a 0-d float32 tensor without host sync."""
-    n = x_2d.numel()
-    if n == 0:
+    """Zero-allocation ``x_2d.abs().amax().float()`` returning a 0-d float32 tensor without host sync."""
+    if x_2d.numel() == 0:
         return x_2d.new_zeros((), dtype=torch.float32)
-    if x_2d.is_cuda:
-        out_bits = torch.zeros((), device=x_2d.device, dtype=torch.int32)
-        m, k = x_2d.shape
-        is_contig = x_2d.is_contiguous()
-        _abs_amax_kernel[(triton.cdiv(n, _AMAX_BLOCK),)](
-            x_2d,
-            out_bits,
-            m,
-            k,
-            x_2d.stride(0),
-            x_2d.stride(1),
-            n,
-            BLOCK=_AMAX_BLOCK,
-            IS_CONTIGUOUS=is_contig,
-            num_warps=8,
-        )
-        return out_bits.view(torch.float32)
-    return x_2d.detach().abs().amax().float()
+    return torch.linalg.vector_norm(x_2d.detach(), ord=float("inf"), dtype=torch.float32)
 
 
 def quantize_nvfp4_swizzled(

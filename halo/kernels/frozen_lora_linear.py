@@ -26,6 +26,7 @@ from halo.kernels.frozen_nvfp4_linear import (
     FrozenNVFP4Weight,
     nvfp4_bwd_global_scale_from_fp8_scale,
     nvfp4_mm,
+    nvfp4_mm_prequant,
     nvfp4_quantized_nbytes,
     quantize_bwd_from_fp8,
     supports_frozen_nvfp4_device,
@@ -73,12 +74,22 @@ _FP8_SCALE_EPS_CE = tl.constexpr(FP8_SCALE_EPS) if _HAS_TRITON else FP8_SCALE_EP
 
 _capability_cache: dict[int, tuple[int, int]] = {}
 _precomputed_grad_amax: dict[tuple, _PrecomputedGradAmax] = {}
+_precomputed_grad_nvfp4: dict[tuple, _PrecomputedGradNVFP4] = {}
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class _PrecomputedGradAmax:
     tensor: torch.Tensor
     amax: torch.Tensor
+    version: int
+
+
+@dataclass(frozen=True, slots=True, kw_only=True)
+class _PrecomputedGradNVFP4:
+    tensor: torch.Tensor
+    q: torch.Tensor
+    scales: torch.Tensor
+    global_scale: torch.Tensor
     version: int
 
 
@@ -108,6 +119,62 @@ def pop_precomputed_grad_amax(tensor: torch.Tensor) -> torch.Tensor | None:
     if entry is None or tensor._version != entry.version or entry.tensor._version != entry.version:
         return None
     return entry.amax
+
+
+def register_precomputed_grad_nvfp4(
+    tensor: torch.Tensor, q: torch.Tensor, scales: torch.Tensor, global_scale: torch.Tensor
+) -> None:
+    """Retain a full contiguous gradient's swizzled NVFP4 payload until one matching consumer pops it (max 8)."""
+    if not tensor.is_contiguous() or tensor.is_inference():
+        return
+    if tensor.ndim < 1 or tensor.shape[-1] == 0 or tensor.shape[-1] % 16:
+        raise ValueError("A precomputed NVFP4 gradient requires a non-empty last dimension divisible by 16.")
+    n_cols = tensor.shape[-1]
+    n_rows = tensor.numel() // n_cols
+    expected_scales = ((n_rows + 127) // 128) * (((n_cols // 16) + 3) // 4) * 512
+    fp4_dtype = getattr(torch, "float4_e2m1fn_x2", None)
+    if (
+        q.ndim != 2
+        or not q.is_contiguous()
+        or q.device != tensor.device
+        or q.shape != (n_rows, n_cols // 2)
+        or (fp4_dtype is not None and q.dtype != fp4_dtype)
+        or scales.ndim != 1
+        or not scales.is_contiguous()
+        or scales.dtype != torch.float8_e4m3fn
+        or scales.device != tensor.device
+        or scales.numel() != expected_scales
+        or global_scale.ndim != 0
+        or global_scale.dtype != torch.float32
+        or global_scale.device != tensor.device
+    ):
+        raise ValueError(
+            "Precomputed NVFP4 gradient payload must match the gradient device, shape and SWIZZLE_32_4_4 layout."
+        )
+    key = _grad_amax_key(tensor)
+    entry = _PrecomputedGradNVFP4(
+        tensor=tensor.detach(),
+        q=q.detach(),
+        scales=scales.detach(),
+        global_scale=global_scale.detach(),
+        version=tensor._version,
+    )
+    _precomputed_grad_nvfp4.pop(key, None)
+    _precomputed_grad_nvfp4[key] = entry
+    if len(_precomputed_grad_nvfp4) > 8:
+        del _precomputed_grad_nvfp4[next(iter(_precomputed_grad_nvfp4))]
+
+
+def pop_precomputed_grad_nvfp4(
+    tensor: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None:
+    """Consume a full gradient's NVFP4 payload only while its retained storage and mutation version still match."""
+    if not tensor.is_contiguous() or tensor.is_inference():
+        return None
+    entry = _precomputed_grad_nvfp4.pop(_grad_amax_key(tensor), None)
+    if entry is None or tensor._version != entry.version or entry.tensor._version != entry.version:
+        return None
+    return entry.q, entry.scales, entry.global_scale
 
 
 def _triton_jit(*args, **kwargs):
@@ -595,12 +662,15 @@ def fp8_rowwise_backward_dx(
     bwd_mode: FrozenFP8BaseMode,
     *,
     amax: torch.Tensor | None = None,
+    prequant_nvfp4: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Compute ``grad_2d @ W`` under ``fp8_bwd`` (cached/streaming NVFP4 on Blackwell or adjoint row-scale FP8) or
     ``bf16_bwd`` (on-the-fly dequant)."""
     if bwd_mode == "fp8_bwd":
         if fp8_weight.w_nvfp4_bwd_cache is not None:
             w_bwd, scale_bwd, global_scale_bwd, hadamard = fp8_weight.w_nvfp4_bwd_cache
+            if prequant_nvfp4 is not None and not hadamard:
+                return nvfp4_mm_prequant(*prequant_nvfp4, w_bwd, scale_bwd, global_scale_bwd, grad_2d.dtype)
             return nvfp4_mm(grad_2d, w_bwd, scale_bwd, global_scale_bwd, hadamard=hadamard, amax=amax)
         if (
             fp8_weight.w_col_cache is None
@@ -615,6 +685,8 @@ def fp8_rowwise_backward_dx(
                 hadamard=hadamard,
                 global_scale=fp8_weight.nvfp4_bwd_global_scale_for(hadamard=hadamard),
             )
+            if prequant_nvfp4 is not None and not hadamard:
+                return nvfp4_mm_prequant(*prequant_nvfp4, w_bwd, scale_bwd, global_scale_bwd, grad_2d.dtype)
             return nvfp4_mm(grad_2d, w_bwd, scale_bwd, global_scale_bwd, hadamard=hadamard, amax=amax)
         dy_fp8, scale_dy = scale_and_quantize_rowwise_fp8(grad_2d, fp8_weight.w_scale_norm)
         w_col = (
@@ -655,6 +727,7 @@ def base_backward_dx_2d(
     bwd_mode,
     *,
     amax: torch.Tensor | None = None,
+    prequant_nvfp4: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
     """Compute the frozen base input gradient ``grad_2d @ W`` for dense, FP8, or NVFP4 weights."""
     if isinstance(base_w, torch.Tensor):
@@ -665,7 +738,7 @@ def base_backward_dx_2d(
     return (
         grad_2d.new_empty((0, base_w.in_features))
         if grad_2d.shape[0] == 0
-        else fp8_rowwise_backward_dx(grad_2d, base_w, bwd_mode, amax=amax)
+        else fp8_rowwise_backward_dx(grad_2d, base_w, bwd_mode, amax=amax, prequant_nvfp4=prequant_nvfp4)
     )
 
 
@@ -802,6 +875,7 @@ def lora_linear_forward(
 def lora_linear_backward(ctx, grad_out: torch.Tensor, lora_arg_offset: int):
     """Differentiate the saved LoRA branches and dispatch the frozen base input gradient."""
     amax = pop_precomputed_grad_amax(grad_out)
+    prequant_nvfp4 = pop_precomputed_grad_nvfp4(grad_out)
     saved = ctx.saved_tensors
     base_w = ctx.quantized_weight if ctx.quantized_weight is not None else saved[0]
     grad_2d = grad_out.reshape(-1, _out_features(base_w))
@@ -822,7 +896,7 @@ def lora_linear_backward(ctx, grad_out: torch.Tensor, lora_arg_offset: int):
             dwb = _scaled_mm_2d(g_slice.t(), saved[a_idx], scaling)
         lora_grads.extend((da, dwb))
     dx = (
-        _base_backward_dx_2d(grad_2d, base_w, ctx.bwd_mode, amax=amax).view(ctx.x_shape)
+        _base_backward_dx_2d(grad_2d, base_w, ctx.bwd_mode, amax=amax, prequant_nvfp4=prequant_nvfp4).view(ctx.x_shape)
         if ctx.needs_input_grad[0]
         else None
     )
@@ -906,6 +980,7 @@ def fused_lora_linear_forward(
 def fused_lora_linear_backward(ctx, grad_out: torch.Tensor, lora_arg_offset: int):
     """Replay LoRA dropout while accumulating its input gradient onto the frozen base input gradient."""
     amax = pop_precomputed_grad_amax(grad_out)
+    prequant_nvfp4 = pop_precomputed_grad_nvfp4(grad_out)
     saved = ctx.saved_tensors
     base_w = ctx.quantized_weight if ctx.quantized_weight is not None else saved[0]
     grad_2d = _as_2d_row_major(grad_out)
@@ -932,7 +1007,11 @@ def fused_lora_linear_backward(ctx, grad_out: torch.Tensor, lora_arg_offset: int
             dwb_i = _scaled_mm_2d(g_slice.t(), saved[ha_idx], scaling)
             lora_grads[2 * idx + 1] = dwb_i if dwb_i.dtype == wb_dtype else dwb_i.to(wb_dtype)
 
-    dx_base = _base_backward_dx_2d(grad_2d, base_w, ctx.bwd_mode, amax=amax) if need_dx else None
+    dx_base = (
+        _base_backward_dx_2d(grad_2d, base_w, ctx.bwd_mode, amax=amax, prequant_nvfp4=prequant_nvfp4)
+        if need_dx
+        else None
+    )
     if dx_base is not None and dx_items:
         dx_dhas, dx_was, dx_seeds, dx_scalings = zip(*dx_items, strict=True)
         if ctx.use_triton and (ctx.dropout_p > 0.0 or len(dx_dhas) > 1):

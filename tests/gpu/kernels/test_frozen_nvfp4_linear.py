@@ -39,7 +39,6 @@ _BF16_GEMM_REL_TOL = 0.16
 _RECONSTRUCTED_GRAD_REL_TOL = 0.025
 _KERNEL_FUNCTIONS = (
     nvfp4._global_scale_kernel,
-    nvfp4._abs_amax_kernel,
     nvfp4._quantize_nvfp4_kernel,
     nvfp4._quantize_bwd_from_fp8_kernel,
     nvfp4._dequantize_nvfp4_kernel,
@@ -297,12 +296,6 @@ def test_single_pass_quantize_bwd_from_fp8_streaming_and_abs_amax():
             enable_fp_fusion=False,
         )
         assert compiled.n_spills == 0, f"quantize_bwd_from_fp8 (hadamard={hadamard}) spills={compiled.n_spills}"
-    x_probe = torch.zeros((128, 128), device="cuda", dtype=torch.bfloat16)
-    bits_probe = torch.zeros((), device="cuda", dtype=torch.int32)
-    compiled_amax = nvfp4._abs_amax_kernel[(2,)](
-        x_probe, bits_probe, 128, 128, 128, 1, 128 * 128, BLOCK=nvfp4._AMAX_BLOCK, IS_CONTIGUOUS=True, num_warps=8
-    )
-    assert compiled_amax.n_spills == 0, f"abs_amax spills={compiled_amax.n_spills}"
 
 
 def _fused_lora_result(x, frozen, wa, wb, cot, dropout_p, source):

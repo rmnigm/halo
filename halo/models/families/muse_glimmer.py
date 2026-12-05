@@ -18,9 +18,11 @@ from transformers.models.muse_glimmer import modeling_muse_glimmer
 from halo.env import (
     frozen_fp8_base_mode,
     frozen_fp8_bwd_nvfp4_streaming_enabled,
+    frozen_nvfp4_hadamard_enabled,
     muse_glimmer_fp8_saved_gate_up_enabled,
     muse_glimmer_fused_attn_enabled,
     muse_glimmer_fused_fp8_act_enabled,
+    muse_glimmer_fused_glu_nvfp4_enabled,
     muse_glimmer_fused_mlp_enabled,
     muse_glimmer_fused_norms_enabled,
 )
@@ -48,6 +50,12 @@ from halo.kernels.muse_glimmer import (
     sigmoid_mul_with_fp8,
     supports_fp8_saved_gate_up,
     warm_muse_glimmer_kernels,
+)
+from halo.kernels.muse_glimmer_glu_nvfp4 import (
+    GLU_NVFP4_BN,
+    packed_silu_mul_with_fp8_and_nvfp4_bwd,
+    packed_silu_mul_with_fp8_saved_and_nvfp4_bwd,
+    warm_muse_glimmer_glu_nvfp4_kernels,
 )
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.kernel_warmups import register_kernel_warmup
@@ -193,6 +201,36 @@ def _patch_rms_norm() -> bool:
     return _install_patch(cls, forward)
 
 
+def _uses_nvfp4_bwd_cache_or_streaming(cache: object) -> bool:
+    if not (isinstance(cache, FrozenQuantizedPackedBase) and isinstance(cache.weight, FrozenFP8Weight)):
+        return False
+    w = cache.weight
+    if w.w_nvfp4_bwd_cache is not None:
+        return True
+    return (
+        cache.mode == "fp8_bwd"
+        and w.w_col_cache is None
+        and w.uses_nvfp4_bwd_cache
+        and frozen_fp8_bwd_nvfp4_streaming_enabled()
+    )
+
+
+def _resolve_glu_nvfp4_weight(owner: nn.Module, width: int) -> FrozenFP8Weight | None:
+    if not muse_glimmer_fused_glu_nvfp4_enabled() or width <= 0 or width % GLU_NVFP4_BN != 0:
+        return None
+    cache = getattr(owner, _PACKED_MLP_ATTR, None)
+    if not (
+        isinstance(cache, FrozenQuantizedPackedBase)
+        and isinstance(cache.weight, FrozenFP8Weight)
+        and cache.mode == "fp8_bwd"
+        and _uses_nvfp4_bwd_cache_or_streaming(cache)
+    ):
+        return None
+    w = cache.weight
+    hadamard = w.w_nvfp4_bwd_cache[3] if w.w_nvfp4_bwd_cache is not None else frozen_nvfp4_hadamard_enabled()
+    return None if hadamard else w
+
+
 def _patch_mlp() -> bool:
     cls = _resolve_mlp_class()
     if getattr(cls.forward, _PATCHED_ATTR, False):
@@ -215,16 +253,33 @@ def _patch_mlp() -> bool:
             )
             down_fp8 = None
             if gate_up is not None:
+                width = gate_up.shape[-1] // 2
                 down_info = (
-                    _resolve_fp8_consumer(
-                        self, _PACKED_DOWN_ATTR, (self.down_proj,), gate_up[..., : gate_up.shape[-1] // 2]
-                    )
+                    _resolve_fp8_consumer(self, _PACKED_DOWN_ATTR, (self.down_proj,), gate_up[..., :width])
                     if fused_glu_enabled()
                     else None
                 )
                 down_x_source = (X_SRC_PACKED_SILU_MUL, gate_up) if fused_glu_enabled() else None
-                if down_info is not None:
-                    if muse_glimmer_fp8_saved_gate_up_enabled() and supports_fp8_saved_gate_up(gate_up):
+                glu_nvfp4_weight = _resolve_glu_nvfp4_weight(self, width) if fused_glu_enabled() else None
+                save_fp8_gu = (
+                    down_info is not None
+                    and muse_glimmer_fp8_saved_gate_up_enabled()
+                    and supports_fp8_saved_gate_up(gate_up)
+                )
+                if glu_nvfp4_weight is not None and save_fp8_gu:
+                    mlp_hidden, x_fp8, scale_x, gu_fp8, gu_scale = packed_silu_mul_with_fp8_saved_and_nvfp4_bwd(
+                        gate_up, glu_nvfp4_weight
+                    )
+                    down_x_source = (X_SRC_PACKED_SILU_MUL_FP8, gu_fp8, gu_scale)
+                    down_fp8 = (x_fp8, scale_x)
+                    del gate_up
+                elif glu_nvfp4_weight is not None:
+                    mlp_hidden, x_fp8, scale_x = packed_silu_mul_with_fp8_and_nvfp4_bwd(
+                        gate_up, glu_nvfp4_weight, emit_fp8=down_info is not None
+                    )
+                    down_fp8 = (x_fp8, scale_x) if x_fp8 is not None and scale_x is not None else None
+                elif down_info is not None:
+                    if save_fp8_gu:
                         mlp_hidden, x_fp8, scale_x, gu_fp8, gu_scale = packed_silu_mul_with_fp8_saved(gate_up)
                         down_x_source = (X_SRC_PACKED_SILU_MUL_FP8, gu_fp8, gu_scale)
                         del gate_up
@@ -426,20 +481,6 @@ def _call_with_x_source(module: nn.Module, x_source: tuple | None, *args, prequa
         module.__dict__.pop(_PENDING_FP8_ATTR, None)
 
 
-def _uses_nvfp4_bwd_cache_or_streaming(cache: object) -> bool:
-    if not (isinstance(cache, FrozenQuantizedPackedBase) and isinstance(cache.weight, FrozenFP8Weight)):
-        return False
-    w = cache.weight
-    if w.w_nvfp4_bwd_cache is not None:
-        return True
-    return (
-        cache.mode == "fp8_bwd"
-        and w.w_col_cache is None
-        and w.uses_nvfp4_bwd_cache
-        and frozen_fp8_bwd_nvfp4_streaming_enabled()
-    )
-
-
 def run_sandwich_decoder_block(
     layer: torch.nn.Module,
     hidden_states: torch.Tensor,
@@ -591,6 +632,7 @@ def apply_muse_glimmer_patches() -> None:
     patched = [name for name, fn in patchers if fn()]
     for warmup in (
         warm_muse_glimmer_kernels,
+        warm_muse_glimmer_glu_nvfp4_kernels,
         warm_frozen_fp8_kernels,
         warm_frozen_nvfp4_kernels,
         warm_lora_dropout_kernels,

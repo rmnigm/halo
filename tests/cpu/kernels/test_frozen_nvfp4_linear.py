@@ -340,25 +340,6 @@ def test_triton_kernels_compile_for_blackwell_architectures(architecture):
             target=target,
             options={"num_warps": 1},
         )
-    for x_ty in ("*bf16", "*fp16"):
-        for is_contig in (True, False):
-            triton_compile(
-                ASTSource(
-                    nvfp4._abs_amax_kernel,
-                    signature={
-                        "x_ptr": x_ty,
-                        "out_bits_ptr": "*i32",
-                        "m": "i32",
-                        "k": "i32",
-                        "sx0": "i32",
-                        "sx1": "i32",
-                        "n": "i32",
-                    },
-                    constexprs={"BLOCK": nvfp4._AMAX_BLOCK, "IS_CONTIGUOUS": is_contig},
-                ),
-                target=target,
-                options={"num_warps": 8},
-            )
     quant_signature = {
         "x_ptr": "*bf16",
         "global_ptr": "*fp32",

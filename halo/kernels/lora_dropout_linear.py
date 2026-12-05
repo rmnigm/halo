@@ -126,7 +126,9 @@ def _resolve_tile_config(
             return 64, 64, block_r, 4, 1
         if is_dwa:
             stages = (
-                3 if num_branches == 1 and x_transform not in (X_SRC_SIGMOID_MUL, X_SRC_PACKED_SILU_MUL_FP8) else 2
+                1
+                if x_transform == X_SRC_PACKED_SILU_MUL_FP8
+                else (3 if num_branches == 1 and x_transform != X_SRC_SIGMOID_MUL else 2)
             )
             return 64, 32 if num_branches == 3 else 64, block_r, 4, stages
         if num_branches == 2:

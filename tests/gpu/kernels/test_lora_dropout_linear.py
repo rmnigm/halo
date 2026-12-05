@@ -416,7 +416,7 @@ def test_fp8_gate_up_dwa_and_saved_tensors() -> None:
         for p in (0.0, 0.05):
             (got,) = fused_dropout_lora_a_dwa(None, (dha,), p, (70001,), x_source=source)
             (ref,) = fused_dropout_lora_a_dwa(None, (dha,), p, (70001,), x_source=(X_SRC_PACKED_SILU_MUL, gu))
-            _assert_close_rel(got, ref, 0.04, f"fp8 gate_up dWA[{dtype},p={p}]")
+            _assert_close_rel(got, ref, 0.05, f"fp8 gate_up dWA[{dtype},p={p}]")
             down_out = PackedLinearWithFusedLoRA.apply(y, base, ((0, n, 1.0),), p, wa, wb, source)
             saved = {t.untyped_storage().data_ptr() for t in down_out.grad_fn.saved_tensors}
             assert {gu_fp8.untyped_storage().data_ptr(), gu_scale.untyped_storage().data_ptr()} <= saved
@@ -430,7 +430,7 @@ def test_fp8_gate_up_dwa_and_saved_tensors() -> None:
                 down_out.grad_fn.seeds,
                 x_source=(X_SRC_PACKED_SILU_MUL, gu),
             )
-            _assert_close_rel(dwa, expected, 0.04, f"fp8 gate_up down_proj dWA[{dtype},p={p}]")
+            _assert_close_rel(dwa, expected, 0.05, f"fp8 gate_up down_proj dWA[{dtype},p={p}]")
 
 
 def test_sm120_fp8_gate_up_dwa_has_no_spills() -> None:

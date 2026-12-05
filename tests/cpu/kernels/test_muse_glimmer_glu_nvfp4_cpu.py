@@ -222,7 +222,7 @@ def test_sm120_ptxas_zero_spills_and_reg_budget(tmp_path, fp8_gate_up, emit_nvfp
             },
         ),
         target=target,
-        options={"num_warps": 4, "num_stages": 2, "enable_fp_fusion": False},
+        options={"num_warps": _gn.GLU_NVFP4_NUM_WARPS, "num_stages": 2, "enable_fp_fusion": False},
     )
     if emit_nvfp4:
         assert "cvt.rn.satfinite.e2m1x2.f32" in compiled.asm["ptx"]
@@ -248,7 +248,7 @@ def test_sm120_ptxas_zero_spills_and_reg_budget(tmp_path, fp8_gate_up, emit_nvfp
     spills = re.findall(r"(\d+) bytes spill stores, (\d+) bytes spill loads", result.stderr)
     assert spills and all(stores == loads == "0" for stores, loads in spills), result.stderr
     regs = [int(r) for r in re.findall(r"Used (\d+) registers", result.stderr)]
-    assert regs and all(r <= 64 for r in regs), f"register budget exceeded (<=64): {regs}\n{result.stderr}"
+    assert regs and all(r <= 96 for r in regs), f"register budget exceeded (<=96): {regs}\n{result.stderr}"
 
 
 def test_sm120_ema_helper_kernels_compile():

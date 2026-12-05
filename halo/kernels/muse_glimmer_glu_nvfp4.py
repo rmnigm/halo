@@ -38,8 +38,9 @@ from halo.kernels.muse_glimmer import packed_silu_mul_with_fp8
 
 GLU_NVFP4_BM = 32
 GLU_NVFP4_BN = 64
-# 2688 / 8 = 336 leaves 8x dynamic-range headroom above the EMA amax before E4M3 block scales clamp at 448.
-_EMA_GLOBAL_SCALE_DIVISOR = 336.0
+GLU_NVFP4_NUM_WARPS = 8
+# 2688 / 4 = 672 leaves 4x dynamic-range headroom above the EMA amax before E4M3 block scales clamp at 448.
+_EMA_GLOBAL_SCALE_DIVISOR = 672.0
 _EMA_ZERO_FALLBACK_SCALE = 1.0 / _EMA_GLOBAL_SCALE_DIVISOR
 _EMA_DECAY = 0.5
 _SUPPORTED_DTYPES = (torch.bfloat16, torch.float16)
@@ -74,7 +75,7 @@ def _global_scale_from_ema_kernel(
     out_ptr,
     FLOOR: tl.constexpr,
     ZERO_FALLBACK: tl.constexpr,
-    DIVISOR: tl.constexpr = 336.0,
+    DIVISOR: tl.constexpr = 672.0,
 ):
     ema = tl.load(ema_ptr)
     scaled = tl.maximum(nvfp4_div_rn(ema, DIVISOR), FLOOR, propagate_nan=tl.PropagateNan.ALL)
@@ -262,7 +263,7 @@ def packed_silu_mul_bwd_nvfp4(
             BN=GLU_NVFP4_BN,
             EMIT_NVFP4=False,
             FP8_GATE_UP=is_fp8_gu,
-            num_warps=4,
+            num_warps=GLU_NVFP4_NUM_WARPS,
             num_stages=2,
             enable_fp_fusion=False,
         )
@@ -304,7 +305,7 @@ def packed_silu_mul_bwd_nvfp4(
         BN=GLU_NVFP4_BN,
         EMIT_NVFP4=True,
         FP8_GATE_UP=is_fp8_gu,
-        num_warps=4,
+        num_warps=GLU_NVFP4_NUM_WARPS,
         num_stages=2,
         enable_fp_fusion=False,
     )

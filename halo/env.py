@@ -247,6 +247,11 @@ def muse_glimmer_fused_bwd_amax_enabled() -> bool:
     return env_flag("HALO_MUSE_GLIMMER_FUSED_BWD_AMAX", True)
 
 
+def muse_glimmer_fused_glu_nvfp4_enabled() -> bool:
+    """Whether Muse Glimmer's packed SiLU backward fuses NVFP4 gradient quantization for frozen FP8 gate/up bases."""
+    return env_flag("HALO_MUSE_GLIMMER_FUSED_GLU_NVFP4", True)
+
+
 def frozen_fp8_base_mode() -> FrozenFP8BaseMode:
     """Row-wise FP8 E4M3 mode for frozen packed/standalone LoRA base weights (``off``, ``bf16_bwd``, ``fp8_bwd``);
     invalid values warn once and fall back to ``fp8_bwd``."""

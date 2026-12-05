@@ -2,23 +2,33 @@
 
 from __future__ import annotations
 
+import re
+import subprocess
+
 import pytest
 import torch
 import torch.nn.functional as F
+import triton
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
 from triton.compiler import compile as triton_compile
 
 from halo.env import env_pinned, frozen_nvfp4_hadamard_enabled
+from halo.kernels import frozen_lora_linear as fl
 from halo.kernels import frozen_nvfp4_linear as nvfp4
 from halo.kernels.frozen_lora_linear import (
+    FrozenFP8Weight,
     FrozenNVFP4LinearWithFusedLoRA,
     FrozenNVFP4LinearWithLoRA,
+    fp8_rowwise_backward_dx,
     quantize_rowwise_fp8,
 )
 from halo.kernels.frozen_nvfp4_linear import (
     FrozenNVFP4Weight,
     dequantize_nvfp4,
+    nvfp4_bwd_global_scale_from_fp8_scale,
+    nvfp4_mm,
+    nvfp4_mm_prequant,
     nvfp4_quantized_nbytes,
     quantize_bwd_from_fp8,
     quantize_nvfp4_swizzled,
@@ -320,7 +330,7 @@ def test_underflowed_block_scale_produces_zero_codes():
 @pytest.mark.parametrize("architecture", [100, 103, 120])
 def test_triton_kernels_compile_for_blackwell_architectures(architecture):
     target = GPUTarget("cuda", architecture, 32)
-    for divisor in (2688.0, 672.0):
+    for divisor in (2688.0, 672.0, 6.0, 1.5):
         triton_compile(
             ASTSource(
                 nvfp4._global_scale_kernel,
@@ -330,12 +340,39 @@ def test_triton_kernels_compile_for_blackwell_architectures(architecture):
             target=target,
             options={"num_warps": 1},
         )
+    for x_ty in ("*bf16", "*fp16"):
+        for is_contig in (True, False):
+            triton_compile(
+                ASTSource(
+                    nvfp4._abs_amax_kernel,
+                    signature={
+                        "x_ptr": x_ty,
+                        "out_bits_ptr": "*i32",
+                        "m": "i32",
+                        "k": "i32",
+                        "sx0": "i32",
+                        "sx1": "i32",
+                        "n": "i32",
+                    },
+                    constexprs={"BLOCK": nvfp4._AMAX_BLOCK, "IS_CONTIGUOUS": is_contig},
+                ),
+                target=target,
+                options={"num_warps": 8},
+            )
     quant_signature = {
         "x_ptr": "*bf16",
         "global_ptr": "*fp32",
         "q_ptr": "*u8",
         "scale_ptr": "*fp8e4nv",
         **{key: "i32" for key in ("m", "k", "sx0", "sx1", "sq", "k_tiles", "row_offset", "block_offset")},
+    }
+    bwd_fp8_signature = {
+        "w_ptr": "*fp8e4nv",
+        "w_scale_ptr": "*fp32",
+        "global_ptr": "*fp32",
+        "q_ptr": "*u8",
+        "scale_ptr": "*fp8e4nv",
+        **{key: "i32" for key in ("n", "k", "sw0", "sq", "k_tiles")},
     }
     dequant_signature = {
         "q_ptr": "*u8",
@@ -358,6 +395,17 @@ def test_triton_kernels_compile_for_blackwell_architectures(architecture):
         )
         assert "cvt.rn.satfinite.e2m1x2.f32" in quant.asm["ptx"]
         assert "div.rn.f32" in quant.asm["ptx"]
+        bwd_fp8 = triton_compile(
+            ASTSource(
+                nvfp4._quantize_bwd_from_fp8_kernel,
+                signature=bwd_fp8_signature,
+                constexprs={"BK": nvfp4._BWD_FP8_BK, "BN": nvfp4._BWD_FP8_BN, "USE_HADAMARD": use_hadamard},
+            ),
+            target=target,
+            options={"num_warps": 4, "enable_fp_fusion": False},
+        )
+        assert "cvt.rn.satfinite.e2m1x2.f32" in bwd_fp8.asm["ptx"]
+        assert "div.rn.f32" in bwd_fp8.asm["ptx"]
         triton_compile(
             ASTSource(
                 nvfp4._dequantize_nvfp4_kernel,
@@ -367,6 +415,45 @@ def test_triton_kernels_compile_for_blackwell_architectures(architecture):
             target=target,
             options={"num_warps": 4, "enable_fp_fusion": False},
         )
+
+
+@pytest.mark.parametrize("use_hadamard", [False, True], ids=["std", "hadamard"])
+def test_sm120_quantize_bwd_from_fp8_zero_spills(tmp_path, use_hadamard):
+    target = GPUTarget("cuda", 120, 32)
+    compiled = triton_compile(
+        ASTSource(
+            nvfp4._quantize_bwd_from_fp8_kernel,
+            signature={
+                "w_ptr": "*fp8e4nv",
+                "w_scale_ptr": "*fp32",
+                "global_ptr": "*fp32",
+                "q_ptr": "*u8",
+                "scale_ptr": "*fp8e4nv",
+                **{key: "i32" for key in ("n", "k", "sw0", "sq", "k_tiles")},
+            },
+            constexprs={"BK": nvfp4._BWD_FP8_BK, "BN": nvfp4._BWD_FP8_BN, "USE_HADAMARD": use_hadamard},
+        ),
+        target=target,
+        options={"num_warps": 4, "enable_fp_fusion": False},
+    )
+    ptx_path = tmp_path / "bwd_fp8.ptx"
+    ptx_path.write_text(compiled.asm["ptx"])
+    result = subprocess.run(
+        [
+            triton.knobs.nvidia.ptxas.path,
+            "-v",
+            "--regAllocOptLevel=2",
+            "--gpu-name=sm_120a",
+            str(ptx_path),
+            "-o",
+            str(tmp_path / "bwd_fp8.cubin"),
+        ],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    spills = re.findall(r"(\d+) bytes spill stores, (\d+) bytes spill loads", result.stderr)
+    assert spills and all(stores == loads == "0" for stores, loads in spills), result.stderr
 
 
 def test_wht16_hadamard_quantization_dequantization_and_gemm_parity():
@@ -406,6 +493,45 @@ def test_quantize_bwd_from_fp8_matches_dequant_transpose(n_rows, hadamard):
     assert torch.equal(sb.view(torch.uint8), rs.view(torch.uint8))
     assert torch.equal(gb, rg)
     assert sum(t.numel() * t.element_size() for t in (qb, sb, gb)) == nvfp4_quantized_nbytes(128, n_rows)
+
+
+def test_bwd_global_scale_streaming_and_prequant_mm(monkeypatch):
+    gen = torch.Generator().manual_seed(173)
+    w = torch.randn(256, 128, generator=gen, dtype=torch.bfloat16) * 0.25
+    dy = torch.randn(19, 256, generator=gen, dtype=torch.bfloat16)
+    fw = FrozenFP8Weight.from_tensor(w)
+    assert fw.nvfp4_bwd_global_scale is not None
+    torch.testing.assert_close(
+        fw.nvfp4_bwd_global_scale,
+        nvfp4_bwd_global_scale_from_fp8_scale(fw.w_scale, hadamard=False),
+        rtol=0,
+        atol=0,
+    )
+    torch.testing.assert_close(
+        nvfp4_bwd_global_scale_from_fp8_scale(fw.w_scale, hadamard=True),
+        fw.nvfp4_bwd_global_scale * 4.0,
+        rtol=1e-6,
+        atol=0,
+    )
+
+    qb, sb, gb = quantize_bwd_from_fp8(fw.w_fp8, fw.w_scale, hadamard=False, global_scale=fw.nvfp4_bwd_global_scale)
+    assert torch.equal(gb, fw.nvfp4_bwd_global_scale)
+    q_dy, s_dy, g_dy = quantize_nvfp4_swizzled(dy, amax=dy.abs().amax().float())
+    dx_pre = nvfp4_mm_prequant(q_dy, s_dy, g_dy, qb, sb, gb, dy.dtype)
+    dx_mm = nvfp4_mm(dy, qb, sb, gb, amax=dy.abs().amax().float())
+    assert torch.equal(dx_pre, dx_mm)
+    assert fro_rel_err(dx_pre, dy @ w) < _GEMM_REL_TOL
+
+    monkeypatch.setattr(fl, "supports_frozen_nvfp4_device", lambda _d: True)
+    with env_pinned("HALO_FROZEN_FP8_BWD_NVFP4", "1"), env_pinned("HALO_FROZEN_FP8_BWD_NVFP4_STREAMING", "1"):
+        assert fw.w_nvfp4_bwd_cache is None and fw.w_col_cache is None
+        dx_stream = fp8_rowwise_backward_dx(dy, fw, "fp8_bwd")
+        assert fw.w_nvfp4_bwd_cache is None and fw.w_col_cache is None
+        assert torch.equal(dx_stream, dx_pre)
+    with env_pinned("HALO_FROZEN_FP8_BWD_NVFP4", "1"), env_pinned("HALO_FROZEN_FP8_BWD_NVFP4_STREAMING", "0"):
+        dx_fp8 = fp8_rowwise_backward_dx(dy, fw, "fp8_bwd")
+        assert not torch.equal(dx_fp8, dx_pre)
+        assert fro_rel_err(dx_fp8, dy @ w) < 0.05
 
 
 if __name__ == "__main__":

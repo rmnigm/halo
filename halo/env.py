@@ -242,6 +242,11 @@ def muse_glimmer_fused_fp8_act_enabled() -> bool:
     return env_flag("HALO_MUSE_GLIMMER_FUSED_FP8_ACT", True)
 
 
+def muse_glimmer_fused_bwd_amax_enabled() -> bool:
+    """Whether Muse Glimmer sandwich backwards emit the projection gradient's absolute maximum."""
+    return env_flag("HALO_MUSE_GLIMMER_FUSED_BWD_AMAX", True)
+
+
 def frozen_fp8_base_mode() -> FrozenFP8BaseMode:
     """Row-wise FP8 E4M3 mode for frozen packed/standalone LoRA base weights (``off``, ``bf16_bwd``, ``fp8_bwd``);
     invalid values warn once and fall back to ``fp8_bwd``."""
@@ -277,3 +282,9 @@ def frozen_fp8_bwd_nvfp4_enabled() -> bool:
     """Cache NVFP4 backward weights for ``FrozenFP8Weight`` (``fp8_bwd`` mode) on Blackwell SM100+; ignored on
     unsupported devices."""
     return env_flag("HALO_FROZEN_FP8_BWD_NVFP4", default=True)
+
+
+def frozen_fp8_bwd_nvfp4_streaming_enabled() -> bool:
+    """Quantize uncached ``FrozenFP8Weight`` backward weights to NVFP4 on the fly in ``fp8_bwd`` mode on Blackwell
+    SM100+ with zero extra static memory."""
+    return env_flag("HALO_FROZEN_FP8_BWD_NVFP4_STREAMING", default=True)

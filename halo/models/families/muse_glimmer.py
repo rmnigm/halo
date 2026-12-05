@@ -17,6 +17,7 @@ from transformers.models.muse_glimmer import modeling_muse_glimmer
 
 from halo.env import (
     frozen_fp8_base_mode,
+    frozen_fp8_bwd_nvfp4_streaming_enabled,
     muse_glimmer_fused_attn_enabled,
     muse_glimmer_fused_fp8_act_enabled,
     muse_glimmer_fused_mlp_enabled,
@@ -416,6 +417,20 @@ def _call_with_x_source(module: nn.Module, x_source: tuple | None, *args, prequa
         module.__dict__.pop(_PENDING_FP8_ATTR, None)
 
 
+def _uses_nvfp4_bwd_cache_or_streaming(cache: object) -> bool:
+    if not (isinstance(cache, FrozenQuantizedPackedBase) and isinstance(cache.weight, FrozenFP8Weight)):
+        return False
+    w = cache.weight
+    if w.w_nvfp4_bwd_cache is not None:
+        return True
+    return (
+        cache.mode == "fp8_bwd"
+        and w.w_col_cache is None
+        and w.uses_nvfp4_bwd_cache
+        and frozen_fp8_bwd_nvfp4_streaming_enabled()
+    )
+
+
 def run_sandwich_decoder_block(
     layer: torch.nn.Module,
     hidden_states: torch.Tensor,
@@ -454,6 +469,7 @@ def run_sandwich_decoder_block(
     attn_out, _ = _call_with_x_source(
         layer.self_attn, qkvg_x_source, hidden_states=hidden_states, prequant_fp8=qkvg_fp8, **attn_kwargs
     )
+    attn_amax = _uses_nvfp4_bwd_cache_or_streaming(getattr(layer.self_attn, _PACKED_OUT_ATTR, None))
     post_attn = getattr(layer, post_attn_norm_attr)
     pre_mlp = getattr(layer, pre_mlp_norm_attr)
     post_mlp = getattr(layer, post_mlp_norm_attr)
@@ -477,20 +493,25 @@ def run_sandwich_decoder_block(
         _norm_epsilon(pre_mlp),
     )
     if mlp_fp8_info is not None:
-        h_mid, mlp_in, rstd_pre, x_fp8, scale_x = fused_post_norm_add_pre_norm_with_fp8(*norm_args)
+        h_mid, mlp_in, rstd_pre, x_fp8, scale_x = fused_post_norm_add_pre_norm_with_fp8(
+            *norm_args, emit_grad_amax=attn_amax
+        )
         mlp_fp8 = (x_fp8, scale_x)
     else:
-        h_mid, mlp_in, rstd_pre = _fused_post_norm_add_pre_norm_with_rstd(*norm_args)
+        h_mid, mlp_in, rstd_pre = _fused_post_norm_add_pre_norm_with_rstd(*norm_args, emit_grad_amax=attn_amax)
     mlp_src = (
         (X_SRC_CENTERED_RMSNORM, h_mid, pre_mlp.weight, rstd_pre)
         if rstd_pre is not None and _can_accept_x_source(layer.mlp)
         else None
     )
+    mlp_out = _call_with_x_source(layer.mlp, mlp_src, mlp_in, prequant_fp8=mlp_fp8)
+    down_amax = _uses_nvfp4_bwd_cache_or_streaming(getattr(mlp, _PACKED_DOWN_ATTR, None))
     return fused_post_norm_add(
-        _call_with_x_source(layer.mlp, mlp_src, mlp_in, prequant_fp8=mlp_fp8),
+        mlp_out,
         h_mid,
         post_mlp.weight,
         _norm_epsilon(post_mlp),
+        emit_grad_amax=down_amax,
     )
 
 

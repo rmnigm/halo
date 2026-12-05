@@ -127,16 +127,21 @@ def test_release_shapes_accuracy_and_lora_grads() -> None:
             or_ = PackedLinearWithLoRA.apply(xr, w, tuple(specs), *pr)
             or_.backward(cot)
             fp8_w = FrozenFP8Weight.from_tensor(w)
-            for mode in ("bf16_bwd", "fp8_bwd"):
-                xf = xb.clone().requires_grad_(True)
-                waf = [t.clone().requires_grad_(True) for t in was]
-                wbf = [t.clone().requires_grad_(True) for t in wbs]
-                pf = [v for wa, wb in zip(waf, wbf, strict=True) for v in (torch.nn.functional.linear(xf, wa), wb)]
-                of = FrozenFP8LinearWithLoRA.apply(xf, fp8_w, mode, tuple(specs), *pf)
-                of.backward(cot)
-                assert fro_rel_err(of, or_) < 0.04 and fro_rel_err(xf.grad, xr.grad) < 0.05
-                assert max(fro_rel_err(a.grad, r.grad) for a, r in zip(waf, war, strict=True)) < 1e-4
-                assert max(fro_rel_err(b.grad, r.grad) for b, r in zip(wbf, wbr, strict=True)) < 1e-4
+            for mode, streaming, dx_tol in (
+                ("bf16_bwd", "0", 0.05),
+                ("fp8_bwd", "0", 0.05),
+                ("fp8_bwd", "1", 0.16),
+            ):
+                with env_pinned("HALO_FROZEN_FP8_BWD_NVFP4_STREAMING", streaming):
+                    xf = xb.clone().requires_grad_(True)
+                    waf = [t.clone().requires_grad_(True) for t in was]
+                    wbf = [t.clone().requires_grad_(True) for t in wbs]
+                    pf = [v for wa, wb in zip(waf, wbf, strict=True) for v in (torch.nn.functional.linear(xf, wa), wb)]
+                    of = FrozenFP8LinearWithLoRA.apply(xf, fp8_w, mode, tuple(specs), *pf)
+                    of.backward(cot)
+                    assert fro_rel_err(of, or_) < 0.04 and fro_rel_err(xf.grad, xr.grad) < dx_tol
+                    assert max(fro_rel_err(a.grad, r.grad) for a, r in zip(waf, war, strict=True)) < 1e-4
+                    assert max(fro_rel_err(b.grad, r.grad) for b, r in zip(wbf, wbr, strict=True)) < 1e-4
 
 
 def test_packed_peft_vram_savings_and_warmup() -> None:

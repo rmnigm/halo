@@ -11,11 +11,18 @@ from torch.autograd.function import once_differentiable
 from halo.env import (
     frozen_fp8_base_mode,
     muse_glimmer_fused_attn_enabled,
+    muse_glimmer_fused_bwd_amax_enabled,
     muse_glimmer_fused_fp8_act_enabled,
     muse_glimmer_fused_mlp_enabled,
     muse_glimmer_fused_norms_enabled,
 )
-from halo.kernels.frozen_lora_linear import quantize_fp8_row_values, quantize_rowwise_fp8
+from halo.kernels.frozen_lora_linear import (
+    max_nan_combine,
+    pop_precomputed_grad_amax,
+    quantize_fp8_row_values,
+    quantize_rowwise_fp8,
+    register_precomputed_grad_amax,
+)
 from halo.kernels.fused_glu import GluCombine
 
 try:
@@ -156,6 +163,12 @@ def _centered_rms_norm_fwd_kernel(
         tl.store(scale_ptr + row, scale)
 
 
+@_triton_jit
+def _store_grad_amax(amax_ptr, local_amax):
+    bits = tl.where(local_amax != local_amax, 0x7FC00000, local_amax.to(tl.int32, bitcast=True))
+    tl.atomic_max(amax_ptr, bits, sem="relaxed")
+
+
 @_triton_jit(do_not_specialize=["n_rows", "num_groups"])
 def _centered_rms_norm_bwd_kernel(
     dy_ptr,
@@ -172,6 +185,8 @@ def _centered_rms_norm_bwd_kernel(
     BLOCK_N: tl.constexpr,
     COMPUTE_DX: tl.constexpr,
     COMPUTE_DW: tl.constexpr,
+    amax_u32_ptr=None,
+    EMIT_DX_AMAX: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
     cols = tl.arange(0, BLOCK_N)
@@ -179,6 +194,7 @@ def _centered_rms_norm_bwd_kernel(
     one_plus_w = 1.0 + tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
     dx_dtype = dx_ptr.dtype.element_ty
     dw_acc = tl.zeros((BLOCK_N,), dtype=tl.float32) if COMPUTE_DW else 0.0
+    local_amax = 0.0
     for row_i in range(pid, n_rows, num_groups):
         row = tl.cast(row_i, tl.int64)
         dy = tl.load(dy_ptr + row * stride_dy + cols, mask=mask, other=0.0).to(tl.float32)
@@ -189,9 +205,17 @@ def _centered_rms_norm_bwd_kernel(
             dw_acc += dy * x_hat
         if COMPUTE_DX:
             dx = _rms_dx(dy, x_hat, one_plus_w, rstd, n_cols)
-            tl.store(dx_ptr + row * n_cols + cols, dx.to(dx_dtype), mask=mask)
+            dx_rounded = dx.to(dx_dtype)
+            tl.store(dx_ptr + row * n_cols + cols, dx_rounded, mask=mask)
+            if EMIT_DX_AMAX:
+                row_amax = tl.reduce(
+                    tl.abs(tl.where(mask, dx_rounded.to(tl.float32), 0.0)), axis=0, combine_fn=max_nan_combine
+                )
+                local_amax = tl.maximum(local_amax, row_amax, propagate_nan=tl.PropagateNan.ALL)
     if COMPUTE_DW:
         tl.store(partial_dw_ptr + pid.to(tl.int64) * n_cols + cols, dw_acc, mask=mask)
+    if EMIT_DX_AMAX:
+        _store_grad_amax(amax_u32_ptr, local_amax)
 
 
 class _CenteredRMSNorm(torch.autograd.Function):
@@ -203,6 +227,7 @@ class _CenteredRMSNorm(torch.autograd.Function):
         eps: float,
         residual: torch.Tensor | None = None,
         fp8_out: tuple[torch.Tensor, torch.Tensor] | None = None,
+        emit_grad_amax: bool = False,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         shape, x_2d, w, has_res = x.shape, _as_2d(x), weight.contiguous(), residual is not None
         r_2d = _as_2d(residual) if has_res else x_2d
@@ -225,7 +250,7 @@ class _CenteredRMSNorm(torch.autograd.Function):
             )
         ctx.mark_non_differentiable(rstd)
         ctx.save_for_backward(x_2d, w, rstd)
-        ctx.shape, ctx.res_dtype = shape, residual.dtype if has_res else None
+        ctx.shape, ctx.res_dtype, ctx.emit_grad_amax = shape, residual.dtype if has_res else None, emit_grad_amax
         return y_2d.view(shape), rstd
 
     @staticmethod
@@ -237,30 +262,47 @@ class _CenteredRMSNorm(torch.autograd.Function):
         dr = grad_out.to(ctx.res_dtype) if (ctx.res_dtype is not None and ctx.needs_input_grad[3]) else None
         n_rows, n_cols = x_2d.shape
         if not need_dx and not need_dw:
-            return (None, None, None, dr, None)[: len(ctx.needs_input_grad)]
+            return (None, None, None, dr, None, None)[: len(ctx.needs_input_grad)]
         if n_rows == 0:
+            dx_out = torch.empty_like(x_2d).view(ctx.shape) if need_dx else None
+            if dx_out is not None and ctx.emit_grad_amax and muse_glimmer_fused_bwd_amax_enabled():
+                register_precomputed_grad_amax(dx_out, torch.zeros((), device=x_2d.device, dtype=torch.float32))
             return (
-                (torch.empty_like(x_2d).view(ctx.shape) if need_dx else None),
+                dx_out,
                 (torch.zeros_like(w) if need_dw else None),
                 None,
                 dr,
+                None,
                 None,
             )[: len(ctx.needs_input_grad)]
         dy_2d = _as_2d(grad_out)
         block, num_warps = _norm_launch_config(n_cols)
         dx = torch.empty_like(x_2d, memory_format=torch.contiguous_format) if need_dx else None
+        emit_amax = bool(dx is not None and ctx.emit_grad_amax and muse_glimmer_fused_bwd_amax_enabled())
+        amax_i32 = torch.zeros((), device=x_2d.device, dtype=torch.int32) if emit_amax else None
         num_groups = min(n_rows, _DW_GROUPS) if need_dw else n_rows
         pdw = torch.empty((num_groups, n_cols), device=x_2d.device, dtype=torch.float32) if need_dw else None
         dx_b, dw_b = (dx if dx is not None else x_2d), (pdw if pdw is not None else rstd)
         ptrs, dims = (dy_2d, x_2d, w, rstd, dx_b, dw_b), (n_rows, n_cols, num_groups, dy_2d.stride(0), x_2d.stride(0))
         _centered_rms_norm_bwd_kernel[(num_groups,)](
-            *ptrs, *dims, BLOCK_N=block, COMPUTE_DX=need_dx, COMPUTE_DW=need_dw, num_warps=num_warps
+            *ptrs,
+            *dims,
+            BLOCK_N=block,
+            COMPUTE_DX=need_dx,
+            COMPUTE_DW=need_dw,
+            amax_u32_ptr=amax_i32,
+            EMIT_DX_AMAX=emit_amax,
+            num_warps=num_warps,
         )
+        dx_out = dx.view(ctx.shape) if dx is not None else None
+        if dx_out is not None and amax_i32 is not None:
+            register_precomputed_grad_amax(dx_out, amax_i32.view(torch.float32))
         return (
-            (dx.view(ctx.shape) if dx is not None else None),
+            dx_out,
             (pdw.sum(dim=0).to(w.dtype) if pdw is not None else None),
             None,
             dr,
+            None,
             None,
         )[: len(ctx.needs_input_grad)]
 
@@ -301,13 +343,18 @@ def centered_rms_norm_with_fp8(
 
 
 def fused_post_norm_add(
-    sublayer_out: torch.Tensor, residual: torch.Tensor, w_post: torch.Tensor, eps_post: float
+    sublayer_out: torch.Tensor,
+    residual: torch.Tensor,
+    w_post: torch.Tensor,
+    eps_post: float,
+    *,
+    emit_grad_amax: bool = False,
 ) -> torch.Tensor:
     """Single-pass ``residual + centered_rms_norm(sublayer_out, w_post, eps_post)``."""
     _require_matching(sublayer_out, residual, "sublayer_out", "residual")
     _require_norm_shapes(sublayer_out, w_post, "fused_post_norm_add")
     if _can_run_triton(sublayer_out, residual, w_post) and sublayer_out.shape[-1] <= _MAX_SINGLE_BLOCK:
-        return _CenteredRMSNorm.apply(sublayer_out, w_post, float(eps_post), residual)[0]
+        return _CenteredRMSNorm.apply(sublayer_out, w_post, float(eps_post), residual, None, emit_grad_amax)[0]
     return residual + _centered_rms_norm_eager(sublayer_out, w_post, float(eps_post))
 
 
@@ -387,6 +434,8 @@ def _fused_post_norm_add_pre_norm_bwd_kernel(
     COMPUTE_DR: tl.constexpr,
     NEED_DW_POST: tl.constexpr,
     NEED_DW_PRE: tl.constexpr,
+    amax_u32_ptr=None,
+    EMIT_DS_AMAX: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
     cols = tl.arange(0, BLOCK_N)
@@ -397,6 +446,7 @@ def _fused_post_norm_add_pre_norm_bwd_kernel(
     dr_dtype = dr_ptr.dtype.element_ty
     dw_post_acc = tl.zeros((BLOCK_N,), dtype=tl.float32) if NEED_DW_POST else 0.0
     dw_pre_acc = tl.zeros((BLOCK_N,), dtype=tl.float32) if NEED_DW_PRE else 0.0
+    local_amax = 0.0
 
     for row_i in range(pid, n_rows, num_groups):
         row = tl.cast(row_i, tl.int64)
@@ -418,13 +468,21 @@ def _fused_post_norm_add_pre_norm_bwd_kernel(
                 dw_post_acc += dh_total * s_hat
             if COMPUTE_DS:
                 ds = _rms_dx(dh_total, s_hat, one_plus_w_post, rstd_post, n_cols)
-                tl.store(ds_ptr + row * n_cols + cols, ds.to(ds_dtype), mask=mask)
+                ds_rounded = ds.to(ds_dtype)
+                tl.store(ds_ptr + row * n_cols + cols, ds_rounded, mask=mask)
+                if EMIT_DS_AMAX:
+                    row_amax = tl.reduce(
+                        tl.abs(tl.where(mask, ds_rounded.to(tl.float32), 0.0)), axis=0, combine_fn=max_nan_combine
+                    )
+                    local_amax = tl.maximum(local_amax, row_amax, propagate_nan=tl.PropagateNan.ALL)
 
     pdw_off = pid.to(tl.int64) * n_cols + cols
     if NEED_DW_POST:
         tl.store(partial_dw_post_ptr + pdw_off, dw_post_acc, mask=mask)
     if NEED_DW_PRE:
         tl.store(partial_dw_pre_ptr + pdw_off, dw_pre_acc, mask=mask)
+    if EMIT_DS_AMAX:
+        _store_grad_amax(amax_u32_ptr, local_amax)
 
 
 class _FusedPostNormAddPreNorm(torch.autograd.Function):
@@ -438,6 +496,7 @@ class _FusedPostNormAddPreNorm(torch.autograd.Function):
         w_pre,
         eps_pre: float,
         fp8_out: tuple[torch.Tensor, torch.Tensor] | None = None,
+        emit_grad_amax: bool = False,
     ):
         shape, dev = sublayer_out.shape, sublayer_out.device
         out_dtype = torch.promote_types(sublayer_out.dtype, residual.dtype)
@@ -462,7 +521,7 @@ class _FusedPostNormAddPreNorm(torch.autograd.Function):
             )
         ctx.mark_non_differentiable(rstd_pre)
         ctx.save_for_backward(s_2d, h_2d, wp, wpr, rstd_post, rstd_pre)
-        ctx.shape, ctx.res_dtype = shape, residual.dtype
+        ctx.shape, ctx.res_dtype, ctx.emit_grad_amax = shape, residual.dtype, emit_grad_amax
         return h_2d.view(shape), p_2d.view(shape), rstd_pre
 
     @staticmethod
@@ -474,12 +533,16 @@ class _FusedPostNormAddPreNorm(torch.autograd.Function):
             return (None,) * len(ctx.needs_input_grad)
         n_rows, n_cols = s_2d.shape
         if n_rows == 0:
+            ds_out = torch.empty(ctx.shape, device=s_2d.device, dtype=s_2d.dtype) if need_ds else None
+            if ds_out is not None and ctx.emit_grad_amax and muse_glimmer_fused_bwd_amax_enabled():
+                register_precomputed_grad_amax(ds_out, torch.zeros((), device=s_2d.device, dtype=torch.float32))
             return (
-                torch.empty(ctx.shape, device=s_2d.device, dtype=s_2d.dtype) if need_ds else None,
+                ds_out,
                 torch.empty(ctx.shape, device=s_2d.device, dtype=ctx.res_dtype) if need_dr else None,
                 torch.zeros_like(w_post) if need_dw_post else None,
                 None,
                 torch.zeros_like(w_pre) if need_dw_pre else None,
+                None,
                 None,
                 None,
             )[: len(ctx.needs_input_grad)]
@@ -488,6 +551,8 @@ class _FusedPostNormAddPreNorm(torch.autograd.Function):
         block, num_warps = _norm_launch_config(n_cols)
         ds_2d = torch.empty_like(s_2d, memory_format=torch.contiguous_format) if need_ds else None
         dr_2d = torch.empty((n_rows, n_cols), device=s_2d.device, dtype=ctx.res_dtype) if need_dr else None
+        emit_amax = bool(ds_2d is not None and ctx.emit_grad_amax and muse_glimmer_fused_bwd_amax_enabled())
+        amax_i32 = torch.zeros((), device=s_2d.device, dtype=torch.int32) if emit_amax else None
         num_groups = min(n_rows, _DW_GROUPS) if (need_dw_post or need_dw_pre) else n_rows
         pdw_post = torch.empty((num_groups, n_cols), device=s_2d.device, dtype=torch.float32) if need_dw_post else None
         pdw_pre = torch.empty((num_groups, n_cols), device=s_2d.device, dtype=torch.float32) if need_dw_pre else None
@@ -495,26 +560,41 @@ class _FusedPostNormAddPreNorm(torch.autograd.Function):
         p_b, pr_b = (pdw_post if pdw_post is not None else rstd_post), (pdw_pre if pdw_pre is not None else rstd_pre)
         ptrs = (dh_2d, dp_2d, s_2d, h_2d, w_post, w_pre, rstd_post, rstd_pre, ds_b, dr_b, p_b, pr_b)
         dims = (n_rows, n_cols, num_groups, dh_2d.stride(0), dp_2d.stride(0), s_2d.stride(0))
-        kw = {"COMPUTE_DS": need_ds, "COMPUTE_DR": need_dr, "NEED_DW_POST": need_dw_post, "NEED_DW_PRE": need_dw_pre}
+        kw = {
+            "COMPUTE_DS": need_ds,
+            "COMPUTE_DR": need_dr,
+            "NEED_DW_POST": need_dw_post,
+            "NEED_DW_PRE": need_dw_pre,
+            "amax_u32_ptr": amax_i32,
+            "EMIT_DS_AMAX": emit_amax,
+        }
         _fused_post_norm_add_pre_norm_bwd_kernel[(num_groups,)](*ptrs, *dims, BLOCK_N=block, num_warps=num_warps, **kw)
+        ds_out = ds_2d.view(ctx.shape) if ds_2d is not None else None
+        if ds_out is not None and amax_i32 is not None:
+            register_precomputed_grad_amax(ds_out, amax_i32.view(torch.float32))
         return (
-            ds_2d.view(ctx.shape) if ds_2d is not None else None,
+            ds_out,
             dr_2d.view(ctx.shape) if dr_2d is not None else None,
             pdw_post.sum(dim=0).to(w_post.dtype) if pdw_post is not None else None,
             None,
             pdw_pre.sum(dim=0).to(w_pre.dtype) if pdw_pre is not None else None,
             None,
             None,
+            None,
         )[: len(ctx.needs_input_grad)]
 
 
-def _fused_post_norm_add_pre_norm_with_rstd(sublayer_out, residual, w_post, eps_post: float, w_pre, eps_pre: float):
+def _fused_post_norm_add_pre_norm_with_rstd(
+    sublayer_out, residual, w_post, eps_post: float, w_pre, eps_pre: float, *, emit_grad_amax: bool = False
+):
     """Like :func:`fused_post_norm_add_pre_norm`, also returning the saved ``rstd_pre`` when Triton ran."""
     _require_matching(sublayer_out, residual, "sublayer_out", "residual")
     _require_norm_shapes(sublayer_out, w_post, "fused_post_norm_add_pre_norm (w_post)")
     _require_norm_shapes(sublayer_out, w_pre, "fused_post_norm_add_pre_norm (w_pre)")
     if _can_run_triton(sublayer_out, residual, w_post, w_pre) and sublayer_out.shape[-1] <= _MAX_SINGLE_BLOCK:
-        return _FusedPostNormAddPreNorm.apply(sublayer_out, residual, w_post, float(eps_post), w_pre, float(eps_pre))
+        return _FusedPostNormAddPreNorm.apply(
+            sublayer_out, residual, w_post, float(eps_post), w_pre, float(eps_pre), None, emit_grad_amax
+        )
     h_mid = residual + _centered_rms_norm_eager(sublayer_out, w_post, float(eps_post))
     return h_mid, _centered_rms_norm_eager(h_mid, w_pre, float(eps_pre)), None
 
@@ -526,10 +606,14 @@ def fused_post_norm_add_pre_norm(
     eps_post: float,
     w_pre: torch.Tensor,
     eps_pre: float,
+    *,
+    emit_grad_amax: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Single-pass ``h_mid = residual + centered_rms_norm(sublayer_out, w_post, eps_post)`` and
     ``pre_normed = centered_rms_norm(h_mid, w_pre, eps_pre)``."""
-    return _fused_post_norm_add_pre_norm_with_rstd(sublayer_out, residual, w_post, eps_post, w_pre, eps_pre)[:2]
+    return _fused_post_norm_add_pre_norm_with_rstd(
+        sublayer_out, residual, w_post, eps_post, w_pre, eps_pre, emit_grad_amax=emit_grad_amax
+    )[:2]
 
 
 def fused_post_norm_add_pre_norm_with_fp8(
@@ -539,6 +623,8 @@ def fused_post_norm_add_pre_norm_with_fp8(
     eps_post: float,
     w_pre: torch.Tensor,
     eps_pre: float,
+    *,
+    emit_grad_amax: bool = False,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor | None, torch.Tensor, torch.Tensor]:
     """Return the residual sum, pre-norm, saved rstd, and FP8 of the rounded pre-norm output."""
     _require_matching(sublayer_out, residual, "sublayer_out", "residual")
@@ -547,10 +633,12 @@ def fused_post_norm_add_pre_norm_with_fp8(
     if _can_run_triton(sublayer_out, residual, w_post, w_pre) and 0 < sublayer_out.shape[-1] <= _MAX_SINGLE_BLOCK:
         fp8_out = _empty_rowwise_fp8(sublayer_out)
         h, p, rstd = _FusedPostNormAddPreNorm.apply(
-            sublayer_out, residual, w_post, float(eps_post), w_pre, float(eps_pre), fp8_out
+            sublayer_out, residual, w_post, float(eps_post), w_pre, float(eps_pre), fp8_out, emit_grad_amax
         )
         return h, p, rstd, *fp8_out
-    h, p, rstd = _fused_post_norm_add_pre_norm_with_rstd(sublayer_out, residual, w_post, eps_post, w_pre, eps_pre)
+    h, p, rstd = _fused_post_norm_add_pre_norm_with_rstd(
+        sublayer_out, residual, w_post, eps_post, w_pre, eps_pre, emit_grad_amax=emit_grad_amax
+    )
     return h, p, rstd, *quantize_rowwise_fp8(_as_2d(p.detach()))
 
 
@@ -1180,17 +1268,22 @@ def warm_muse_glimmer_kernels(model: nn.Module) -> None:
                 if warm_fp8 and dt in (torch.bfloat16, torch.float16):
                     y, _, _, _ = centered_rms_norm_with_fp8(x, w_post, rms_eps)
                     torch.autograd.grad(y, (x, w_post) if w_grad else (x,), torch.ones_like(y))
-                h = fused_post_norm_add(x, res, w_post, post_eps)
-                torch.autograd.grad(h, (x, res, w_post) if w_grad else (x, res), torch.ones_like(h))
-                for r_in, r_grad in ((res, True), (res_fr, False)):
-                    h_mid, pre = fused_post_norm_add_pre_norm(x, r_in, w_post, post_eps, w_pre, rms_eps)
-                    targets = (x, *((r_in,) if r_grad else ()), *((w_post, w_pre) if w_grad else ()))
-                    torch.autograd.grad((h_mid, pre), targets, (torch.ones_like(h_mid), torch.ones_like(pre)))
-                    if warm_fp8 and dt in (torch.bfloat16, torch.float16):
-                        h_mid, pre, _, _, _ = fused_post_norm_add_pre_norm_with_fp8(
-                            x, r_in, w_post, post_eps, w_pre, rms_eps
+                for emit_amax in (False, True) if device.type == "cuda" else (False,):
+                    h = fused_post_norm_add(x, res, w_post, post_eps, emit_grad_amax=emit_amax)
+                    grads = torch.autograd.grad(h, (x, res, w_post) if w_grad else (x, res), torch.ones_like(h))
+                    pop_precomputed_grad_amax(grads[0])
+                    for r_in, r_grad in ((res, True), (res_fr, False)):
+                        h_mid, pre = fused_post_norm_add_pre_norm(
+                            x, r_in, w_post, post_eps, w_pre, rms_eps, emit_grad_amax=emit_amax
                         )
-                        torch.autograd.grad((h_mid, pre), targets, (torch.ones_like(h_mid), torch.ones_like(pre)))
+                        targets = (x, *((r_in,) if r_grad else ()), *((w_post, w_pre) if w_grad else ()))
+                        grads = torch.autograd.grad((h_mid, pre), targets, (torch.ones_like(h_mid), torch.ones_like(pre)))
+                        pop_precomputed_grad_amax(grads[0])
+                        if warm_fp8 and not emit_amax and dt in (torch.bfloat16, torch.float16):
+                            h_mid, pre, _, _, _ = fused_post_norm_add_pre_norm_with_fp8(
+                                x, r_in, w_post, post_eps, w_pre, rms_eps
+                            )
+                            torch.autograd.grad((h_mid, pre), targets, (torch.ones_like(h_mid), torch.ones_like(pre)))
 
         if head_dim > 0 and num_q_heads > 0 and num_kv_heads > 0 and muse_glimmer_fused_attn_enabled():
             q, k = _zeros((1, 2, num_q_heads, head_dim), dt), _zeros((1, 2, num_kv_heads, head_dim), dt)

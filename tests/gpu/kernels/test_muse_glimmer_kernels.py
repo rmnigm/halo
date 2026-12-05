@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import copy
 from contextlib import ExitStack, contextmanager
+from functools import partial
 from unittest.mock import patch
 
 import pytest
@@ -16,6 +17,7 @@ from transformers.models.muse_glimmer.configuration_muse_glimmer import MuseGlim
 
 from halo.env import env_pinned, muse_glimmer_sparse_head_enabled
 from halo.kernels import frozen_lora_linear as fl
+from halo.kernels import frozen_nvfp4_linear as nvfp4
 from halo.kernels import muse_glimmer as mk
 from halo.kernels.frozen_lora_linear import FrozenFP8Weight, supports_frozen_fp8_device
 from halo.kernels.fused_glu import GluCombine
@@ -766,6 +768,154 @@ def test_tiny_model_fused_fp8_activation_parity() -> None:
         _assert_bitwise(grad, ref_grads[name])
 
 
+def test_norm_backward_amax_handoff() -> None:
+    gen = torch.Generator(device="cuda").manual_seed(227)
+    for mode in ("post", "sandwich", "fp8"):
+        for train_norm in (False, True):
+            for enabled in (False, True):
+                s, residual = _cr(1, 17, _H, gen=gen, grad=True), _cr(1, 17, _H, gen=gen, grad=True)
+                w_post = _cr(_H, gen=gen, dtype=FP32, scale=0.1, grad=train_norm)
+                w_pre = _cr(_H, gen=gen, dtype=FP32, scale=0.1, grad=train_norm)
+                with env_pinned("HALO_MUSE_GLIMMER_FUSED_BWD_AMAX", "1" if enabled else "0"):
+                    if mode == "post":
+                        outputs = (mk.fused_post_norm_add(s, residual, w_post, _POST_EPS, emit_grad_amax=True),)
+                    elif mode == "sandwich":
+                        outputs = mk.fused_post_norm_add_pre_norm(
+                            s, residual, w_post, _POST_EPS, w_pre, _RMS_EPS, emit_grad_amax=True
+                        )
+                    else:
+                        outputs = mk.fused_post_norm_add_pre_norm_with_fp8(
+                            s, residual, w_post, _POST_EPS, w_pre, _RMS_EPS, emit_grad_amax=True
+                        )[:2]
+                    grads = tuple(torch.randn_like(out) for out in outputs)
+                    ds = torch.autograd.grad(outputs, s, grads)[0]
+                amax = fl.pop_precomputed_grad_amax(ds)
+                if enabled:
+                    _assert_bitwise(amax, ds.abs().amax().float())
+                    assert fl.pop_precomputed_grad_amax(ds) is None
+                else:
+                    assert amax is None
+
+
+def _capture_nvfp4_quantization(records, original, x, **kwargs):
+    result = original(x, **kwargs)
+    records.append((x, kwargs, result))
+    return result
+
+
+def test_norm_backward_amax_reaches_nvfp4_quantization() -> None:
+    if not nvfp4.supports_frozen_nvfp4_device(torch.device("cuda")):
+        return
+    gen = torch.Generator(device="cuda").manual_seed(233)
+    with env_pinned("HALO_FROZEN_FP8_BWD_NVFP4", "1"), env_pinned("HALO_MUSE_GLIMMER_FUSED_BWD_AMAX", "1"):
+        weight = FrozenFP8Weight.from_tensor(_cr(256, 128, gen=gen, scale=0.1))
+        weight.cache_col_major()
+        assert weight.w_nvfp4_bwd_cache is not None
+        x = _cr(1, 17, 128, gen=gen, grad=True)
+        w_a, w_b = _cr(16, 128, gen=gen, grad=True), _cr(256, 16, gen=gen, grad=True)
+        residual, norm_weight = _cr(1, 17, 256, gen=gen), _cr(256, gen=gen, scale=0.1)
+        s = fl.FrozenFP8LinearWithFusedLoRA.apply(x, weight, "fp8_bwd", ((0, 256, 0.37),), 0.0, w_a, w_b)
+        y = mk.fused_post_norm_add(s, residual, norm_weight, _POST_EPS, emit_grad_amax=True)
+        records = []
+        with (
+            patch.object(fl, "fp8_rowwise_backward_dx", wraps=fl.fp8_rowwise_backward_dx) as backward_dx,
+            patch.object(
+                nvfp4,
+                "quantize_nvfp4_swizzled",
+                side_effect=partial(_capture_nvfp4_quantization, records, nvfp4.quantize_nvfp4_swizzled),
+            ),
+        ):
+            y.backward(torch.randn_like(y))
+        assert backward_dx.call_count == 1 and len(records) == 1
+        grad, kwargs, actual = records[0]
+        amax = backward_dx.call_args.kwargs["amax"]
+        assert kwargs["amax"].data_ptr() == amax.data_ptr()
+        _assert_bitwise(amax, grad.abs().amax().float())
+        assert fl.pop_precomputed_grad_amax(grad.view(1, 17, 256)) is None
+        expected = nvfp4.quantize_nvfp4_swizzled(grad, hadamard=kwargs["hadamard"])
+        for value, ref in zip(actual, expected, strict=True):
+            _assert_bitwise(value, ref)
+
+
+def test_norm_backward_amax_special_values() -> None:
+    rows, groups = 19, 3
+    for hidden in (127, _H):
+        for case in ("finite", "zero", "inf", "nan"):
+            x = torch.zeros((rows, hidden), device="cuda", dtype=BF16)
+            dy = torch.full_like(x, 1.003, dtype=FP32)
+            rstd = torch.ones(rows, device="cuda")
+            weight = torch.zeros(hidden, device="cuda")
+            if case == "zero":
+                dy.zero_()
+            elif case == "inf":
+                dy.fill_(1e20)
+                rstd.fill_(1e20)
+            elif case == "nan":
+                dy[-1, -1] = float("nan")
+            block, warps = mk._norm_launch_config(hidden)
+            for sandwich in (False, True):
+                dx = torch.empty_like(x)
+                amax_i32 = torch.zeros((), device="cuda", dtype=torch.int32)
+                partial_dw = torch.empty((groups, hidden), device="cuda")
+                if sandwich:
+                    mk._fused_post_norm_add_pre_norm_bwd_kernel[(groups,)](
+                        dy,
+                        torch.zeros_like(dy),
+                        x,
+                        x,
+                        weight,
+                        weight,
+                        rstd,
+                        torch.ones_like(rstd),
+                        dx,
+                        torch.empty_like(x),
+                        partial_dw,
+                        torch.empty_like(partial_dw),
+                        rows,
+                        hidden,
+                        groups,
+                        hidden,
+                        hidden,
+                        hidden,
+                        BLOCK_N=block,
+                        COMPUTE_DS=True,
+                        COMPUTE_DR=True,
+                        NEED_DW_POST=True,
+                        NEED_DW_PRE=True,
+                        amax_u32_ptr=amax_i32,
+                        EMIT_DS_AMAX=True,
+                        num_warps=warps,
+                    )
+                else:
+                    mk._centered_rms_norm_bwd_kernel[(groups,)](
+                        dy,
+                        x,
+                        weight,
+                        rstd,
+                        dx,
+                        partial_dw,
+                        rows,
+                        hidden,
+                        groups,
+                        hidden,
+                        hidden,
+                        BLOCK_N=block,
+                        COMPUTE_DX=True,
+                        COMPUTE_DW=True,
+                        amax_u32_ptr=amax_i32,
+                        EMIT_DX_AMAX=True,
+                        num_warps=warps,
+                    )
+                expected = dx.abs().amax().float()
+                if case == "nan":
+                    assert torch.isnan(expected) and amax_i32.item() == 0x7FC00000
+                else:
+                    _assert_bitwise(amax_i32.view(FP32), expected)
+                    assert torch.isposinf(expected) if case == "inf" else torch.isfinite(expected)
+                if case == "finite":
+                    assert expected.item() == 1.0
+
+
 @gpu_test_main(exact_world_size=1, prefix="muse_glimmer_kernels", partial_state=False)
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
@@ -793,6 +943,9 @@ def run(ctx) -> dict:
     record_check(checks, "prequant_fp8_validation_and_plain_lora", test_prequant_fp8_validation_and_plain_lora)
     record_check(checks, "packed_silu_fp8_no_spills", test_packed_silu_fp8_register_spills)
     record_check(checks, "tiny_model_fused_fp8_activation", test_tiny_model_fused_fp8_activation_parity)
+    record_check(checks, "norm_backward_amax_handoff", test_norm_backward_amax_handoff)
+    record_check(checks, "norm_backward_amax_nvfp4", test_norm_backward_amax_reaches_nvfp4_quantization)
+    record_check(checks, "norm_backward_amax_special_values", test_norm_backward_amax_special_values)
     return {"checks": checks}
 
 

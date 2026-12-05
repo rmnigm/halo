@@ -20,7 +20,12 @@ from halo.kernels.frozen_lora_linear import (
 from halo.kernels.frozen_nvfp4_linear import (
     FrozenNVFP4Weight,
     dequantize_nvfp4,
+    nvfp4_abs_amax,
+    nvfp4_bwd_global_scale_from_fp8_scale,
+    nvfp4_mm,
+    nvfp4_mm_prequant,
     nvfp4_quantized_nbytes,
+    quantize_bwd_from_fp8,
     quantize_nvfp4_swizzled,
     supports_frozen_nvfp4_device,
     warm_frozen_nvfp4_kernels,
@@ -34,7 +39,9 @@ _BF16_GEMM_REL_TOL = 0.16
 _RECONSTRUCTED_GRAD_REL_TOL = 0.025
 _KERNEL_FUNCTIONS = (
     nvfp4._global_scale_kernel,
+    nvfp4._abs_amax_kernel,
     nvfp4._quantize_nvfp4_kernel,
+    nvfp4._quantize_bwd_from_fp8_kernel,
     nvfp4._dequantize_nvfp4_kernel,
 )
 _BENCH_SHAPES = (
@@ -189,7 +196,113 @@ def test_warmup_covers_runtime_shape_variants():
             weight.forward(torch.ones(m, k, device="cuda", dtype=dtype))
             weight.backward_dx(torch.ones(m, n, device="cuda", dtype=dtype))
             weight.dequantize(1, n - 2)
+            quantize_bwd_from_fp8(
+                torch.zeros((n, k), device="cuda", dtype=torch.float8_e4m3fn),
+                torch.ones((n,), device="cuda", dtype=torch.float32),
+                out_dtype=dtype,
+            )
     assert _compiled_variants() == warmed
+
+
+def test_single_pass_quantize_bwd_from_fp8_streaming_and_abs_amax():
+    gen = torch.Generator(device="cuda").manual_seed(241)
+    # Single-pass abs-amax: contiguous, strided, zeros, extremes, inf, NaN, zero host sync.
+    for dtype in (torch.bfloat16, torch.float16):
+        x = torch.randn(131, 512, device="cuda", generator=gen, dtype=dtype)
+        for view in (x, x[:, ::2]):
+            expected = view.abs().amax().float()
+            nvfp4_abs_amax(view)
+            with cuda_syncs_are_errors():
+                actual = nvfp4_abs_amax(view)
+            assert torch.equal(actual, expected)
+            q_a, s_a, g_a = quantize_nvfp4_swizzled(view)
+            q_b, s_b, g_b = quantize_nvfp4_swizzled(view, amax=expected)
+            assert torch.equal(q_a.view(torch.uint8), q_b.view(torch.uint8))
+            assert torch.equal(s_a.view(torch.uint8), s_b.view(torch.uint8))
+            assert torch.equal(g_a, g_b)
+    for special in (0.0, float("inf"), -float("inf"), float("nan")):
+        t = torch.ones((4, 32), device="cuda", dtype=torch.bfloat16)
+        t[2, 7] = special
+        if special == 0.0:
+            t.zero_()
+        got = nvfp4_abs_amax(t)
+        if special != special:
+            assert torch.isnan(got)
+        else:
+            assert got.item() == abs(special)
+
+    # Single-pass FP8 -> NVFP4 backward across Muse Glimmer & edge shapes, zero rows, and both Hadamard modes.
+    for n, k in ((48, 17), (128, 128), (1280, 128), (8704, 6656), (6656, 19968), (39936, 6656)):
+        w = torch.randn(n, k, device="cuda", generator=gen, dtype=torch.bfloat16) * 0.1
+        if n >= 128:
+            w[0].zero_()
+        fp8 = FrozenFP8Weight.from_tensor(w)
+        for hadamard in (False, True) if n <= 1280 else (False,):
+            gs = nvfp4_bwd_global_scale_from_fp8_scale(fp8.w_scale, hadamard=hadamard)
+            qb, sb, gb = quantize_bwd_from_fp8(fp8.w_fp8, fp8.w_scale, hadamard=hadamard, global_scale=gs)
+            assert torch.equal(gb, gs)
+            if n <= 1280:
+                deq_t = (fp8.w_fp8.float() * fp8.w_scale.reshape(-1, 1)).t()
+                rq, rs, rg = quantize_bwd_from_fp8(
+                    fp8.w_fp8.cpu(), fp8.w_scale.cpu(), hadamard=hadamard, global_scale=gs.cpu()
+                )
+                assert torch.equal(qb.cpu().view(torch.uint8), rq.view(torch.uint8))
+                assert torch.equal(sb.cpu().view(torch.uint8), rs.view(torch.uint8))
+                assert torch.equal(gb.cpu(), rg)
+                assert fro_rel_err(dequantize_nvfp4(qb, sb, gb, hadamard=hadamard), deq_t) < 0.12
+
+    # Streaming uncached NVFP4 backward matches cached NVFP4 backward bit-for-bit with zero host sync.
+    w_s = torch.randn(512, 256, device="cuda", generator=gen, dtype=torch.bfloat16) * 0.15
+    dy_s = torch.randn(129, 512, device="cuda", generator=gen, dtype=torch.bfloat16)
+    with env_pinned("HALO_FROZEN_FP8_BWD_NVFP4", "1"), env_pinned("HALO_FROZEN_FP8_BWD_NVFP4_STREAMING", "1"):
+        fp8_s = FrozenFP8Weight.from_tensor(w_s)
+        assert fp8_s.w_nvfp4_bwd_cache is None and fp8_s.w_col_cache is None
+        dx_stream = fp8_rowwise_backward_dx(dy_s, fp8_s, "fp8_bwd")
+        with cuda_syncs_are_errors():
+            dx_stream_nosync = fp8_rowwise_backward_dx(dy_s, fp8_s, "fp8_bwd")
+        assert torch.equal(dx_stream, dx_stream_nosync)
+        assert fp8_s.w_nvfp4_bwd_cache is None and fp8_s.w_col_cache is None
+        fp8_s.cache_col_major()
+        dx_cached = fp8_rowwise_backward_dx(dy_s, fp8_s, "fp8_bwd")
+        assert torch.equal(dx_stream, dx_cached)
+        assert fro_rel_err(dx_stream, dy_s @ w_s) < _BF16_GEMM_REL_TOL
+        # Verify nvfp4_mm_prequant matches nvfp4_mm directly.
+        w_bwd, scale_bwd, gs_bwd, _ = fp8_s.w_nvfp4_bwd_cache
+        q_dy, s_dy, g_dy = quantize_nvfp4_swizzled(dy_s)
+        assert torch.equal(nvfp4_mm_prequant(q_dy, s_dy, g_dy, w_bwd, scale_bwd, gs_bwd, dy_s.dtype), dx_cached)
+        assert torch.equal(nvfp4_mm(dy_s, w_bwd, scale_bwd, gs_bwd, amax=nvfp4_abs_amax(dy_s)), dx_cached)
+
+    # Verify 0 register spills on live GPU for both new Triton kernels.
+    w_probe = torch.zeros((128, 128), device="cuda", dtype=torch.float8_e4m3fn)
+    s_probe = torch.ones((128,), device="cuda", dtype=torch.float32)
+    g_probe = torch.ones((), device="cuda", dtype=torch.float32)
+    q_probe = torch.empty((128, 64), device="cuda", dtype=torch.uint8)
+    sc_probe = torch.empty((1024,), device="cuda", dtype=torch.float8_e4m3fn)
+    for hadamard in (False, True):
+        compiled = nvfp4._quantize_bwd_from_fp8_kernel[(4, 2)](
+            w_probe,
+            s_probe,
+            g_probe,
+            q_probe,
+            sc_probe,
+            128,
+            128,
+            128,
+            64,
+            2,
+            BK=nvfp4._BWD_FP8_BK,
+            BN=nvfp4._BWD_FP8_BN,
+            USE_HADAMARD=hadamard,
+            num_warps=4,
+            enable_fp_fusion=False,
+        )
+        assert compiled.n_spills == 0, f"quantize_bwd_from_fp8 (hadamard={hadamard}) spills={compiled.n_spills}"
+    x_probe = torch.zeros((128, 128), device="cuda", dtype=torch.bfloat16)
+    bits_probe = torch.zeros((), device="cuda", dtype=torch.int32)
+    compiled_amax = nvfp4._abs_amax_kernel[(2,)](
+        x_probe, bits_probe, 128, 128, 128, 1, 128 * 128, BLOCK=nvfp4._AMAX_BLOCK, IS_CONTIGUOUS=True, num_warps=8
+    )
+    assert compiled_amax.n_spills == 0, f"abs_amax spills={compiled_amax.n_spills}"
 
 
 def _fused_lora_result(x, frozen, wa, wb, cot, dropout_p, source):
@@ -296,6 +409,9 @@ def run(ctx) -> dict:
     record_check(checks, "rescale_extremes", test_output_rescaling_preserves_complementary_and_tiny_scales)
     record_check(checks, "hadamard_and_fp8_bwd_nvfp4", test_hadamard_and_fp8_bwd_nvfp4_parity)
     record_check(checks, "warmup_runtime_shapes", test_warmup_covers_runtime_shape_variants)
+    record_check(
+        checks, "bwd_from_fp8_streaming_and_abs_amax", test_single_pass_quantize_bwd_from_fp8_streaming_and_abs_amax
+    )
     record_check(checks, "fused_dropout_and_x_source", test_fused_dropout_and_activation_pruning)
     metrics = {"diagnostics": _microbenchmarks()} if args.benchmark and all(checks.values()) else {}
     return {"checks": checks, "metrics": metrics}

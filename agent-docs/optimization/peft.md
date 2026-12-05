@@ -468,11 +468,16 @@ parameters in the model's dtype. The optional NVFP4 backend stores independent f
 weights with 1×16 E4M3 block scales in PyTorch's `SWIZZLE_32_4_4` layout and dispatches GEMMs through
 native two-level `F.scaled_mm` (with an optional 16-point Walsh-Hadamard block rotation controlled by
 `HALO_FROZEN_NVFP4_HADAMARD`). On Blackwell SM100+, `FrozenFP8Weight` in `fp8_bwd` mode also supports
-caching half-size NVFP4 backward weights (`HALO_FROZEN_FP8_BWD_NVFP4`, enabled by default) so forward
-remains row-wise FP8 while cached backward `dX` runs in NVFP4. Selective checkpointing assigns backward
-caches only to FP8-backed weights (caching NVFP4 backward weights in leftover headroom, or trading
-sliding-layer recompute at large per-layer activation footprints without reducing uncheckpointed
-`full_attention` layers).
+caching half-size NVFP4 backward weights (`HALO_FROZEN_FP8_BWD_NVFP4`, enabled by default) and
+single-pass on-the-fly FP8-to-NVFP4 backward quantization when uncached
+(`HALO_FROZEN_FP8_BWD_NVFP4_STREAMING`, enabled by default) so forward remains row-wise FP8 while
+backward `dX` runs in NVFP4 with zero extra static memory when the cache planner leaves a weight
+uncached. For Muse Glimmer's packed FP8 `gate_up` projections, `HALO_MUSE_GLIMMER_FUSED_GLU_LORA`
+fuses LoRA-B, SiLU GLU, optional FP8 activation output, and NVFP4 backward quantization so the
+intermediate BF16 `d_gate_up` gradient buffer is never materialized. Selective checkpointing assigns
+backward caches only to FP8-backed weights (caching NVFP4 backward weights in leftover headroom, or
+trading sliding-layer recompute at large per-layer activation footprints without reducing
+uncheckpointed `full_attention` layers).
 
 The [environment variable catalog](../reference/configuration-reference.md#environment-variables)
 defines the projection scopes, including Muse Glimmer's fused head loss. Packing excludes

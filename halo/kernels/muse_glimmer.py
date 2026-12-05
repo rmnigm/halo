@@ -18,11 +18,14 @@ from halo.env import (
     muse_glimmer_fused_norms_enabled,
 )
 from halo.kernels.frozen_lora_linear import (
+    FP8_E4M3_MAX,
+    FP8_SCALE_EPS,
     max_nan_combine,
     pop_precomputed_grad_amax,
     quantize_fp8_row_values,
     quantize_rowwise_fp8,
     register_precomputed_grad_amax,
+    to_fp8_nan_preserving,
 )
 from halo.kernels.fused_glu import GluCombine
 
@@ -43,6 +46,9 @@ _MAX_SINGLE_BLOCK = 8192
 _DW_GROUPS = 256
 _SIGMOID_BLOCK = 1024
 _MAX_FP8_GLU_BLOCK = 32768
+_LOOPED_FP8_GLU_BLOCK = 8192
+_FP8_E4M3_MAX_CONST = tl.constexpr(FP8_E4M3_MAX) if _HAS_TRITON else FP8_E4M3_MAX
+_FP8_SCALE_EPS_CONST = tl.constexpr(FP8_SCALE_EPS) if _HAS_TRITON else FP8_SCALE_EPS
 
 
 def _triton_jit(*args, **kwargs):
@@ -1127,19 +1133,72 @@ def _packed_silu_mul_fp8_fwd_kernel(
     cols = tl.arange(0, BLOCK_N)
     mask = cols < n_cols
     gate = tl.load(gu_ptr + row * stride_gu + cols, mask=mask, other=0.0).to(tl.float32)
-    up = tl.load(gu_ptr + row * stride_gu + n_cols + cols, mask=mask, other=0.0).to(tl.float32)
-    rounded = (gate * tl.sigmoid(gate) * up).to(out_ptr.dtype.element_ty)
-    tl.store(out_ptr + row * n_cols + cols, rounded, mask=mask)
-    quantized, scale = quantize_fp8_row_values(tl.where(mask, rounded.to(tl.float32), 0.0))
-    tl.store(fp8_ptr + row * n_cols + cols, quantized, mask=mask)
-    tl.store(scale_ptr + row, scale)
     if SAVE_FP8_GU:
         gate_fp8, scale_g = quantize_fp8_row_values(tl.where(mask, gate, 0.0))
         tl.store(gu_fp8_ptr + row * (2 * n_cols) + cols, gate_fp8, mask=mask)
         tl.store(gu_scale_ptr + row * 2, scale_g)
+    activated = gate * tl.sigmoid(gate)
+    up = tl.load(gu_ptr + row * stride_gu + n_cols + cols, mask=mask, other=0.0).to(tl.float32)
+    if SAVE_FP8_GU:
         up_fp8, scale_u = quantize_fp8_row_values(tl.where(mask, up, 0.0))
         tl.store(gu_fp8_ptr + row * (2 * n_cols) + n_cols + cols, up_fp8, mask=mask)
         tl.store(gu_scale_ptr + row * 2 + 1, scale_u)
+    rounded = (activated * up).to(out_ptr.dtype.element_ty)
+    tl.store(out_ptr + row * n_cols + cols, rounded, mask=mask)
+    quantized, scale = quantize_fp8_row_values(tl.where(mask, rounded.to(tl.float32), 0.0))
+    tl.store(fp8_ptr + row * n_cols + cols, quantized, mask=mask)
+    tl.store(scale_ptr + row, scale)
+
+
+@_triton_jit
+def _packed_silu_mul_fp8_fwd_looped_kernel(
+    gu_ptr,
+    out_ptr,
+    fp8_ptr,
+    scale_ptr,
+    gu_fp8_ptr,
+    gu_scale_ptr,
+    n_cols: tl.constexpr,
+    stride_gu,
+    BLOCK_N: tl.constexpr,
+):
+    row = tl.program_id(0).to(tl.int64)
+    base_gu = gu_ptr + row * stride_gu
+    base_out = out_ptr + row * n_cols
+    amax_g = 0.0
+    amax_u = 0.0
+    amax_y = 0.0
+    for off in range(0, n_cols, BLOCK_N):
+        cols = off + tl.arange(0, BLOCK_N)
+        mask = cols < n_cols
+        g = tl.load(base_gu + cols, mask=mask, other=0.0).to(tl.float32)
+        u = tl.load(base_gu + n_cols + cols, mask=mask, other=0.0).to(tl.float32)
+        y_r = (g * tl.sigmoid(g) * u).to(out_ptr.dtype.element_ty)
+        tl.store(base_out + cols, y_r, mask=mask)
+        ag = tl.reduce(tl.abs(tl.where(mask, g, 0.0)), axis=0, combine_fn=max_nan_combine)
+        au = tl.reduce(tl.abs(tl.where(mask, u, 0.0)), axis=0, combine_fn=max_nan_combine)
+        ay = tl.reduce(tl.abs(tl.where(mask, y_r.to(tl.float32), 0.0)), axis=0, combine_fn=max_nan_combine)
+        amax_g = tl.maximum(amax_g, ag, propagate_nan=tl.PropagateNan.ALL)
+        amax_u = tl.maximum(amax_u, au, propagate_nan=tl.PropagateNan.ALL)
+        amax_y = tl.maximum(amax_y, ay, propagate_nan=tl.PropagateNan.ALL)
+    sg = tl.maximum(amax_g * (1.0 / _FP8_E4M3_MAX_CONST), _FP8_SCALE_EPS_CONST, propagate_nan=tl.PropagateNan.ALL)
+    su = tl.maximum(amax_u * (1.0 / _FP8_E4M3_MAX_CONST), _FP8_SCALE_EPS_CONST, propagate_nan=tl.PropagateNan.ALL)
+    sy = tl.maximum(amax_y * (1.0 / _FP8_E4M3_MAX_CONST), _FP8_SCALE_EPS_CONST, propagate_nan=tl.PropagateNan.ALL)
+    tl.store(gu_scale_ptr + row * 2, sg)
+    tl.store(gu_scale_ptr + row * 2 + 1, su)
+    tl.store(scale_ptr + row, sy)
+    inv_g, inv_u, inv_y = 1.0 / sg, 1.0 / su, 1.0 / sy
+    base_guf = gu_fp8_ptr + row * (2 * n_cols)
+    base_fp8 = fp8_ptr + row * n_cols
+    for off in range(0, n_cols, BLOCK_N):
+        cols = off + tl.arange(0, BLOCK_N)
+        mask = cols < n_cols
+        g = tl.load(base_gu + cols, mask=mask, other=0.0).to(tl.float32)
+        u = tl.load(base_gu + n_cols + cols, mask=mask, other=0.0).to(tl.float32)
+        y = tl.load(base_out + cols, mask=mask, other=0.0).to(tl.float32)
+        tl.store(base_guf + cols, to_fp8_nan_preserving(g * inv_g), mask=mask)
+        tl.store(base_guf + n_cols + cols, to_fp8_nan_preserving(u * inv_u), mask=mask)
+        tl.store(base_fp8 + cols, to_fp8_nan_preserving(y * inv_y), mask=mask)
 
 
 @_triton_jit(do_not_specialize=["n_rows"])
@@ -1189,18 +1248,30 @@ class _PackedSiluMulFP8(torch.autograd.Function):
         y = torch.empty((n_rows, width), device=gate_up.device, dtype=gate_up.dtype)
         if n_rows:
             block = max(triton.next_power_of_2(width), 64)
-            _packed_silu_mul_fp8_fwd_kernel[(n_rows,)](
-                gu_2d,
-                y,
-                *fp8_out,
-                width,
-                gu_2d.stride(0),
-                BLOCK_N=block,
-                gu_fp8_ptr=gu_out[0] if gu_out is not None else None,
-                gu_scale_ptr=gu_out[1] if gu_out is not None else None,
-                SAVE_FP8_GU=gu_out is not None,
-                num_warps=16 if block > 8192 else 8,
-            )
+            if gu_out is not None and block > _LOOPED_FP8_GLU_BLOCK:
+                _packed_silu_mul_fp8_fwd_looped_kernel[(n_rows,)](
+                    gu_2d,
+                    y,
+                    *fp8_out,
+                    *gu_out,
+                    width,
+                    gu_2d.stride(0),
+                    BLOCK_N=_LOOPED_FP8_GLU_BLOCK,
+                    num_warps=16,
+                )
+            else:
+                _packed_silu_mul_fp8_fwd_kernel[(n_rows,)](
+                    gu_2d,
+                    y,
+                    *fp8_out,
+                    width,
+                    gu_2d.stride(0),
+                    BLOCK_N=block,
+                    gu_fp8_ptr=gu_out[0] if gu_out is not None else None,
+                    gu_scale_ptr=gu_out[1] if gu_out is not None else None,
+                    SAVE_FP8_GU=gu_out is not None,
+                    num_warps=16 if block > 8192 else 8,
+                )
         ctx.save_for_backward(*(gu_out if gu_out is not None else (gu_2d,)))
         ctx.shape = gate_up.shape
         ctx.gu_dtype = gate_up.dtype

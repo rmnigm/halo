@@ -779,19 +779,33 @@ def test_packed_silu_fp8_register_spills() -> None:
     gu_fp8 = torch.empty_like(gu, dtype=torch.float8_e4m3fn)
     gu_scale = torch.empty((1, 2), device="cuda")
     for save_gu in (False, True):
-        compiled = mk._packed_silu_mul_fp8_fwd_kernel[(1,)](
-            gu,
-            y,
-            q,
-            scale,
-            19968,
-            gu.stride(0),
-            BLOCK_N=32768,
-            num_warps=16,
-            gu_fp8_ptr=gu_fp8 if save_gu else None,
-            gu_scale_ptr=gu_scale if save_gu else None,
-            SAVE_FP8_GU=save_gu,
-        )
+        if save_gu:
+            compiled = mk._packed_silu_mul_fp8_fwd_looped_kernel[(1,)](
+                gu,
+                y,
+                q,
+                scale,
+                gu_fp8,
+                gu_scale,
+                19968,
+                gu.stride(0),
+                BLOCK_N=mk._LOOPED_FP8_GLU_BLOCK,
+                num_warps=16,
+            )
+        else:
+            compiled = mk._packed_silu_mul_fp8_fwd_kernel[(1,)](
+                gu,
+                y,
+                q,
+                scale,
+                19968,
+                gu.stride(0),
+                BLOCK_N=32768,
+                num_warps=16,
+                gu_fp8_ptr=None,
+                gu_scale_ptr=None,
+                SAVE_FP8_GU=False,
+            )
         assert compiled.n_spills == 0, f"packed SiLU FP8 SAVE_FP8_GU={save_gu}: {compiled.n_spills} spilled registers"
         print(
             f"packed SiLU FP8 SAVE_FP8_GU={save_gu}: capability={torch.cuda.get_device_capability()}, "

@@ -20,6 +20,7 @@ from halo.checkpoint.config_export import finalize_exported_config
 from halo.checkpoint.format import (
     ADAPTER_CONFIG_FILE,
     ADAPTER_WEIGHT_NAMES,
+    EXPORT_SIDECAR_FILES,
     FOREIGN_EXPORT_SUFFIXES,
     OPTIMIZER_META_FILE,
     OPTIMIZER_SHARD_GLOB,
@@ -123,9 +124,11 @@ def copy_checkpoint_aux_files(
             or name.endswith(FOREIGN_EXPORT_SUFFIXES)
             or name.endswith(".safetensors.index.json")
         )
-        keep_as_sidecar = include_resume_sidecars and (
+        keep_as_export_sidecar = name in EXPORT_SIDECAR_FILES and name not in RESUME_SIDECAR_FILES
+        keep_as_resume_sidecar = include_resume_sidecars and (
             name in RESUME_SIDECAR_FILES or name.startswith(RESUME_SIDECAR_PREFIXES)
         )
+        keep_as_sidecar = keep_as_export_sidecar or keep_as_resume_sidecar
         if (skip_as_weight and not keep_as_sidecar) or is_atomic_staging_file(name):
             continue
         if os.path.isfile(src):

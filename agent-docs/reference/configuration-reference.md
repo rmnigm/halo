@@ -33,6 +33,7 @@ Omitting a field falls back to the dataclass default in the tables below. Writin
 | SMPO (`SMPOConfig`) | total budget, split into the two shares below (`resolve_length_budget`) | truncate per `truncation_mode`; `null` → **half of `max_length`** | truncate (EOS only within the budget); `null` → the `max_length − max_prompt_length` remainder. The two shares must fit inside `max_length` |
 | Reward (`RewardConfig`) | TRL **filters**: pairs whose chosen *or* rejected exceeds it are dropped, not truncated | — | — |
 | Classification (`ClassificationConfig`) | **truncate** at tokenization on the script path; a dataset handed straight to the trainer as raw `text`/`label` is tokenized untruncated and **filtered** instead | — | — |
+| Decision (`DecisionConfig`) | **drop**: tokenized per-question rows exceeding `max_length` are discarded during preprocessing | — | — |
 | Distillation (`TeacherDistillationConfig`) | over-length conversations are **dropped**, not truncated | — | — |
 | Embedding (`EmbeddingConfig`) | installed as SentenceTransformers' `max_seq_length` (truncates) | — | — |
 | Offline GRPO (`OfflineGRPOConfig`) | not a key: the budget is the two shares, and pipeline parallelism pads every row to their sum | **left**-truncate (keep the tokens nearest the completion) | truncate the stored completion (EOS only within the budget); also the `dr_grpo` loss normalizer |
@@ -48,7 +49,7 @@ Two knobs are not a plain cap:
 
 Every training script but embedding routes its `tokenizer.model_max_length` write through one of three seams in `halo/entrypoints/model_setup.py`, each pinning its window through `apply_tokenizer_window`:
 
-- `apply_max_length` serves every single-budget script (SFT, DPO, KTO, SMPO, reward, classification, distillation). It resolves `max_length` against the context window, writes the resolved number back onto the config, and pins the same number, so collators, length filters and packers all read one already-resolved value.
+- `apply_max_length` serves every single-budget script (SFT, DPO, KTO, SMPO, reward, classification, decision, distillation). It resolves `max_length` against the context window, writes the resolved number back onto the config, and pins the same number, so collators, length filters and packers all read one already-resolved value.
 - `apply_prompt_completion_window` serves offline and online GRPO, which have no single `max_length`. The window is `max_prompt_length + max_completion_length`, pinned only when both halves are bounded.
 
     HF resolves any `truncation=True, max_length=None` call against `model_max_length`, so pinning a partial sum would turn the unbounded half into a silent cap at the other half's budget. An unbounded half therefore leaves the tokenizer at its own value. On the on-policy scripts the completion half is a generation budget with no unbounded setting; an unset one is rejected here.
@@ -202,6 +203,7 @@ Each trainer combines a **trainer config** (hyperparameters) with **script argum
 | `DistributedAsyncEnvironmentalGRPOTrainer` | [GRPOConfig](#trl-trainer-configs) (TRL) + [EnvironmentConfig](#environmentconfig) + [AsyncRolloutConfig](#asyncrolloutconfig) | [EnvironmentalGRPOScriptArguments](#environmentalgrposcriptarguments) | `grpo/environmental.py` |
 | `DistributedRewardTrainer` | [RewardConfig](#trl-trainer-configs) (TRL) | [RewardScriptArguments](#other-script-arguments) | `reward/reward_model.py` |
 | `ClassificationTrainer` | [ClassificationConfig](#classificationconfig) | [ClassificationScriptArguments](#other-script-arguments) | `classification.py` |
+| `DecisionTrainer` | [DecisionConfig](#decisionconfig) | [DecisionScriptArguments](#other-script-arguments) | `decision.py` |
 | `DistributedTeacherDistillationTrainer` | [TeacherDistillationConfig](#teacherdistillationconfig) | [TeacherDistillScriptArguments](#teacherdistillscriptarguments) | `distillation/teacher_distill.py` |
 | `DistributedSelfDistillationTrainer` (offline SDPG) | [SFTConfig](#trl-trainer-configs) (TRL) | [SelfDistillScriptArguments](#selfdistillscriptarguments) | `distillation/self_distill.py` |
 | `EmbeddingTrainer` | [EmbeddingConfig](#embeddingconfig) (extends `SentenceTransformerTrainingArguments`) | [EmbeddingScriptArguments](#other-script-arguments) | `embedding.py` |
@@ -456,6 +458,30 @@ The class also overrides four `TrainingArguments` defaults: `learning_rate=1e-6`
 | `compute_per_class_metrics` | `bool` | `False` | Log per-class precision/recall/F1. Single-label only — refused on a multi-label dataset. |
 | `compute_auc_roc` | `bool` | `False` | Compute AUC-ROC (multiclass = one-vs-rest macro). |
 | `compute_mcc` | `bool` | `True` | Compute Matthews Correlation Coefficient. Single-label only — ignored on a multi-label dataset. |
+
+## DecisionConfig
+
+`DecisionTrainer`. **Source:** `halo/configs/decision.py`
+
+| Parameter | Type | Default | Description |
+|-----------|------|---------|-------------|
+| `max_length` | `int \| None` | `2048` | Maximum tokenized sequence length: per-question decision rows longer than this are dropped during preprocessing. Unset or non-positive resolves to the model's context window. |
+| `disable_dropout` | `bool` | `True` | Disable dropout in the model. |
+| `padding_free` | `bool` | `False` | Flatten each mini-batch into a single `[1, total_tokens]` varlen sequence with `cu_seq_lens` and per-document `position_ids`; requires a FlashAttention backend. |
+| `dataset_num_proc` | `int \| None` | `None` | Dataset preprocessing worker processes; unset means Halo's default (`HALO_DATASET_NUM_PROC`), not one worker. |
+| `remove_unused_columns` | `bool` | `False` | Prune dataset columns the model's forward does not take, at the dataloader. |
+| `loss_type` | `"cross_entropy" \| "soft_cross_entropy" \| "kl" \| "focal" \| "label_smoothing_ce" \| "hybrid_ce"` | `"cross_entropy"` | Option-restricted fp32 decision loss objective. `soft_cross_entropy` and `kl` require `soft_targets_field` / `soft_labels`; `hybrid_ce` uses soft labels where present and hard labels otherwise. |
+| `brier_weight` | `float` | `0.0` | Weight of the additive Brier calibration loss term; `0.0` disables it. |
+| `ordinal_emd_weight` | `float` | `0.0` | Weight of the squared Earth Mover's Distance term applied to ordinal `score` questions; `0.0` disables it. |
+| `label_smoothing` | `float` | `0.0` | Label-smoothing epsilon of `label_smoothing_ce` (or hard slots under `hybrid_ce`), in `[0, 1)`. Refused off its default for other loss types, and refused at `0` under `label_smoothing_ce`. HF's `label_smoothing_factor` is rejected by `DecisionTrainer`. |
+| `focal_gamma` | `float` | `2.0` | Focusing parameter (gamma) of `focal` loss. Refused off its default unless `loss_type="focal"`. |
+| `temperature` | `float` | `1.0` | Positive logit temperature divisor applied inside the decision loss. |
+| `readout_lr` | `float \| None` | `None` | Optional separate learning rate for the `DecisionReadoutHead` parameter group in `linear_readout` mode. |
+| `compute_calibration_metrics` | `bool` | `True` | Compute calibration and per-primitive eval metrics (`accuracy`, `macro_f1`, `nll`, `brier_score`, `ece_15`, plus `choice_accuracy`, `noul_auroc`, `score_mae` when present). |
+| `fit_calibration_temperature` | `bool` | `True` | Fit post-hoc calibration temperature(s) on the eval split and record them in `decision_config.json`. |
+| `min_calibration_temperature` | `float` | `1.0` | Lower clamp for post-hoc temperature scaling (`(0, 10]`). |
+| `per_type_calibration_temperature` | `bool` | `True` | Fit per-primitive calibration temperatures (`choice`, `noul`, `score`) alongside the global scalar temperature. |
+| `sort_eval_by_length` | `bool` | `True` | Sort evaluation examples descending by `input_ids` length to reduce padding waste. |
 
 ## EmbeddingConfig
 
@@ -723,6 +749,7 @@ These extend `CommonScriptArguments` with minimal additions:
 | `KTOScriptArguments` | `halo/configs/preference.py` | `completion_field` (`"completion"`), `label_field` (`"label"`) — KTO uses an *unpaired* `{prompt, completion, label}` dataset — and `images_field` (`None`) — VLM only: renamed to TRL's `images` spelling; the vision path refuses `precompute_ref_log_probs` and paired columns |
 | `RewardScriptArguments` | `halo/configs/reward.py` | `images_field` (`None`) — VLM only: image column, renamed to `images` and merged into the shared prompt conversation; declares the run VLM on a score-headed multimodal checkpoint ([reward VLMs](../training-methods/reward-modeling.md#vision-language)) |
 | `ClassificationScriptArguments` | `halo/configs/classification.py` | `text_field` (`None`) — raw-text column wrapped as one user turn when the dataset has no `prompt` conversation (e.g. text/label sets like imdb) |
+| `DecisionScriptArguments` | `halo/configs/decision.py` | `state_field` (`"state"`), `questions_field` (`"questions"`), `targets_field` (`"targets"`), `soft_targets_field` (`None`), `readout_mode` (`"auto"` \| `"lm_head"` \| `"linear_readout"`), `bidirectional_attention` (`None` — unset follows checkpoint sidecars / config), `attention_mode` (`None` \| `"bidirectional"` \| `"noncausal_full_attention"`), `train_readout_only` (`False` — freeze backbone and train `DecisionReadoutHead` alone; refused with `use_peft` or `lm_head`), `init_readout_from_lm_head` (`True` — warm-start fresh `linear_readout` rows from `lm_head` / tied embeddings), `shuffle_options` (`False`), `shuffle_options_seed` (`42`) |
 | `EmbeddingScriptArguments` | `halo/configs/embedding.py` | *None.* The script refuses inherited knobs it has no stage for: `pad_token`, `bos_token`, `eos_token`, `chat_template`, `force_chat_template`, `added_special_tokens`, `unfreeze_layers_patterns`, `freeze_layers_patterns`, `tools_field`, `reasoning_effort_field`, `log_decoded_samples`, `text_only_model` and a non-default `tokenizer_backend` |
 
 ## YAML shape

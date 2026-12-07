@@ -19,6 +19,7 @@ from huggingface_hub.errors import StrictDataclassError
 from peft import LoraConfig
 from peft.tuners.lora.layer import Linear as LoraLinear
 from peft.utils.other import get_pattern_key
+from transformers import AutoModel
 
 from halo.checkpoint.adapters import (
     EXPERT_LORA_CONFIG_KEY,
@@ -417,7 +418,13 @@ def _tied_names(
 
 
 def _live_names(
-    base_dir: str, base_keys: Collection[str], required: Collection[str], trust_remote_code: bool, remedy: str
+    base_dir: str,
+    base_keys: Collection[str],
+    required: Collection[str],
+    trust_remote_code: bool,
+    remedy: str,
+    *,
+    adapter_task_type: str | None = None,
 ) -> _LiveNames:
     """Each tensor name of the base's module tree → the key ``base_dir`` stores it under, planned as ``from_pretrained``
     renames the checkpoint onto the config's widest class, built without weights, and the tied pair's names where
@@ -441,9 +448,10 @@ def _live_names(
     # transformers' composite class ties by the root's flag, its text class and vLLM by the text level's; a sibling
     # tower's flag describes that tower.
     declares_tie = any(getattr(level, TIE_WORD_EMBEDDINGS_FLAG, False) for level in config_sources(config))
+    auto_class = AutoModel if adapter_task_type == "FEATURE_EXTRACTION" else resolve_auto_model_class(config)
     try:
         shell = instantiate_on_meta(
-            base_dir, resolve_auto_model_class(config), config, trust_remote_code=trust_remote_code, config_only=True
+            base_dir, auto_class, config, trust_remote_code=trust_remote_code, config_only=True
         )
     except MetaShellBuildError as e:
         if required and declares_tie:
@@ -549,7 +557,14 @@ def _plan_merge(adapter_dir: str, config: dict, base_dir: str, trust_remote_code
     base_shapes = {key: stored.shape for key, stored in base.items()}
     remedy = _unmergeable_remedy(bool(experts))
     stored, tied = (
-        _live_names(base_dir, base_shapes, by_live_name, trust_remote_code, remedy)
+        _live_names(
+            base_dir,
+            base_shapes,
+            by_live_name,
+            trust_remote_code,
+            remedy,
+            adapter_task_type=config.get("task_type"),
+        )
         if by_live_name or sidecar
         else _LiveNames({}, frozenset())
     )

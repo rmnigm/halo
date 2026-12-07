@@ -18,7 +18,7 @@ from halo.env import env_pinned
 from halo.hardware import is_hopper_gpu
 from halo.models.attention.fa4_entry_points import install_fa4_entry_point_wrapper
 from halo.models.attention.gpt_oss_sinks import uses_gpt_oss_sinks
-from halo.models.attention.layout import attention_calls, non_causal_attention_calls
+from halo.models.attention.layout import attention_calls, non_causal_attention_specs
 from halo.models.attention.selection import (
     FLASH_MAX_HEAD_DIM,
     effective_attn_implementation,
@@ -248,11 +248,19 @@ def warm_fa4_kernels(model: PreTrainedModel, *, dtype: torch.dtype, device: torc
         windows: dict[tuple[int, int, int, float | None], set[int | None]] = {}
         for call in attention_calls(model):
             windows.setdefault((call.heads, call.kv_heads, call.head_dim, call.softcap), {None}).add(call.window)
-        if not windows:
+        non_causal_windows: dict[tuple[int, int, int, float | None], set[int | None]] = {}
+        for call in non_causal_attention_specs(model, "flash_attention_4"):
+            non_causal_windows.setdefault((call.heads, call.kv_heads, call.head_dim, call.softcap), {None}).add(
+                call.window
+            )
+        if not windows and not non_causal_windows:
             raise ValueError(f"{type(model).__name__} holds no attention module to read the kernel geometry from")
         if device is None:
             device = torch.device(f"cuda:{torch.cuda.current_device()}")
-        longest_window = max((w for ws in windows.values() for w in ws if w), default=0)
+        longest_window = max(
+            (w for ws in (*windows.values(), *non_causal_windows.values()) for w in ws if w),
+            default=0,
+        )
         seq_len = max(WARMUP_MIN_SEQ_LEN, longest_window + _WARMUP_WINDOW_MARGIN)
         sinks = uses_gpt_oss_sinks(config)
         deterministic = flash_attention_deterministic()
@@ -304,13 +312,23 @@ def warm_fa4_kernels(model: PreTrainedModel, *, dtype: torch.dtype, device: torc
                 for window in sorted(layer_windows, key=lambda w: w or 0):
                     kwargs = {**layer_kwargs, **({"window_size": (window - 1, window - 1)} if window else {})}
                     variants += _warm_rows(heads, kv_heads, head_dim, varlen=not softcap, **kwargs)
-        # One image reaches the dense call and several the varlen one, each image alone.
-        for heads, head_dim in sorted(non_causal_attention_calls(model, "flash_attention_4")):
-            variants += _warm_rows(heads, heads, head_dim, causal=False)
+        # One image or a bidirectional decoder reaches the dense call and several the varlen one; warm every sink state
+        # so order relative to PEFT freezing cannot trigger a mid-run JIT compile.
+        for (heads, kv_heads, head_dim, softcap), layer_windows in sorted(non_causal_windows.items(), key=str):
+            for sink_grad in sink_grads:
+                layer_kwargs = {"softcap": softcap} if softcap else {}
+                if sink_grad is not None:
+                    layer_kwargs["learnable_sink"] = torch.randn(
+                        heads, device=device, dtype=dtype, requires_grad=sink_grad
+                    )
+                for window in sorted(layer_windows, key=lambda w: w or 0):
+                    kwargs = {**layer_kwargs, **({"window_size": (window - 1, window - 1)} if window else {})}
+                    variants += _warm_rows(heads, kv_heads, head_dim, causal=False, varlen=not softcap, **kwargs)
         torch.cuda.synchronize()
         if is_global_main_process():
             logger.info(
-                f"FA4 kernel warmup done ((heads, kv_heads, head_dim, softcap)={sorted(windows, key=str)}, dtype={dtype}, "
+                f"FA4 kernel warmup done (causal={sorted(windows, key=str)}, "
+                f"non_causal={sorted(non_causal_windows, key=str)}, dtype={dtype}, "
                 f"sliding_window={longest_window or None}, sinks={sinks}, deterministic={deterministic}, "
                 f"bwd_pack_gqa={pack_choices}, variants={variants})"
             )

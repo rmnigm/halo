@@ -5,8 +5,10 @@ from collections.abc import Sequence
 from typing import Literal
 
 import torch
+from accelerate.utils import is_peft_model
+from peft.tuners.tuners_utils import BaseTuner
 
-from halo.models.introspection.unwrapping import base_transformers_model
+from halo.models.introspection.unwrapping import base_transformers_model, unwrap_toolkit_wrappers
 
 # A backbone spelling missing here is invisible to every consumer.
 DECODER_LAYER_LIST_ATTRS: tuple[str, ...] = ("layers", "h", "layer")
@@ -78,12 +80,13 @@ def decoder_layer_stack_prefix(name: str) -> str | None:
 
 def backbone_with_layers(model: torch.nn.Module) -> torch.nn.Module | None:
     """Walks through ``language_model`` (first, as a multimodal wrapper also has ``.model``), else ``.model``, else
-    ``.transformer``. Wrappers are not peeled."""
-    candidate = model
+    ``.transformer``. Peels toolkit and PEFT wrappers so delegated ``.layers`` lookups resolve to the underlying
+    module."""
+    candidate = unwrap_toolkit_wrappers(model)
     seen: set[int] = set()
     while candidate is not None and id(candidate) not in seen:
         seen.add(id(candidate))
-        if decoder_layers(candidate) is not None:
+        if not is_peft_model(candidate) and not isinstance(candidate, BaseTuner) and decoder_layers(candidate) is not None:
             return candidate
         candidate = (
             getattr(candidate, "language_model", None)

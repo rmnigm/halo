@@ -3,20 +3,29 @@ tensor at a time into a sharded safetensors checkpoint behind the key-coverage, 
 
 from __future__ import annotations
 
+import contextlib
+import json
 import keyword
 import logging
 import math
 import os
 import re
-from collections.abc import Callable
+import shutil
+from collections.abc import Callable, Collection
 from typing import NamedTuple
 
 import torch
 from safetensors import safe_open
 from transformers import AutoConfig
 
+from halo.checkpoint.atomic import save_safetensors_file, staged_file
 from halo.checkpoint.config_export import finalize_exported_config
-from halo.checkpoint.format import DEFAULT_MAX_SHARD_SIZE
+from halo.checkpoint.format import (
+    DECISION_CONFIG_FILE,
+    DECISION_READOUT_FILE,
+    DEFAULT_MAX_SHARD_SIZE,
+    SAFETENSORS_METADATA,
+)
 from halo.checkpoint.reading import header_nbytes, header_numel, iter_checkpoint_shard_entries
 from halo.checkpoint.tools.offline_export import (
     copy_checkpoint_aux_files,
@@ -33,6 +42,7 @@ from halo.models.mtp.spec import tail_load_patterns
 logger = logging.getLogger(__name__)
 
 _SLERP_DOT_THRESHOLD = 0.9995  # above this the vectors are ~colinear → lerp (slerp is unstable)
+_DECISION_COMPAT_KEYS = ("mode", "num_options", "bias", "bidirectional_attention", "attention_mode", "codes")
 
 # Outside these ranges the ops merge something else without raising: a density outside (0, 1] keeps every delta, a t
 # outside [0, 1] extrapolates past both models, and a non-finite value writes non-finite weights.
@@ -322,6 +332,37 @@ def _validated_request(
     return paths, weights, knob_values
 
 
+def _merge_single_tensor(
+    key: str,
+    tensors: list[torch.Tensor],
+    base_tensor: torch.Tensor | None,
+    method: str,
+    weights: list[float],
+    knob_values: dict[str, float],
+    out_dtype: torch.dtype,
+) -> torch.Tensor:
+    """Merge one key's tensors through ``method``'s fp32 op, passing identical non-floating-point tensors through."""
+    # Integer/bool entries are structure (DeepSeek-V4's int64 tid2eid, expert-count buffers), and averaging them
+    # into bf16 would corrupt the model, so they pass through when they agree.
+    if not tensors[0].is_floating_point():
+        if any(not torch.equal(t, tensors[0]) for t in tensors[1:]):
+            raise ValueError(
+                f"{key!r} is a non-floating-point tensor ({tensors[0].dtype}) that differs "
+                f"between the models — it encodes structure (e.g. a routing table), and there is "
+                f"no meaningful average. Merge models that share it."
+            )
+        return tensors[0]
+
+    spec = MERGE_METHODS[method]
+    op_knobs = {knob_dest(knob): knob_values[knob] for knob in spec.knobs}
+    per_key: dict[str, object] = {"tensors": tensors, "t0": tensors[0], "t1": tensors[-1], "weights": weights}
+    if base_tensor is not None:
+        per_key["base"] = base_tensor
+    out = spec.op(**{name: per_key[name] for name in spec.tensor_args}, **op_knobs)
+    # Balancing tensors keep their trained dtype; casting the fp32 biases to --dtype quantizes the routing.
+    return out.to(tensors[0].dtype if is_balancing_state_key(key) else out_dtype)
+
+
 def _stream_merged_tensors(
     ref_keys: list[str],
     readers: list[_TensorReader],
@@ -334,36 +375,152 @@ def _stream_merged_tensors(
     verbose: bool,
 ) -> None:
     """Merge ``ref_keys`` one at a time through ``method``'s op, so only one key's copies are resident."""
-    spec = MERGE_METHODS[method]
-    op_knobs = {knob_dest(knob): knob_values[knob] for knob in spec.knobs}
     for i, key in enumerate(ref_keys):
         tensors = [r.get(key) for r in readers]
-
-        # Integer/bool entries are structure (DeepSeek-V4's int64 tid2eid, expert-count buffers), and averaging them
-        # into bf16 would corrupt the model, so they pass through when they agree.
-        if not tensors[0].is_floating_point():
-            if any(not torch.equal(t, tensors[0]) for t in tensors[1:]):
-                raise ValueError(
-                    f"{key!r} is a non-floating-point tensor ({tensors[0].dtype}) that differs "
-                    f"between the models — it encodes structure (e.g. a routing table), and there is "
-                    f"no meaningful average. Merge models that share it."
-                )
-            writer.add(key, tensors[0])
-            # Left bound, the other models' copies would sit beside the next key's reads.
-            del tensors
-            continue
-
-        per_key = {"tensors": tensors, "t0": tensors[0], "t1": tensors[-1], "weights": weights}
-        if base_reader is not None:
-            per_key["base"] = base_reader.get(key)
-        out = spec.op(**{name: per_key[name] for name in spec.tensor_args}, **op_knobs)
-
-        # Balancing tensors keep their trained dtype; casting the fp32 biases to --dtype quantizes the routing.
-        writer.add(key, out.to(tensors[0].dtype if is_balancing_state_key(key) else out_dtype))
-        # per_key holds the inputs too: left bound, they would sit beside the next key's reads.
-        del out, tensors, per_key
+        base_tensor = base_reader.get(key) if base_reader is not None else None
+        merged = _merge_single_tensor(key, tensors, base_tensor, method, weights, knob_values, out_dtype)
+        writer.add(key, merged)
+        # Left bound, the previous key's copies would sit beside the next key's reads.
+        del merged, tensors, base_tensor
         if verbose and (i + 1) % 100 == 0:
             logger.info(f"  merged {i + 1}/{len(ref_keys)} tensors")
+
+
+def _validate_decision_configs(paths: list[str]) -> None:
+    """Verify ``decision_config.json`` structural fields match across all contributors that carry one."""
+    configs: list[tuple[str, dict]] = []
+    for path in paths:
+        cfg_path = os.path.join(path, DECISION_CONFIG_FILE)
+        if not os.path.isfile(cfg_path):
+            continue
+        with open(cfg_path, encoding="utf-8") as fh:
+            payload = json.load(fh)
+        if not isinstance(payload, dict):
+            raise ValueError(f"Expected JSON object in {cfg_path}, got {type(payload).__name__}.")
+        configs.append((path, payload))
+    if len(configs) <= 1:
+        return
+    ref_path, ref_cfg = configs[0]
+    for path, cfg in configs[1:]:
+        for key in _DECISION_COMPAT_KEYS:
+            if cfg.get(key) != ref_cfg.get(key):
+                raise ValueError(
+                    f"{DECISION_CONFIG_FILE} field {key!r} differs between {ref_path} ({ref_cfg.get(key)!r}) "
+                    f"and {path} ({cfg.get(key)!r}); merge checkpoints sharing one decision readout layout."
+                )
+
+
+def _plan_decision_readout_sidecar(
+    paths: list[str],
+    base_model: str | None,
+    *,
+    method: str,
+    weights: list[float],
+) -> tuple[str, ...]:
+    """Verify ``readout.safetensors`` presence, key sets, shapes and metadata compatibility before writing."""
+    _validate_decision_configs(paths)
+    present = [p for p in paths if os.path.isfile(os.path.join(p, DECISION_READOUT_FILE))]
+    if not present:
+        return ()
+    if len(present) != len(paths):
+        missing = [p for p in paths if p not in present]
+        raise ValueError(
+            f"Only {len(present)}/{len(paths)} merged checkpoints contain {DECISION_READOUT_FILE} "
+            f"(missing in {missing}). Merge checkpoints that share the same decision readout layout."
+        )
+    base_has_sidecar = bool(base_model and os.path.isfile(os.path.join(base_model, DECISION_READOUT_FILE)))
+    if base_model is not None and not base_has_sidecar and sum(weights) == 0.0:
+        raise ValueError(
+            f"{base_model} has no {DECISION_READOUT_FILE}, so {DECISION_READOUT_FILE} falls back to linear averaging "
+            f"across contributors, which requires non-zero weight sum (got weights={weights} under method={method!r})."
+        )
+    contributors = [*paths, *([base_model] if base_has_sidecar and base_model is not None else [])]
+    ref_keys: set[str] | None = None
+    shapes_by_key: dict[str, dict[str, tuple[int, ...]]] = {}
+    for model_dir in contributors:
+        sidecar_path = os.path.join(model_dir, DECISION_READOUT_FILE)
+        with safe_open(sidecar_path, framework="pt", device="cpu") as fh:
+            keys = set(fh.keys())
+            if ref_keys is None:
+                ref_keys = keys
+            elif keys != ref_keys:
+                raise ValueError(
+                    f"{sidecar_path} key set {sorted(keys)} differs from "
+                    f"{os.path.join(contributors[0], DECISION_READOUT_FILE)} key set {sorted(ref_keys)}."
+                )
+            for key in keys:
+                shapes_by_key.setdefault(key, {})[model_dir] = tuple(fh.get_slice(key).get_shape())
+    for key, shapes in sorted(shapes_by_key.items()):
+        if len(set(shapes.values())) > 1:
+            raise ValueError(
+                f"shape mismatch for {DECISION_READOUT_FILE} tensor {key!r} across merged checkpoints: {shapes}"
+            )
+    return (DECISION_READOUT_FILE,)
+
+
+def _merge_decision_readout_sidecar(
+    paths: list[str],
+    base_model: str | None,
+    output_dir: str,
+    method: str,
+    weights: list[float],
+    knob_values: dict[str, float],
+    verbose: bool,
+) -> None:
+    """Merge ``readout.safetensors`` across ``paths``, preserving each tensor's native stored dtype."""
+    base_path = os.path.join(base_model, DECISION_READOUT_FILE) if base_model else ""
+    has_base = bool(base_path and os.path.isfile(base_path))
+    if base_model is not None and not has_base:
+        sidecar_method = "linear"
+        logger.info(
+            f"{base_model} has no {DECISION_READOUT_FILE}; linearly averaging {DECISION_READOUT_FILE} "
+            f"across {len(paths)} merged checkpoints."
+        )
+    else:
+        sidecar_method = method
+
+    merged: dict[str, torch.Tensor] = {}
+    with contextlib.ExitStack() as stack:
+        handles = [
+            stack.enter_context(safe_open(os.path.join(p, DECISION_READOUT_FILE), framework="pt", device="cpu"))
+            for p in paths
+        ]
+        base_handle = stack.enter_context(safe_open(base_path, framework="pt", device="cpu")) if has_base else None
+        for key in sorted(handles[0].keys()):
+            tensors = [handle.get_tensor(key) for handle in handles]
+            base_tensor = base_handle.get_tensor(key) if base_handle is not None else None
+            native_dtype = tensors[0].dtype
+            merged[key] = _merge_single_tensor(
+                key, tensors, base_tensor, sidecar_method, weights, knob_values, native_dtype
+            ).contiguous()
+
+    out_path = os.path.join(output_dir, DECISION_READOUT_FILE)
+    save_safetensors_file(merged, out_path, metadata=SAFETENSORS_METADATA)
+    if verbose:
+        logger.info(
+            f"  merged {DECISION_READOUT_FILE} ({len(merged)} tensor(s)) via '{sidecar_method}' → {output_dir}"
+        )
+
+
+def _reset_merged_decision_calibration(output_dir: str) -> None:
+    """Reset stale calibration temperature(s) in ``output_dir/decision_config.json`` after a weight merge."""
+    config_path = os.path.join(output_dir, DECISION_CONFIG_FILE)
+    if not os.path.isfile(config_path):
+        return
+    with open(config_path, encoding="utf-8") as fh:
+        payload = json.load(fh)
+    if not isinstance(payload, dict):
+        return
+    payload["calibration_temperature"] = 1.0
+    if "temperature" in payload:
+        payload["temperature"] = 1.0
+    payload.pop("calibration_temperatures", None)
+    with staged_file(output_dir, DECISION_CONFIG_FILE, durable=False) as staged:
+        staged.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    logger.info(
+        f"Reset calibration_temperature=1.0 (and cleared calibration_temperatures) in {config_path} — "
+        "re-calibrate temperature on a held-out split after model soup."
+    )
 
 
 def _copy_aux_files(
@@ -374,13 +531,14 @@ def _copy_aux_files(
     *,
     allow_missing_tokenizer: bool,
     trust_remote_code: bool,
+    carried: Collection[str] = (),
 ) -> None:
     """Reproduce ``source_dir``'s non-weight files in ``output_dir``, since re-saving the config would write the
     source's ``auto_map`` with none of the modules it names. The config's ``dtype`` is then set to the merged dtype and
     the card tagged."""
     # No resume state: it describes a single training run, so one input's would seed a resume with state the merged
     # weights never trained under.
-    copy_checkpoint_aux_files(source_dir, output_dir, include_resume_sidecars=False)
+    copy_checkpoint_aux_files(source_dir, output_dir, include_resume_sidecars=False, carried=carried)
     if not any(name.startswith(("tokenizer", "vocab", "spiece", "merges")) for name in os.listdir(output_dir)):
         # A merged artifact with no usable tokenizer would fail at the next pipeline stage's load instead.
         if not allow_missing_tokenizer:
@@ -434,6 +592,7 @@ def merge_models(
     excused = _excused_base_keys(ref_keys, readers, aux_source, trust_remote_code=trust_remote_code)
     ref_keys = [key for key in ref_keys if key not in excused]
     _check_key_coverage(set(ref_keys), contributors, excused)
+    merged_sidecars = _plan_decision_readout_sidecar(paths, base_model, method=method, weights=weights)
 
     # Created past the last input gate, so a refused merge leaves no directory behind.
     os.makedirs(output_dir, exist_ok=True)
@@ -474,5 +633,20 @@ def merge_models(
         verbose,
         allow_missing_tokenizer=allow_missing_tokenizer,
         trust_remote_code=trust_remote_code,
+        carried=merged_sidecars,
     )
+    src_meta = os.path.join(paths[0], DECISION_CONFIG_FILE)
+    if os.path.isfile(src_meta):
+        shutil.copy2(src_meta, os.path.join(output_dir, DECISION_CONFIG_FILE))
+    if merged_sidecars:
+        _merge_decision_readout_sidecar(
+            paths,
+            base_model,
+            output_dir,
+            method,
+            weights,
+            knob_values,
+            verbose,
+        )
+    _reset_merged_decision_calibration(output_dir)
     logger.info(f"✓ Merged model saved to {output_dir}")

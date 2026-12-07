@@ -108,6 +108,21 @@ def _labelled_prompts() -> DatasetDict:
     )
 
 
+def _decision_rows() -> DatasetDict:
+    return _split(
+        [
+            {
+                "state": question,
+                "questions": [
+                    {"type": "choice", "instructions": "Is the sum even or odd?", "options": ["even", "odd"]}
+                ],
+                "targets": ["even" if int(answer) % 2 == 0 else "odd"],
+            }
+            for question, answer in _sums()
+        ]
+    )
+
+
 def _graded_completions() -> DatasetDict:
     rows = []
     for question, answer in _sums():
@@ -152,6 +167,7 @@ class EntryScriptCase:
 
 CASES: dict[str, EntryScriptCase] = {
     "classification": EntryScriptCase(_labelled_prompts, export=AutoModelForSequenceClassification),
+    "decision": EntryScriptCase(_decision_rows),
     "distillation/self-distill": EntryScriptCase(lambda: _conversations("prompt", answer_field="answer")),
     "distillation/teacher-distill": EntryScriptCase(
         lambda: _conversations("messages"), model_fields=("model_name_or_path", "teacher_model"), frozen_models=1

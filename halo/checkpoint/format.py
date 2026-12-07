@@ -76,7 +76,14 @@ ADAPTER_WEIGHT_NAMES = (ADAPTER_SAFETENSORS_FILE, ADAPTER_BIN_FILE)
 MERGED_ADAPTER_CONFIG_DIR = "original_adapter_config"
 # A sidecar, never adapter_config.json, so stock PEFT loads the adapter unchanged.
 TRAINING_PROVENANCE_FILE = "training_provenance.json"
-EXPORT_SIDECAR_FILES = (ROUTER_BALANCING_BIASES_FILE, TRAINING_PROVENANCE_FILE)
+DECISION_CONFIG_FILE = "decision_config.json"
+DECISION_READOUT_FILE = "readout.safetensors"
+EXPORT_SIDECAR_FILES = (
+    ROUTER_BALANCING_BIASES_FILE,
+    TRAINING_PROVENANCE_FILE,
+    DECISION_CONFIG_FILE,
+    DECISION_READOUT_FILE,
+)
 PROCESSOR_FILES = (PROCESSOR_NAME, IMAGE_PROCESSOR_NAME, VIDEO_PROCESSOR_NAME)
 # A merged checkpoint's unmerged resume adapter lives in a subdirectory, since a root one would load on
 # top of weights already holding its delta; the marker's presence alone is the resume verdict.

@@ -1,0 +1,134 @@
+{
+  "generated_at_utc": "2026-12-06T22:02:17.787316+00:00",
+  "overall_passed": true,
+  "inference_check": {
+    "generated_at_utc": "2026-12-06T21:59:32.516732+00:00",
+    "passed": true,
+    "elapsed_sec": 221.91,
+    "peak_vram_gib": 37.993,
+    "checks": {
+      "env": {
+        "HF_TOKEN_empty": true,
+        "HUGGING_FACE_HUB_TOKEN_empty": true,
+        "WANDB_API_KEY_empty": true,
+        "WANDB_MODE": "disabled",
+        "HF_HUB_OFFLINE": "1",
+        "TRANSFORMERS_OFFLINE": "1"
+      },
+      "artifacts": {
+        "checkpoint": "/workspace/checkpoints/ft-gpt-oss/final_submission_winner",
+        "readout_shape": [
+          255,
+          2880
+        ],
+        "readout_finite": true,
+        "attention_mode": "noncausal_full_attention",
+        "bidirectional_attention": true,
+        "calibration_temperatures": {
+          "choice": 1.0,
+          "global": 1.0,
+          "noul": 1.0,
+          "score": 1.0
+        },
+        "num_codes": 255,
+        "has_harmony_chat_template": true,
+        "jinja_template_verified": "/workspace/halo-competition/.worktrees/ft-gpt-oss/jinja-templates/gpt-oss/gpt-oss-multiturn.jinja",
+        "use_pplx_protocol": false,
+        "has_harmony_chat_template_live": true,
+        "harmony_token_ids": {
+          "<|channel|>": 200005,
+          "<|message|>": 200008
+        }
+      }
+    },
+    "forward_probes": [
+      {
+        "key": [
+          "smoke_choice",
+          "q0"
+        ],
+        "qtype": "choice",
+        "gold": 2,
+        "pred": 2,
+        "correct": true,
+        "probs": [
+          0.0088,
+          0.0092,
+          0.9726,
+          0.0095
+        ]
+      },
+      {
+        "key": [
+          "smoke_noul",
+          "q0"
+        ],
+        "qtype": "noul",
+        "gold": 1,
+        "pred": 1,
+        "correct": true,
+        "probs": [
+          0.0628,
+          0.9372
+        ]
+      },
+      {
+        "key": [
+          "smoke_score",
+          "q0"
+        ],
+        "qtype": "score",
+        "gold": 3,
+        "pred": 3,
+        "correct": true,
+        "probs": [
+          0.0227,
+          0.0283,
+          0.0957,
+          0.8532
+        ]
+      }
+    ]
+  },
+  "training_smoke_check": {
+    "passed": true,
+    "exit_code": 0,
+    "mode": "tokenless_offline",
+    "steps_completed": 3,
+    "step_losses": [],
+    "auth_errors_detected": false,
+    "temp_dir_cleaned": true,
+    "log_tail": [
+      "12/06/2026 22:01:50 - INFO - halo.distributed.expert_parallel.deepep.backends - DeepEP ElasticBuffer (intra-node (NVLink), shared by every MoE layer): ep_size=2, hidden=2880, hidden_padded=3072, num_max_tokens_per_rank=2816, num_sms=44",
+      "12/06/2026 22:02:10 - INFO - halo.callbacks.balancing - BalancingBiasCallback: first update applied to 24 routers (reduce-group per-slot totals, router 0 \u2014 under TP/ETP partners recount shared tokens, a uniform scale the sign update is invariant to): [159.0, 581.0, 268.0, 447.0, 178.0, 616.0, 375.0, 243.0, 262.0, 655.0, 427.0, 424.0, 232.0, 247.0, 451.0, 374.0, 364.0, 638.0, 486.0, 537.0, 319.0, 254.0, 510.0, 439.0, 302.0, 307.0, 190.0, 165.0, 283.0, 160.0, 478.0, 501.0] | metrics: {'moe/load_max': 3.5, 'moe/load_min': 0.11590297520160675, 'moe/load_cv': 0.8274897336959839, 'moe/dead_frac': 0.0, 'moe/load_max_first': 1.7654986381530762, 'moe/load_max_last': 5.929919242858887, 'moe/num_layers': 24.0}",
+      "",
+      " 33%|\u2588\u2588\u2588\u258e      | 1/3 [00:22<00:45, 22.85s/it]",
+      "                                             ",
+      "{'loss': '1.426', 'grad_norm': '436.4', 'learning_rate': '0', 'parallelism/dp_size': 2, 'parallelism/ep_size': 2, 'parallelism/num_ep_groups': 1, 'epoch': '0.001333', 'moe/load_max': '3.5', 'moe/load_min': '0.1159', 'moe/load_cv': '0.8275', 'moe/dead_frac': '0', 'moe/load_max_first': '1.765', 'moe/load_max_last': '5.93', 'moe/num_layers': '24'}",
+      "",
+      " 33%|\u2588\u2588\u2588\u258e      | 1/3 [00:22<00:45, 22.85s/it]",
+      " 67%|\u2588\u2588\u2588\u2588\u2588\u2588\u258b   | 2/3 [00:23<00:09,  9.81s/it]",
+      "                                             ",
+      "{'loss': '1.334', 'grad_norm': '397.7', 'learning_rate': '5e-06', 'parallelism/dp_size': 2, 'parallelism/ep_size': 2, 'parallelism/num_ep_groups': 1, 'epoch': '0.002667', 'moe/load_max': '3.861', 'moe/load_min': '0.05937', 'moe/load_cv': '0.905', 'moe/dead_frac': '0.005208', 'moe/load_max_first': '1.773', 'moe/load_max_last': '6.006', 'moe/num_layers': '24'}",
+      "",
+      " 67%|\u2588\u2588\u2588\u2588\u2588\u2588\u258b   | 2/3 [00:23<00:09,  9.81s/it]",
+      "100%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588| 3/3 [00:24<00:00,  5.64s/it]",
+      "                                             ",
+      "{'loss': '1.578', 'grad_norm': '331.9', 'learning_rate': '2.75e-06', 'parallelism/dp_size': 2, 'parallelism/ep_size': 2, 'parallelism/num_ep_groups': 1, 'epoch': '0.004', 'moe/load_max': '3.695', 'moe/load_min': '0.05084', 'moe/load_cv': '0.8705', 'moe/dead_frac': '0.007812', 'moe/load_max_first': '2.082', 'moe/load_max_last': '4.853', 'moe/num_layers': '24'}",
+      "",
+      "100%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588| 3/3 [00:24<00:00,  5.64s/it][INFO|trainer.py:2003] 2026-12-06 22:02:12,069 >> ",
+      "",
+      "Training completed. Do not forget to share your model on huggingface.co/models =)",
+      "",
+      "",
+      "",
+      "                                             ",
+      "{'train_runtime': '24.35', 'train_samples_per_second': '0.986', 'train_steps_per_second': '0.123', 'train_loss': '1.446', 'parallelism/dp_size': 2, 'parallelism/ep_size': 2, 'parallelism/num_ep_groups': 1, 'epoch': '0.004'}",
+      "",
+      "100%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588| 3/3 [00:24<00:00,  5.64s/it]",
+      "100%|\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588\u2588| 3/3 [00:24<00:00,  8.11s/it]",
+      "12/06/2026 22:02:12 - INFO - halo.trainers.distributed_trainer - \u2713 Released 24 DeepEP layers, freed 0 buffers",
+      "12/06/2026 22:02:12 - INFO - halo.entrypoints.script - Decision training completed successfully!"
+    ]
+  }
+}

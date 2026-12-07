@@ -1,0 +1,104 @@
+{
+  "generated_at_utc": "2026-12-06T02:53:55.984418+00:00",
+  "elapsed_sec": 354.191,
+  "limit_per_source": 0,
+  "output_parquet": "/tmp/halo-scratch/decision_gptoss/stage1_train_final.parquet",
+  "output_size_mib": 1778.816,
+  "schema_columns": [
+    "id",
+    "group_id",
+    "source",
+    "pillar",
+    "license",
+    "task",
+    "state",
+    "questions",
+    "targets",
+    "soft_labels"
+  ],
+  "total_written_rows": 2514204,
+  "total_soft_labeled_rows": 1410679,
+  "soft_label_fraction": 0.561084,
+  "rescued_from_n3_by_soft_overlay": 9924,
+  "exclusion_stats": {
+    "or2_heldout_group_ids": 1494,
+    "val_group_ids": 3077,
+    "total_unique_excluded_group_ids": 4570
+  },
+  "n3_audit_stats": {
+    "n3_files_loaded": 2,
+    "n3_total_rows": 100935,
+    "n3_drop_or_escalate": 45196,
+    "n3_keep": 55739,
+    "n3_double_confident_gold_disagreement": 16966,
+    "n3_options_only_shortcut": 31544
+  },
+  "soft_overlay_loaded": {
+    "nebius_n1": 35000,
+    "phase3_pooled": 50000,
+    "openrouter_or1": 866
+  },
+  "soft_overlay_applied": {
+    "nebius_n1": 23284,
+    "openrouter_or1": 866,
+    "phase3_pooled": 49134
+  },
+  "dropped_counts": {
+    "excluded_group_id_leakage": 1746,
+    "n3_drop_or_escalate": 31445
+  },
+  "counts_by_input_file": {
+    "frontier_2m_train": 1983004,
+    "frontier_topup_train": 355310,
+    "nebius_n2_clean": 126052,
+    "nebius_score_boost": 28021,
+    "stage0_student_idk": 21817
+  },
+  "counts_by_pillar": {
+    "pillar1_multi_domain": 755873,
+    "pillar2_procedural": 786674,
+    "pillar3_tools_rag_rubric": 525957,
+    "pillar4_human_soft": 248056,
+    "pillar5_safety_idk": 197644
+  },
+  "counts_by_source": {
+    "aegis_safety_2": 28925,
+    "civil_comments": 194296,
+    "deciformer_15k": 13225,
+    "faithdial": 31518,
+    "faithdial_det_twin": 4285,
+    "glaive_function_calling": 69783,
+    "glue_stsb": 5678,
+    "gold_dropped_idk": 98487,
+    "halueval_qa": 19830,
+    "halueval_qa_det_twin": 8423,
+    "helpsteer2": 18986,
+    "helpsteer3": 35610,
+    "if_multi_constraints": 70597,
+    "measuring_hate_speech": 29386,
+    "multipico": 18696,
+    "nebius_n2_counterfactual_idk": 31496,
+    "nebius_n2_multi_format_decision": 31334,
+    "nebius_n2_rubric_scoring_0_4": 31562,
+    "nebius_n2_tool_gatekeeping": 31660,
+    "nebius_score_boost": 28021,
+    "openr1_math": 351481,
+    "procedural_typed_decisions": 339097,
+    "salad_benign_pair": 11416,
+    "salad_data": 21251,
+    "student_self_calibrated_idk": 21817,
+    "taco_verified": 12767,
+    "taco_verified_mutated_fail": 12732,
+    "tasksource_jev": 742648,
+    "toolace": 11270,
+    "ultrafeedback": 140720,
+    "wanli": 46254,
+    "wanli_det_twin": 953
+  },
+  "leakage_verification": {
+    "zero_leakage_verified": true,
+    "verified_rows": 2514204,
+    "verified_unique_group_ids": 1862760,
+    "overlap_count": 0
+  }
+}

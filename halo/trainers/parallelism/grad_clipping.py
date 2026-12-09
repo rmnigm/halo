@@ -294,12 +294,15 @@ class GradientClippingMixin:
         )
 
     def _cached_clip_params(self, model: nn.Module) -> list[nn.Parameter]:
+        if getattr(self, "_fsdp_wrapped", False):
+            return [p for p in model.parameters() if p.requires_grad]
+        first = next(model.parameters(), None)
         cached = getattr(self, "_clip_all_params_cache", None)
-        if cached is None or cached[0] is not model:
+        if cached is None or cached[0] is not model or cached[1] is not first:
             all_params = tuple(model.parameters())
-            self._clip_all_params_cache = (model, all_params)
+            self._clip_all_params_cache = (model, first, all_params)
         else:
-            all_params = cached[1]
+            all_params = cached[2]
         return [p for p in all_params if p.requires_grad]
 
     def _clip_grad_norm(self, model):

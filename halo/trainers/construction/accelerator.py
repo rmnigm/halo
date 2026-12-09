@@ -2,7 +2,6 @@
 
 import logging
 import os
-import types
 
 import torch
 from accelerate import Accelerator
@@ -60,20 +59,6 @@ def no_wrap_prepare(original_prepare):
         return prepared[0] if len(prepared) == 1 else tuple(prepared)
 
     return prepare
-
-
-def _fast_model_zero_grad(self: torch.nn.Module, set_to_none: bool = True) -> None:
-    """Clear parameter gradients using a cached parameter tuple instead of walking every module in ``self``."""
-    if not set_to_none:
-        torch.nn.Module.zero_grad(self, set_to_none=False)
-        return
-    params = self.__dict__.get("_halo_zero_grad_params")
-    if params is None:
-        params = tuple(self.parameters())
-        self.__dict__["_halo_zero_grad_params"] = params
-    for param in params:
-        if param.grad is not None:
-            param.grad = None
 
 
 class AcceleratorMixin:
@@ -141,42 +126,21 @@ class AcceleratorMixin:
     def _inner_training_loop(
         self, batch_size=None, args=None, resume_from_checkpoint=None, trial=None, ignore_keys_for_eval=None
     ):
-        """Skip DDP wrapping where FSDP2, the QLoRA sweep, the EP layers, TP, ETP or PP sync the gradients, and scope
-        fast ``model.zero_grad`` and step-level caches to the training loop."""
+        """Skip DDP wrapping where FSDP2, the QLoRA sweep, the EP layers, TP, ETP or PP sync the gradients."""
         config = self.parallelism_config
-        skip_ddp_wrap = (
+        if not (
             self._fsdp_wrapped
             or self._qlora_grad_sync
             or self._mixin_manages_ep_layers
             or config.is_tp_mode
             or config.is_expert_tp_mode
             or config.is_pp_mode
-        )
-        model = getattr(self, "model", None)
-        installed_fast_zero_grad = (
-            isinstance(model, torch.nn.Module)
-            and not getattr(self, "_fsdp_wrapped", False)
-            and not getattr(self, "_accelerate_manages_fsdp", False)
-            and type(model).zero_grad is torch.nn.Module.zero_grad
-            and "zero_grad" not in model.__dict__
-        )
-        if installed_fast_zero_grad:
-            model.__dict__["_halo_zero_grad_params"] = tuple(model.parameters())
-            model.__dict__["zero_grad"] = types.MethodType(_fast_model_zero_grad, model)
-        self._trained_model_id = None
-        self._clip_all_params_cache = None
+        ):
+            return super()._inner_training_loop(batch_size, args, resume_from_checkpoint, trial, ignore_keys_for_eval)
 
-        original_prepare = None
-        if skip_ddp_wrap:
-            original_prepare = self.accelerator.prepare
-            self.accelerator.prepare = no_wrap_prepare(original_prepare)
+        original_prepare = self.accelerator.prepare
+        self.accelerator.prepare = no_wrap_prepare(original_prepare)
         try:
             return super()._inner_training_loop(batch_size, args, resume_from_checkpoint, trial, ignore_keys_for_eval)
         finally:
-            if original_prepare is not None:
-                self.accelerator.prepare = original_prepare
-            self._trained_model_id = None
-            self._clip_all_params_cache = None
-            if installed_fast_zero_grad:
-                model.__dict__.pop("zero_grad", None)
-                model.__dict__.pop("_halo_zero_grad_params", None)
+            self.accelerator.prepare = original_prepare

@@ -19,6 +19,7 @@ from torch.autograd.function import once_differentiable
 
 from halo.env import frozen_fp8_base_enabled, frozen_fp8_bwd_nvfp4_enabled
 from halo.kernels.frozen_nvfp4_linear import (
+    NVFP4_BWD_K_ALIGNMENT,
     NVFP4_DIM_ALIGNMENT,
     nvfp4_bwd_global_scale_from_fp8_scale,
     nvfp4_mm,
@@ -289,7 +290,7 @@ def supports_frozen_fp8_bwd_nvfp4(device: torch.device, out_features: int, in_fe
         frozen_fp8_bwd_nvfp4_enabled()
         and out_features > 0
         and in_features > 0
-        and out_features % NVFP4_DIM_ALIGNMENT == 0
+        and out_features % NVFP4_BWD_K_ALIGNMENT == 0
         and in_features % NVFP4_DIM_ALIGNMENT == 0
         and supports_frozen_nvfp4_device(device)
     )
@@ -646,6 +647,24 @@ def scaled_mm_2d(mat1: torch.Tensor, mat2: torch.Tensor, scaling: float) -> torc
     return torch.addmm(out, mat1, mat2, beta=0.0, alpha=scaling, out=out)
 
 
+def _prepare_dha_wb(g_slice: torch.Tensor, wb: torch.Tensor) -> torch.Tensor:
+    """Force col-major ``wb`` for large non-power-of-two ``M`` on CUDA so SM120 cuBLASLt avoids its slow 16x32x128
+    NNNN kernel in ``g_slice @ wb``."""
+    m = g_slice.shape[0]
+    if g_slice.is_cuda and m > 8192 and (m & (m - 1)) != 0 and wb.shape[0] >= 4096 and wb.is_contiguous():
+        return wb.t().contiguous().t()
+    return wb
+
+
+def _reshape_nonview(t: torch.Tensor, shape: tuple[int, ...]) -> torch.Tensor:
+    """Reshape a fresh contiguous tensor without creating an autograd view (safe for downstream ``mark_dirty``)."""
+    if t.shape == shape:
+        return t
+    if t.is_contiguous() and t.storage_offset() == 0:
+        return torch.empty((), device=t.device, dtype=t.dtype).set_(t.untyped_storage(), 0, shape)
+    return t.reshape(shape)
+
+
 def _out_features(base_w: torch.Tensor | FrozenFP8Weight) -> int:
     return base_w.shape[0] if isinstance(base_w, torch.Tensor) else base_w.out_features
 
@@ -676,7 +695,7 @@ class FrozenLinearWithLoRA(torch.autograd.Function):
         ctx.save_for_backward(*saved)
         ctx.quantized_weight = None if isinstance(base_w, torch.Tensor) else base_w
         ctx.x_shape, ctx.save_meta, ctx.a_shapes = x_shape, save_meta, tuple(a_shapes)
-        return out_2d.view(*x_shape[:-1], _out_features(base_w))
+        return _reshape_nonview(out_2d, (*x_shape[:-1], _out_features(base_w)))
 
     @staticmethod
     @once_differentiable
@@ -694,7 +713,7 @@ class FrozenLinearWithLoRA(torch.autograd.Function):
             da = dwb = None
             if need_da:
                 assert wb_idx is not None and g_slice is not None
-                da = scaled_mm_2d(g_slice, saved[wb_idx], scaling).view(ctx.a_shapes[idx])
+                da = scaled_mm_2d(g_slice, _prepare_dha_wb(g_slice, saved[wb_idx]), scaling).view(ctx.a_shapes[idx])
             if need_dwb:
                 assert a_idx is not None and g_slice is not None
                 dwb = scaled_mm_2d(g_slice.t(), saved[a_idx], scaling)
@@ -781,7 +800,7 @@ class FrozenLinearWithFusedLoRA(torch.autograd.Function):
         ctx.x_shape, ctx.has_x_source_arg, ctx.dropout_p = x_shape, has_x_src, eff_p
         ctx.x_idx, ctx.x_src_kind, ctx.x_src_indices = x_idx, x_src_kind, x_src_indices
         ctx.save_meta, ctx.seeds, ctx.use_triton = save_meta, seeds, use_triton
-        return out_2d.view(*x_shape[:-1], _out_features(base_w))
+        return _reshape_nonview(out_2d, (*x_shape[:-1], _out_features(base_w)))
 
     @staticmethod
     @once_differentiable
@@ -803,7 +822,7 @@ class FrozenLinearWithFusedLoRA(torch.autograd.Function):
             g_slice = grad_2d.narrow(1, offset, length) if (need_dx or need_wa or need_wb) else None
             if need_dx or need_wa:
                 assert wb_idx is not None and g_slice is not None
-                d_ha_i = torch.matmul(g_slice, saved[wb_idx])
+                d_ha_i = torch.matmul(g_slice, _prepare_dha_wb(g_slice, saved[wb_idx]))
                 if need_wa:
                     dwa_items.append((idx, d_ha_i, ctx.seeds[idx], scaling, wa_dtype))
                 if need_dx:

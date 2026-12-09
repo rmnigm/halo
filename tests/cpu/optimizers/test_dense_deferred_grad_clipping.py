@@ -1,6 +1,6 @@
 #!/usr/bin/env python
 """1-GPU dense deferred grad-scale clipping: wiring, exact norm/scale/step parity with Accelerate, fallback for
-non-deferring optimizers, non-finite step skipping, and O(1) training-mode skip guards."""
+non-deferring optimizers, non-finite step skipping, and cached clip parameter guards."""
 
 from types import SimpleNamespace
 
@@ -10,12 +10,11 @@ import torch.nn as nn
 from accelerate import Accelerator
 from accelerate.state import AcceleratorState
 from datasets import Dataset
-from peft import LoraConfig, get_peft_model
 from transformers import Qwen3Config, Qwen3ForCausalLM
 from trl import SFTConfig
 
 from halo.optimizers.adamw_bf16 import AdamWBF16
-from halo.trainers.distributed_trainer import DistributedTrainerMixin, _model_is_training_tree
+from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from halo.trainers.parallelism.grad_clipping import clip_coefficient, local_grad_norm_sq, scale_shards_to_max_norm_
 from halo.trainers.parallelism.mode_setup import ModeSetupMixin
 from halo.trainers.sft import DistributedSFTTrainer
@@ -240,127 +239,27 @@ def test_sft_trainer_1gpu_dense_defers_clip_and_skips_nonfinite_steps(tmp_path):
     assert inner_opt._grad_scale is None and trainer._nonfinite_steps_skipped == 1 and poisoned
     assert all(torch.isfinite(p).all() for p in trainer.model.parameters())
     assert [int(inner_opt.state[p]["step"]) for p in trainer.model.parameters() if p in inner_opt.state][0] == 3
-    assert "zero_grad" not in trainer.model.__dict__ and "train" not in trainer.model.__dict__
 
 
-def _make_train_walk_host(model: nn.Module):
-    class _Base:
-        def training_step(self, m, _inp, _n=None):
-            m.train()
-            return torch.tensor(0.0)
-
-        def prediction_step(self, m, _inp, *_a, **_kw):
-            m.eval()
-            return (None, None, None)
-
-        def evaluate(self, *_a, **_kw):
-            self.model.eval()
-            return {}
-
-    class _Host(DistributedTrainerMixin, _Base):
-        def __init__(self, m):
-            self.model, self.eval_dataset = m, []
-            self._pp_runner = self._trained_model_id = self._clip_all_params_cache = None
-            self._memory_margin_checked, self._window_modules, self._window_end_armed = True, [], True
-            self.accelerator = SimpleNamespace(sync_gradients=False)
-
-        def _needs_custom_accelerator(self):
-            return False
-
-        def _noop(self, *_a):
-            pass
-
-        _accumulate_unmasked_output_tokens = _accumulate_attention_flops = _finish_fsdp2_backward = _noop
-
-        def _extract_output_token_count(self, *_a):
-            return 0
-
-    return _Host(model)
-
-
-def test_training_step_skips_redundant_train_walk_and_respects_eval_evaluate_freeze_and_compiled():
-    calls = [0]
-
-    class _CountingLinear(nn.Linear):
-        def train(self, mode: bool = True):
-            calls[0] += 1
-            return super().train(mode)
-
-    model = nn.Sequential(_CountingLinear(4, 4), _CountingLinear(4, 4))
-    host = _make_train_walk_host(model)
-    host.training_step(model, {})
-    assert calls[0] == 2 and model.training
-    host.training_step(model, {})
-    assert calls[0] == 2
-    model.eval()
-    assert calls[0] == 4
-    host.training_step(model, {})
-    assert model.training and calls[0] == 6
-    host.training_step(model, {})
-    assert calls[0] == 6
-    host.prediction_step(model, {})
-    host.training_step(model, {})
-    assert model.training and calls[0] == 10
-
-    # _cached_clip_params reflects live requires_grad flips.
+def test_cached_clip_params_tracks_requires_grad_param_swap_and_fsdp():
+    model = nn.Sequential(nn.Linear(4, 4), nn.Linear(4, 4))
+    host = _DenseHost(model, AdamWBF16(model.named_parameters(), lr=1e-2))
     assert len(host._cached_clip_params(model)) == 4
     model[0].weight.requires_grad_(False)
     assert len(host._cached_clip_params(model)) == 3
     model[0].weight.requires_grad_(True)
     assert len(host._cached_clip_params(model)) == 4
 
-    # Zero-batch evaluate() invalidates _trained_model_id even if root.training were flipped back externally.
-    m1 = nn.Sequential(_CountingLinear(4, 4))
-    h1 = _make_train_walk_host(m1)
-    calls[0] = 0
-    h1.training_step(m1, {})
-    h1.training_step(m1, {})
-    assert calls[0] == 1 and h1._trained_model_id == id(m1)
-    h1.evaluate()
-    assert h1._trained_model_id is None
-    m1.training = True
-    assert not m1[0].training
-    h1.training_step(m1, {})
-    assert m1[0].training and calls[0] == 3
+    # Replacing the first parameter invalidates the cache without external hooks.
+    new_w = nn.Parameter(torch.randn_like(model[0].weight))
+    model[0].weight = new_w
+    assert host._cached_clip_params(model)[0] is new_w
 
-    # OptimizedModule (_orig_mod) always runs model.train().
-    inner = nn.Sequential(_CountingLinear(4, 4))
-    compiled = nn.Module()
-    compiled._orig_mod = inner
-    h2 = _make_train_walk_host(compiled)
-    before = calls[0]
-    h2.training_step(compiled, {})
-    assert h2._trained_model_id is None and calls[0] == before + 1
-    inner.eval()
-    h2.training_step(compiled, {})
-    assert inner.training and calls[0] == before + 3
-
-
-def test_model_is_training_tree_is_shallow_and_detects_eval_across_wrappers(monkeypatch):
-    base = _tiny_qwen()
-    peft_model = get_peft_model(base, LoraConfig(r=4, target_modules=["q_proj"]))
-
-    def _wrap(inner):
-        m = nn.Module()
-        m.module = inner
-        return m
-
-    wrapped = _wrap(peft_model)
-    for attr in ("modules", "named_modules"):
-        monkeypatch.setattr(nn.Module, attr, lambda *_a, **_kw: (_ for _ in ()).throw(AssertionError("no walk")))
-
-    assert _model_is_training_tree(wrapped) and _model_is_training_tree(peft_model) and _model_is_training_tree(base)
-    for target in (wrapped, peft_model, peft_model.base_model, base, base.model):
-        target.training = False
-        assert not _model_is_training_tree(wrapped)
-        target.training = True
-        assert _model_is_training_tree(wrapped)
-
-    deep: nn.Module = nn.Linear(4, 4).eval()
-    for _ in range(16):
-        deep = _wrap(deep)
-        deep.training = True
-    assert not _model_is_training_tree(deep)
+    # FSDP-wrapped runs bypass caching completely.
+    host._fsdp_wrapped = True
+    other_w = nn.Parameter(torch.randn_like(model[0].weight))
+    model[0].weight = other_w
+    assert host._cached_clip_params(model)[0] is other_w
 
 
 if __name__ == "__main__":

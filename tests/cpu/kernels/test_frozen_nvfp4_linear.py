@@ -133,12 +133,13 @@ def test_triton_kernels_compile_and_sm120_zero_spills(tmp_path, architecture):
             nvfp4._quantize_nvfp4_kernel,
             signature={
                 "x_ptr": "*bf16",
-                "global_ptr": "*fp32",
+                "amax_ptr": "*fp32",
+                "global_out_ptr": "*fp32",
                 "q_ptr": "*u8",
                 "scale_ptr": "*fp8e4nv",
                 **{key: "i32" for key in ("m", "k", "sx0", "sx1", "sq", "k_tiles")},
             },
-            constexprs={"BLOCKS": 128},
+            constexprs={"BLOCKS": 128, "FLOOR": torch.finfo(torch.float32).tiny, "DIVISOR": 2688.0},
         ),
         target=target,
         options={"num_warps": 4, "enable_fp_fusion": False},
@@ -158,20 +159,29 @@ def test_triton_kernels_compile_and_sm120_zero_spills(tmp_path, architecture):
             constexprs={"BK": nvfp4._BWD_FP8_BK, "BN": nvfp4._BWD_FP8_BN},
         ),
         target=target,
-        options={"num_warps": 4, "enable_fp_fusion": False},
+        options={"num_warps": nvfp4._BWD_FP8_NUM_WARPS, "enable_fp_fusion": False},
     )
     assert "cvt.rn.satfinite.e2m1x2.f32" in bwd_fp8.asm["ptx"] and "div.rn.f32" in bwd_fp8.asm["ptx"]
     if architecture == 120:
-        ptx_path = tmp_path / "bwd_fp8.ptx"
-        ptx_path.write_text(bwd_fp8.asm["ptx"])
-        res = subprocess.run(
-            [triton.knobs.nvidia.ptxas.path, "-v", "--regAllocOptLevel=2", "--gpu-name=sm_120a", str(ptx_path), "-o", str(tmp_path / "bwd_fp8.cubin")],
-            capture_output=True,
-            text=True,
-            check=True,
-        )
-        spills = re.findall(r"(\d+) bytes spill stores, (\d+) bytes spill loads", res.stderr)
-        assert spills and all(s == l == "0" for s, l in spills), res.stderr
+        for name, asm in (("quant", quant.asm["ptx"]), ("bwd_fp8", bwd_fp8.asm["ptx"])):
+            ptx_path = tmp_path / f"{name}.ptx"
+            ptx_path.write_text(asm)
+            res = subprocess.run(
+                [
+                    triton.knobs.nvidia.ptxas.path,
+                    "-v",
+                    "--regAllocOptLevel=2",
+                    "--gpu-name=sm_120a",
+                    str(ptx_path),
+                    "-o",
+                    str(tmp_path / f"{name}.cubin"),
+                ],
+                capture_output=True,
+                text=True,
+                check=True,
+            )
+            spills = re.findall(r"(\d+) bytes spill stores, (\d+) bytes spill loads", res.stderr)
+            assert spills and all(s == l == "0" for s, l in spills), f"{name}: {res.stderr}"
 
 
 def test_quantize_bwd_from_fp8_streaming_and_prequant_mm(monkeypatch):
@@ -191,6 +201,10 @@ def test_quantize_bwd_from_fp8_streaming_and_prequant_mm(monkeypatch):
 
     monkeypatch.setattr(fl, "supports_frozen_nvfp4_device", lambda _d: True)
     with env_pinned("HALO_FROZEN_FP8_BWD_NVFP4", "1"):
+        # lm_head-like out_features % 64 == 0 (K_bwd = 202048) with in_features % 128 == 0 is eligible.
+        assert fl.supports_frozen_fp8_bwd_nvfp4(torch.device("cpu"), 202_048, 6_656)
+        assert not fl.supports_frozen_fp8_bwd_nvfp4(torch.device("cpu"), 202_048, 64)
+        assert not fl.supports_frozen_fp8_bwd_nvfp4(torch.device("cpu"), 96, 128)
         dx_stream = fp8_rowwise_backward_dx(dy, fw)
         assert fw.w_nvfp4_bwd_cache is None and fw.w_col_cache is None and torch.equal(dx_stream, dx_pre)
     with env_pinned("HALO_FROZEN_FP8_BWD_NVFP4", "0"):

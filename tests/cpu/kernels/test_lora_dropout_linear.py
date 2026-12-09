@@ -63,6 +63,14 @@ def test_supports_predicate_seeds_splits_and_validation(monkeypatch):
 
     g1, g2 = torch.Generator().manual_seed(12345), torch.Generator().manual_seed(12345)
     assert kernels.sample_lora_dropout_seeds(3, generator=g1) == kernels.sample_lora_dropout_seeds(3, generator=g2)
+    torch.manual_seed(77)
+    s_a = kernels.sample_lora_dropout_seeds(2)
+    rng_state = torch.get_rng_state()
+    s_b = kernels.sample_lora_dropout_seeds(3)
+    torch.set_rng_state(rng_state)
+    assert kernels.sample_lora_dropout_seeds(3) == s_b
+    torch.manual_seed(77)
+    assert kernels.sample_lora_dropout_seeds(2) == s_a and all(0 <= v < (1 << 63) for v in s_a)
     for raw, norm in ((0, 0), (1 << 63, -(1 << 63)), ((1 << 64) - 1, -1)):
         assert kernels._normalize_seed(raw) == norm
     for p, th in ((0.0, 0), (1.0, 65536), (0.05, round(0.05 * 65536))):
@@ -71,7 +79,7 @@ def test_supports_predicate_seeds_splits_and_validation(monkeypatch):
         sk, ktps = kernels._resolve_fwd_split_k(4096, k, 64, 64)
         sm, mtps = kernels._resolve_dwa_split_m(4096, k, 64, 64)
         assert sk >= 2 and (sk - 1) * ktps < triton.cdiv(k, 64) <= sk * ktps
-        assert sm >= 2 and (sm - 1) * mtps < triton.cdiv(4096, 64) <= sm * mtps
+        assert (sm == 1 if k == 19968 else sm >= 2) and (sm - 1) * mtps < triton.cdiv(4096, 64) <= sm * mtps
 
     xe, wse = torch.randn(12, 32, requires_grad=True), [torch.randn(r, 32, requires_grad=True) for r in (8, 16)]
     outs = kernels.fused_dropout_lora_a_group(xe, wse, p=0.5, training=False)

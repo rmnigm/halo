@@ -20,11 +20,11 @@ from halo.kernels.frozen_lora_linear import (
     scaled_mm_rowwise,
     transpose_fp8_col_major,
 )
-from halo.kernels.frozen_nvfp4_linear import nvfp4_mm
+from halo.kernels.frozen_nvfp4_linear import nvfp4_mm_prequant, quantize_bwd_from_fp8, quantize_nvfp4_swizzled
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 
-# Liger FLCE already syncs on target_mask.sum().item(), so compacting masked rows pays off down to short sequences.
-_SPARSE_COMPACTION_MIN_TOKENS = 128
+# Compact masked rows only once the head GEMM is large enough to outweigh nonzero() host-sync overhead.
+_SPARSE_COMPACTION_MIN_TOKENS = 2048
 # Transient logits cap (~789 MiB for chunk_size=2048 bf16 at V=202,048), preventing 16x lm_head reread thrashing.
 _TARGET_LOGITS_BYTES = 800 * 1024 * 1024
 
@@ -113,6 +113,10 @@ class _FrozenQuantizedMuseHeadLoss(torch.autograd.Function):
         token_accuracy_1d = torch.zeros(num_tokens, dtype=torch.float32, device=device)
         grad_input = torch.empty_like(x_2d) if needs_dx else None
         w_bwd: torch.Tensor | None = None
+        w_nvfp4: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = quantized_weight.w_nvfp4_bwd_cache
+        use_nvfp4_bwd = w_nvfp4 is not None or (
+            quantized_weight.w_col_cache is None and quantized_weight.uses_nvfp4_bwd_cache
+        )
         use_triton_ce = x_2d.is_cuda
         block_size = min(MAX_FUSED_SIZE, triton.next_power_of_2(max(vocab, 1))) if use_triton_ce else 0
         num_warps = 32 if not is_hip() else 16
@@ -171,10 +175,18 @@ class _FrozenQuantizedMuseHeadLoss(torch.autograd.Function):
 
             if needs_dx:
                 assert grad_input is not None and d_logits is not None
-                if quantized_weight.w_nvfp4_bwd_cache is not None:
-                    w_nv, scale_nv, global_nv = quantized_weight.w_nvfp4_bwd_cache
-                    grad_input[start_idx:end_idx].copy_(nvfp4_mm(d_logits, w_nv, scale_nv, global_nv))
+                if use_nvfp4_bwd:
+                    q_dy, s_dy, g_dy = quantize_nvfp4_swizzled(d_logits)
                     del d_logits
+                    if w_nvfp4 is None:
+                        w_nvfp4 = quantize_bwd_from_fp8(
+                            quantized_weight.w_fp8,
+                            quantized_weight.w_scale,
+                            out_dtype=quantized_weight.orig_dtype,
+                            global_scale=quantized_weight.nvfp4_bwd_global_scale,
+                        )
+                    grad_input[start_idx:end_idx].copy_(nvfp4_mm_prequant(q_dy, s_dy, g_dy, *w_nvfp4, dtype))
+                    del q_dy, s_dy, g_dy
                 else:
                     dy_fp8, scale_dy = scale_and_quantize_rowwise_fp8(d_logits, quantized_weight.w_scale_norm)
                     del d_logits
@@ -196,7 +208,7 @@ class _FrozenQuantizedMuseHeadLoss(torch.autograd.Function):
             else:
                 del d_logits
 
-        del w_bwd
+        del w_bwd, w_nvfp4
         valid_count = (targets_1d != ignore_index).sum()
         token_accuracy = torch.where(
             valid_count > 0,

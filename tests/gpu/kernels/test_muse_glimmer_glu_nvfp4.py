@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+from unittest.mock import patch
+
 import torch
 import torch.nn as nn
 
@@ -32,8 +35,7 @@ from tests.common.numerics import fro_rel_err
 _NVFP4_QUANT_REL_TOL = 0.14
 _DX_VS_UNFUSED_REL_TOL = 0.09
 _KERNEL_FUNCTIONS = (
-    _gn._global_scale_from_ema_kernel,
-    _gn._update_amax_ema_kernel,
+    _gn._advance_amax_ema_kernel,
     _gn._packed_silu_mul_bwd_nvfp4_kernel,
 )
 
@@ -92,11 +94,13 @@ def _check_bwd_nvfp4_parity_and_ema_lifecycle() -> None:
                 actual_amax = dgu.abs().amax().float().item()
                 if step == 0:
                     assert prequant is None and amax is not None and fp8_w.dgu_amax_ema is not None
+                    assert fp8_w.dgu_amax_ema.shape == (3,) and fp8_w.dgu_amax_ema[2].item() == 0.0
                     assert abs(amax.item() - actual_amax) <= 1e-6
-                    assert abs(fp8_w.dgu_amax_ema.item() - actual_amax) <= 1e-6
+                    assert abs(fp8_w.dgu_amax_ema[0].item() - actual_amax) <= 1e-6
                     prev_ema = actual_amax
                 else:
                     assert prequant is not None and amax is None and prev_ema is not None
+                    assert fp8_w.dgu_amax_ema[2].item() == 0.0
                     q, scales, gs = prequant
                     assert q.dtype == torch.float4_e2m1fn_x2 and q.shape == (n_rows, width)
                     assert scales.dtype == torch.float8_e4m3fn
@@ -105,7 +109,7 @@ def _check_bwd_nvfp4_parity_and_ema_lifecycle() -> None:
                     assert torch.equal(scales.view(torch.uint8), swizzle_nvfp4_scales(logical).view(torch.uint8))
                     assert fro_rel_err(_dequantize_eager(q, scales, gs), dgu) < _NVFP4_QUANT_REL_TOL
                     expected_ema = max(actual_amax, 0.5 * prev_ema)
-                    assert abs(fp8_w.dgu_amax_ema.item() - expected_ema) <= 1e-5 * max(1.0, expected_ema)
+                    assert abs(fp8_w.dgu_amax_ema[0].item() - expected_ema) <= 1e-5 * max(1.0, expected_ema)
                     prev_ema = expected_ema
 
     fp8_edge = FrozenFP8Weight.from_tensor(torch.randn(256, 128, device="cuda", generator=gen, dtype=torch.bfloat16))
@@ -114,19 +118,24 @@ def _check_bwd_nvfp4_parity_and_ema_lifecycle() -> None:
         torch.zeros(32, 128, device="cuda", dtype=torch.bfloat16),
         fp8_edge,
     )
-    assert pq0 is None and amax0 is not None and amax0.item() == 0.0 and fp8_edge.dgu_amax_ema.item() == 0.0
+    assert pq0 is None and amax0 is not None and amax0.item() == 0.0 and fp8_edge.dgu_amax_ema[0].item() == 0.0
     gu_nz = torch.randn(32, 256, device="cuda", generator=gen, dtype=torch.bfloat16) * 0.5
     dout_nz = torch.randn(32, 128, device="cuda", generator=gen, dtype=torch.bfloat16) * 0.5
     dgu1, pq1, _ = packed_silu_mul_bwd_nvfp4(gu_nz, dout_nz, fp8_edge)
     assert pq1 is not None and fro_rel_err(_dequantize_eager(*pq1), dgu1) < _NVFP4_QUANT_REL_TOL
-    ema_before_nan = fp8_edge.dgu_amax_ema.item()
+    ema_before_nan = fp8_edge.dgu_amax_ema[0].item()
     dout_nan = dout_nz.clone()
     dout_nan[3, 7] = float("nan")
     _, pq_nan, _ = packed_silu_mul_bwd_nvfp4(gu_nz, dout_nan, fp8_edge)
-    assert pq_nan is not None and fp8_edge.dgu_amax_ema.item() == ema_before_nan
+    assert pq_nan is not None and fp8_edge.dgu_amax_ema[0].item() == ema_before_nan
     dgu_rec, pq_rec, _ = packed_silu_mul_bwd_nvfp4(gu_nz, dout_nz, fp8_edge)
     assert pq_rec is not None and torch.isfinite(_dequantize_eager(*pq_rec)).all()
     assert fro_rel_err(_dequantize_eager(*pq_rec), dgu_rec) < _NVFP4_QUANT_REL_TOL
+    fp8_nan0 = FrozenFP8Weight.from_tensor(torch.randn(256, 128, device="cuda", generator=gen, dtype=torch.bfloat16))
+    _, _, amax_nan0 = packed_silu_mul_bwd_nvfp4(gu_nz, dout_nan, fp8_nan0)
+    assert amax_nan0 is not None and torch.isnan(amax_nan0) and fp8_nan0.dgu_amax_ema[0].item() == 0.0
+    _, pq_nan0_rec, _ = packed_silu_mul_bwd_nvfp4(gu_nz, dout_nz, fp8_nan0)
+    assert pq_nan0_rec is not None and torch.isfinite(_dequantize_eager(*pq_nan0_rec)).all()
 
 
 def _check_end_to_end_autograd_cached_and_streaming() -> None:
@@ -140,6 +149,19 @@ def _check_end_to_end_autograd_cached_and_streaming() -> None:
         ("muse_128_streaming", 128, 6656, 19968, False, True, True),
     )
     with env_pinned("HALO_FROZEN_FP8_BASE", "1"), env_pinned("HALO_FROZEN_FP8_BWD_NVFP4", "1"):
+        fp8_gate = FrozenFP8Weight.from_tensor(
+            torch.randn(512, 256, device="cuda", generator=gen, dtype=torch.bfloat16) * (256**-0.5)
+        )
+        fp8_gate.cache_col_major()
+        gu_short = torch.randn(1024, 512, device="cuda", generator=gen, dtype=torch.bfloat16, requires_grad=True)
+        y_short, fp8_short, gu_saved_short = packed_silu_mul_fused(
+            gu_short, emit_fp8=True, save_fp8_gu=True, nvfp4_weight=fp8_gate
+        )
+        assert fp8_short is not None and gu_saved_short is not None
+        y_short.backward(torch.randn_like(y_short))
+        assert fp8_gate.dgu_amax_ema is None
+        del fp8_gate, gu_short, y_short
+
         for label, m, hidden, width, cache_bwd, emit_fp8, save_gu in configs:
             w = torch.randn(2 * width, hidden, device="cuda", generator=gen, dtype=torch.bfloat16) * (hidden**-0.5)
             fp8_fused, fp8_ref = FrozenFP8Weight.from_tensor(w), FrozenFP8Weight.from_tensor(w)
@@ -153,40 +175,48 @@ def _check_end_to_end_autograd_cached_and_streaming() -> None:
             )
             specs = ((0, width, 1.5), (width, width, 1.5))
 
-            for step in range(2 if width == 19968 else 4):
-                x_base = torch.randn(m, hidden, device="cuda", generator=gen, dtype=torch.bfloat16)
-                cot = torch.randn(m, width, device="cuda", generator=gen, dtype=torch.bfloat16) * (0.5 + 0.3 * step)
+            min_tok_ctx = (
+                patch.object(_gn, "GLU_NVFP4_MIN_TOKENS", 1) if m < _gn.GLU_NVFP4_MIN_TOKENS else nullcontext()
+            )
+            with min_tok_ctx:
+                for step in range(2 if width == 19968 else 4):
+                    x_base = torch.randn(m, hidden, device="cuda", generator=gen, dtype=torch.bfloat16)
+                    cot_raw = torch.randn(m, width, device="cuda", generator=gen, dtype=torch.bfloat16)
+                    cot = cot_raw * (0.5 + 0.3 * step)
 
-                xf, *loraf = (t.clone().requires_grad_(True) for t in (x_base, *lora_base))
-                gu_f = FrozenLinearWithFusedLoRA.apply(xf, fp8_fused, specs, 0.0, *loraf)
-                y_f, fp8_f, gu_saved = packed_silu_mul_fused(
-                    gu_f, emit_fp8=emit_fp8, save_fp8_gu=save_gu, nvfp4_weight=fp8_fused
-                )
-                assert (gu_saved is not None) == save_gu
-                y_f.backward(cot)
+                    xf, *loraf = (t.clone().requires_grad_(True) for t in (x_base, *lora_base))
+                    gu_f = FrozenLinearWithFusedLoRA.apply(xf, fp8_fused, specs, 0.0, *loraf)
+                    y_f, fp8_f, gu_saved = packed_silu_mul_fused(
+                        gu_f, emit_fp8=emit_fp8, save_fp8_gu=save_gu, nvfp4_weight=fp8_fused
+                    )
+                    assert (gu_saved is not None) == save_gu
+                    y_f.backward(cot)
+                    assert fp8_fused.dgu_amax_ema is not None
 
-                xr, *lorar = (t.clone().requires_grad_(True) for t in (x_base, *lora_base))
-                gu_r = FrozenLinearWithFusedLoRA.apply(xr, fp8_ref, specs, 0.0, *lorar)
-                if save_gu:
-                    y_r, xfp8_r, sxf_r, _, _ = packed_silu_mul_with_fp8_saved(gu_r)
-                    assert fp8_f is not None and torch.equal(fp8_f[0].view(torch.uint8), xfp8_r.view(torch.uint8))
-                    assert torch.equal(fp8_f[1], sxf_r)
-                elif emit_fp8:
-                    y_r, xfp8_r, sxf_r = packed_silu_mul_with_fp8(gu_r)
-                    assert fp8_f is not None and torch.equal(fp8_f[0].view(torch.uint8), xfp8_r.view(torch.uint8))
-                    assert torch.equal(fp8_f[1], sxf_r)
-                else:
-                    y_r = torch.nn.functional.silu(gu_r[:, :width].float()).mul(gu_r[:, width:].float()).to(gu_r.dtype)
-                    assert fp8_f is None
-                y_r.backward(cot)
+                    xr, *lorar = (t.clone().requires_grad_(True) for t in (x_base, *lora_base))
+                    gu_r = FrozenLinearWithFusedLoRA.apply(xr, fp8_ref, specs, 0.0, *lorar)
+                    if save_gu:
+                        y_r, xfp8_r, sxf_r, _, _ = packed_silu_mul_with_fp8_saved(gu_r)
+                        assert fp8_f is not None and torch.equal(fp8_f[0].view(torch.uint8), xfp8_r.view(torch.uint8))
+                        assert torch.equal(fp8_f[1], sxf_r)
+                    elif emit_fp8:
+                        y_r, xfp8_r, sxf_r = packed_silu_mul_with_fp8(gu_r)
+                        assert fp8_f is not None and torch.equal(fp8_f[0].view(torch.uint8), xfp8_r.view(torch.uint8))
+                        assert torch.equal(fp8_f[1], sxf_r)
+                    else:
+                        y_r = torch.nn.functional.silu(gu_r[:, :width].float()).mul(gu_r[:, width:].float()).to(
+                            gu_r.dtype
+                        )
+                        assert fp8_f is None
+                    y_r.backward(cot)
 
-                assert torch.equal(y_f, y_r), f"{label} step {step}: forward mismatch"
-                for lf, lr in zip(loraf, lorar, strict=True):
-                    assert fro_rel_err(lf.grad, lr.grad) < 1e-3, f"{label} step {step}: LoRA grad mismatch"
-                assert fro_rel_err(xf.grad, xr.grad) < _DX_VS_UNFUSED_REL_TOL, (
-                    f"{label} step {step}: dX rel err {fro_rel_err(xf.grad, xr.grad):.4f}"
-                )
-                assert not _fl._precomputed_grad_nvfp4._entries, f"{label} step {step}: leaked NVFP4 handoff entry"
+                    assert torch.equal(y_f, y_r), f"{label} step {step}: forward mismatch"
+                    for lf, lr in zip(loraf, lorar, strict=True):
+                        assert fro_rel_err(lf.grad, lr.grad) < 1e-3, f"{label} step {step}: LoRA grad mismatch"
+                    assert fro_rel_err(xf.grad, xr.grad) < _DX_VS_UNFUSED_REL_TOL, (
+                        f"{label} step {step}: dX rel err {fro_rel_err(xf.grad, xr.grad):.4f}"
+                    )
+                    assert not _fl._precomputed_grad_nvfp4._entries, f"{label} step {step}: leaked NVFP4 handoff entry"
             del fp8_fused, fp8_ref, w
 
 

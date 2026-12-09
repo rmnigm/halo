@@ -132,11 +132,16 @@ def test_frozen_linear_autograd_parity_gradcheck_and_edges(dtype):
     specs, cot = ((0, 48, 2.0), (48, 80, 0.5)), torch.randn(2, 12, 128, dtype=dtype)
     fl.FrozenLinearWithLoRA.apply(xr, w, specs, *refs).backward(cot)
     out_fp8 = fl.FrozenLinearWithLoRA.apply(xf, fp8_w, specs, *fp8s)
+    assert out_fp8._base is None
     out_fp8.backward(cot)
     assert fro_rel_err(xf.grad, xr.grad) < 0.05 and all(torch.equal(f.grad, r.grad) for f, r in zip(fp8s, refs, strict=True))
 
-    # 1D + empty batch edges + dropout error on CPU.
+    # 3D output of FrozenLinearWithFusedLoRA is also a non-view (safe for downstream in-place mark_dirty ops).
+    x3 = torch.randn(2, 4, 64, dtype=dtype, requires_grad=True)
     wab, wbb = torch.randn(8, 64, dtype=dtype, requires_grad=True), torch.randn(128, 8, dtype=dtype, requires_grad=True)
+    out3 = fl.FrozenLinearWithFusedLoRA.apply(x3, fp8_w, ((0, 128, 1.5),), 0.0, wab, wbb)
+    assert out3._base is None and out3.shape == (2, 4, 128)
+    # 1D + empty batch edges + dropout error on CPU.
     x1 = torch.randn(64, dtype=dtype, requires_grad=True)
     fl.FrozenLinearWithFusedLoRA.apply(x1, fp8_w, ((0, 128, 1.5),), 0.0, wab, wbb).sum().backward()
     assert x1.grad.shape == (64,) and wab.grad.shape == (8, 64) and wbb.grad.shape == (128, 8)
@@ -315,6 +320,40 @@ def test_warmup_bwd_cache_and_scaled_mm_epilogue(monkeypatch):
     for sc in (0.0, 1.0, 2.5):
         _close(fl.scaled_mm_2d(a, b, sc), (a @ b) * sc, atol=1e-2, rtol=1e-2)
     assert torch.equal(fl.scaled_mm_2d(torch.empty(4, 0, dtype=BF16), torch.empty(0, 6, dtype=BF16), 2.0), torch.zeros(4, 6, dtype=BF16))
+
+    # _prepare_dha_wb switches to col-major only on CUDA for non-pow2 M > 8192 and K >= 4096.
+    wb_big = torch.empty((4096, 8), dtype=BF16)
+    assert fl._prepare_dha_wb(torch.empty((10240, 4096), dtype=BF16), wb_big) is wb_big
+    with patch.object(torch.Tensor, "is_cuda", True):
+        assert fl._prepare_dha_wb(torch.empty((8192, 4096), dtype=BF16), wb_big) is wb_big
+        cm = fl._prepare_dha_wb(torch.empty((10240, 4096), dtype=BF16), wb_big)
+        assert cm.shape == wb_big.shape and cm.stride() == (1, 4096)
+
+
+def test_packed_info_passthrough_and_dispatch_plan_invalidation(monkeypatch):
+    blk = _build_peft(lora_dropout=0.0).to(BF16)
+    mlp = blk.base_model.model.mlp
+    projs = (mlp.gate_proj, mlp.up_proj)
+    x = torch.randn(2, 4, 64, dtype=BF16)
+    info = pl.resolve_packable_projections(mlp, _A_GU, projs, x, require_cuda=False, use_fp8=True)
+    assert info is not None and isinstance(info[0], pl.FrozenQuantizedPackedBase)
+    with patch.object(pl, "resolve_packable_projections", side_effect=AssertionError("must reuse packed_info")):
+        out = pl.run_packed_projection(mlp, _A_GU, projs, x, require_cuda=False, use_fp8=True, packed_info=info)
+    assert out is not None and out.shape == (2, 4, 256)
+
+    # Cached dispatch_plan builds on fused path and invalidates on hook or scaling mutation.
+    monkeypatch.setattr(pl, "supports_fused_lora_dropout_linear", lambda *_a, **_kw: True)
+    y1 = pl.forward_packed_projections(x, info[0], projs, info[1], info[2])
+    assert info[0].dispatch_plan is not None
+    y2 = pl.forward_packed_projections(x, info[0], projs, info[1], info[2])
+    assert torch.equal(y1, y2)
+    h = mlp.gate_proj.lora_A["default"].register_forward_hook(lambda *_a: None)
+    try:
+        assert not pl._cached_dispatch_matches(info[0].dispatch_plan, False, x, x.device, x.dtype, info[0].in_features)
+    finally:
+        h.remove()
+    mlp.gate_proj.scaling["default"] *= 2.0
+    assert not pl._cached_dispatch_matches(info[0].dispatch_plan, False, x, x.device, x.dtype, info[0].in_features)
 
 
 if __name__ == "__main__":

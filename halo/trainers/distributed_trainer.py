@@ -107,33 +107,6 @@ logger = logging.getLogger(__name__)
 
 # Peak-allocated device fraction: a rank this close to full after the first optimizer step OOMs on a later backward.
 MEMORY_MARGIN_WARN_RATIO = 0.92
-# Shallow wrapper links checked by ``_model_is_training_tree`` so training_step avoids walking all submodules.
-_WRAPPER_CHAIN_ATTRS = ("module", "_orig_mod", "base_model", "model")
-_MAX_WRAPPER_WALK = 16
-
-
-def _model_is_training_tree(model: nn.Module) -> bool:
-    """O(1) shallow check that ``model`` and its outer wrapper chain are in training mode without walking submodules.
-    Fails closed (returns ``False``) if unvisited wrapper nodes remain past ``_MAX_WRAPPER_WALK``."""
-    stack: list[nn.Module] = [model]
-    seen: set[int] = set()
-    while stack:
-        cur = stack.pop()
-        cid = id(cur)
-        if cid in seen:
-            continue
-        if len(seen) >= _MAX_WRAPPER_WALK:
-            return False
-        if not cur.training:
-            return False
-        seen.add(cid)
-        inner_attr = getattr(type(cur), "_toolkit_inner_model_attr", None)
-        attrs = (inner_attr, *_WRAPPER_CHAIN_ATTRS) if inner_attr else _WRAPPER_CHAIN_ATTRS
-        for attr in attrs:
-            cand = getattr(cur, attr, None)
-            if isinstance(cand, nn.Module) and id(cand) not in seen:
-                stack.append(cand)
-    return True
 
 
 def thin_memory_margin_message(peak_bytes: int, total_bytes: int, rank: int) -> str | None:
@@ -329,8 +302,6 @@ class DistributedTrainerMixin(
         self._device_mesh = None
         self._fsdp_wrapped = False
         self._param_id_caches = {}
-        self._clip_all_params_cache = None
-        self._trained_model_id = None
         self._window_modules = []
         self._window_end_armed = True
         self._warned_empty_labels = False
@@ -564,8 +535,6 @@ class DistributedTrainerMixin(
         config = self.parallelism_config
         # FSDP2 replaces managed Parameter objects, so an id memoized pre-wrap names a dead object.
         self._param_id_caches.clear()
-        self._clip_all_params_cache = None
-        self._trained_model_id = None
         self._install_grad_accum_window()
         self._install_ep_gradient_checkpointing()
         # The reference passes run under peft's disable_adapter(): it must drop the native expert adapters too,
@@ -657,26 +626,6 @@ class DistributedTrainerMixin(
         self._warn_once_on_thin_memory_margin()
         # HF sets sync_gradients before every training_step, so this is the window's last microbatch.
         self._set_window_end(self.accelerator.sync_gradients)
-        # HF's Trainer.training_step calls model.train() on every microbatch, recursively walking all modules even
-        # when already in training mode; skip the walk when the outer wrapper chain stayed in train mode.
-        skip_train_walk = (
-            isinstance(model, nn.Module)
-            and getattr(self, "_trained_model_id", None) == id(model)
-            and not hasattr(model, "_orig_mod")
-            and "train" not in model.__dict__
-            and type(model).train is nn.Module.train
-            and _model_is_training_tree(model)
-        )
-        if skip_train_walk:
-
-            def _fast_train(mode: bool = True):
-                if mode:
-                    return model
-                model.__dict__.pop("train", None)
-                self._trained_model_id = None
-                return model.train(mode)
-
-            model.__dict__["train"] = _fast_train
         try:
             loss = super().training_step(model, inputs, num_items_in_batch)
         except torch.OutOfMemoryError as e:
@@ -688,13 +637,6 @@ class DistributedTrainerMixin(
                 f"context tearing down; diagnose this OOM, not those. {e}"
             )
             raise
-        finally:
-            if skip_train_walk:
-                model.__dict__.pop("train", None)
-        if isinstance(model, nn.Module):
-            self._trained_model_id = (
-                id(model) if (not hasattr(model, "_orig_mod") and _model_is_training_tree(model)) else None
-            )
         self._finish_fsdp2_backward(model)
         if self.accelerator.sync_gradients:
             free_retired_ep_buffers()
@@ -718,7 +660,6 @@ class DistributedTrainerMixin(
 
     def prediction_step(self, model, inputs, prediction_loss_only=True, ignore_keys=None):
         """Under PP the eval step must run through the schedule (no rank holds the whole model)."""
-        self._trained_model_id = None
         if self._pp_runner is not None:
             return self._pp_prediction_step(inputs, prediction_loss_only)
         return super().prediction_step(model, inputs, prediction_loss_only, ignore_keys=ignore_keys)

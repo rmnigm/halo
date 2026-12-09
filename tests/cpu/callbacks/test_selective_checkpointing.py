@@ -14,7 +14,6 @@ from halo.callbacks.factory import build_run_callbacks
 from halo.callbacks.gradient_checkpointing_plan import MemoryReader
 from halo.callbacks.selective_checkpointing import (
     FP8_COL_CACHE_SAFETY_RESERVE_BYTES,
-    NVFP4_BWD_TRADE_MIN_LAYER_BYTES,
     SelectiveCheckpointingCallback,
     _predict_selective_peak,
     _resolve_selective_checkpointed_layers,
@@ -25,6 +24,7 @@ from halo.models.gradient_checkpointing import enable_scoped_gradient_checkpoint
 from halo.models.gradient_checkpointing_plan import (
     StepMemory,
     apply_checkpointed_layer_indices,
+    plan_budget_bytes_fixed_slack,
     plan_budget_bytes_for_fraction,
     plan_layers,
     predict_peak_for_count,
@@ -106,6 +106,10 @@ def test_predict_peak_for_count_and_budget_fraction():
     step = _sm()
     preds = tuple(predict_peak_for_count(step, 10, c) for c in (10, 7, 0))
     assert preds == (1000, 1300, 1900) and plan_budget_bytes_for_fraction(_sm(res=1250), 10_000, 0.85) == 6800
+    assert plan_budget_bytes_fixed_slack(_sm(res=1250), 10_000, 0.90) == 9150
+    assert plan_budget_bytes_fixed_slack(_sm(res=1000), 10_000, 0.90) == 9200
+    assert plan_budget_bytes_fixed_slack(_sm(res=1000), 10_000, 1.0) == 10_000
+    assert plan_budget_bytes_fixed_slack(_sm(res=1250, non_torch=100), 10_000, 1.0) == 9650
     with pytest.raises(ValueError, match="checkpointed_count"):
         predict_peak_for_count(step, 10, 11)
 
@@ -237,7 +241,7 @@ def test_selective_checkpointing_callback_frees_two_layers_and_scales_packed_row
 
 def test_selective_checkpointing_fp8_col_cache_headroom_and_safety_reserve():
     gib = 2**30
-    assert 2 * gib == FP8_COL_CACHE_SAFETY_RESERVE_BYTES
+    assert 1 * gib == FP8_COL_CACHE_SAFETY_RESERVE_BYTES
     model = _tiny_qwen3(layers=8).bfloat16()
     layers, x = plan_layers(model), torch.randn(1, 4, 64, dtype=torch.bfloat16)
     mlp = layers[0].mlp
@@ -276,9 +280,8 @@ def test_selective_checkpointing_fp8_col_cache_headroom_and_safety_reserve():
         assert (fw0.w_col_cache is not None) is (exp_cached == 1)
 
 
-def test_selective_checkpointing_nvfp4_bwd_trade_rules(monkeypatch):
+def test_selective_checkpointing_nvfp4_bwd_leftover_headroom_without_layer_trade(monkeypatch):
     gib = 2**30
-    assert 2 * gib == NVFP4_BWD_TRADE_MIN_LAYER_BYTES
     torch.manual_seed(0)
     kw = {
         "vocab_size": 256,
@@ -309,36 +312,22 @@ def test_selective_checkpointing_nvfp4_bwd_trade_rules(monkeypatch):
 
     with env_pinned("HALO_FROZEN_FP8_BWD_NVFP4", "1"):
         nv_bytes = fw.col_cache_bytes
-        # 16k-like: layer_recompute >= 2 GiB, sliding layers uncheckpointed -> trade sliding for NVFP4, keep full_attn.
+        assert nv_bytes == fl.nvfp4_quantized_nbytes(128, 512)
+        # With checkpointing active and leftover headroom > 1 GiB reserve + nv_bytes, cache NVFP4 without trading layers.
         step_16k = _sm(
             peak=40 * gib, head=36 * gib, bwd=40 * gib, rec=int(2.5 * gib), inp=int(0.1 * gib), res=40 * gib
         )
-        # Baseline budget allows 4 uncheckpointed layers (2 full_attn + 2 sliding): 40 + 3 * 2.4 = 47.2 GiB.
-        budget_16k = int(47.5 * gib)
+        # 4 uncheckpointed layers predict 40 + 3 * 2.4 = 47.2 GiB; 48.5 GiB leaves 1.3 GiB > 1 GiB + nv_bytes.
         fw.clear_col_major_cache()
-        res_16k = _run_probe(model, step_16k, max_tok=16, meas_tok=16, total=budget_16k, base=30 * gib)
-        assert res_16k.cached_fp8_col_count == 1 and fw.w_nvfp4_bwd_cache is not None
-        assert {3, 7}.isdisjoint(res_16k.checkpointed_indices)
+        res_fit = _run_probe(model, step_16k, max_tok=16, meas_tok=16, total=int(48.5 * gib), base=30 * gib)
+        assert len(res_fit.checkpointed_indices) == 4 and {3, 7}.isdisjoint(res_fit.checkpointed_indices)
+        assert res_fit.cached_fp8_col_count == 1 and fw.w_nvfp4_bwd_cache is not None
 
-        # 32k-like: only full_attention layers uncheckpointed (2/2) -> never trade full_attention layers away.
-        step_32k = _sm(
-            peak=60 * gib, head=55 * gib, bwd=60 * gib, rec=int(5.2 * gib), inp=int(0.2 * gib), res=60 * gib
-        )
-        # Baseline allows 2 uncheckpointed (both full_attn: 60 + 1*5.0 = 65 GiB), leaving 1.5 GiB < 2 GiB reserve.
-        budget_32k = int(66.5 * gib)
+        # Without > 1 GiB reserve leftover, never trade away uncheckpointed layers for NVFP4 cache.
         fw.clear_col_major_cache()
-        res_32k = _run_probe(model, step_32k, max_tok=16, meas_tok=16, total=budget_32k, base=50 * gib)
-        assert {3, 7}.isdisjoint(res_32k.checkpointed_indices)
-        assert res_32k.cached_fp8_col_count == 0 and fw.w_nvfp4_bwd_cache is None
-
-        # 8k-like: layer_recompute < 2 GiB with checkpointing active -> do not trade layers away.
-        step_8k = _sm(peak=40 * gib, head=36 * gib, bwd=40 * gib, rec=int(1.3 * gib), inp=int(0.1 * gib), res=40 * gib)
-        # Baseline allows 4 uncheckpointed (40 + 3*1.2 = 43.6 GiB), leaving 1.0 GiB < 2 GiB reserve.
-        budget_8k = int(44.6 * gib)
-        fw.clear_col_major_cache()
-        res_8k = _run_probe(model, step_8k, max_tok=16, meas_tok=16, total=budget_8k, base=30 * gib)
-        assert len(res_8k.checkpointed_indices) == 4 and res_8k.cached_fp8_col_count == 0
-        assert nv_bytes == fl.nvfp4_quantized_nbytes(128, 512)
+        res_tight = _run_probe(model, step_16k, max_tok=16, meas_tok=16, total=int(47.5 * gib), base=30 * gib)
+        assert len(res_tight.checkpointed_indices) == 4 and {3, 7}.isdisjoint(res_tight.checkpointed_indices)
+        assert res_tight.cached_fp8_col_count == 0 and fw.w_nvfp4_bwd_cache is None
 
 
 if __name__ == "__main__":

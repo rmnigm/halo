@@ -46,6 +46,7 @@ _KERNELS = (
     mk._fused_post_norm_add_pre_norm_bwd_kernel,
     mk._qk_norm_rope_fwd_kernel,
     mk._qk_norm_rope_bwd_kernel,
+    mk._qkvg_norm_rope_bwd_kernel,
     mk._sigmoid_mul_fwd_kernel,
     mk._sigmoid_mul_bwd_kernel,
     mk._packed_silu_mul_fp8_fwd_kernel,
@@ -276,6 +277,22 @@ def _check_warmup_prevents_mid_step_recompilation() -> None:
             for c, s in ((cos, sin), (None, None)):
                 oq, ok = mk.qk_norm_rope(q, k, c, s, _RMS_EPS, _QK_SCALE, head_first=hf)
                 (oq.sum() + ok.sum()).backward()
+        for c, s in ((cos, sin), (None, None)):
+            for emit_amax in (False, True):
+                qkvg = _cr(1, seq, 2 * _HQ * _D + 2 * _HK * _D, grad=True)
+                oqkvg = mk.qkvg_norm_rope_inplace(
+                    qkvg,
+                    c,
+                    s,
+                    _RMS_EPS,
+                    _QK_SCALE,
+                    num_q_heads=_HQ,
+                    num_kv_heads=_HK,
+                    head_dim=_D,
+                    emit_grad_amax=emit_amax,
+                )
+                oqkvg.sum().backward()
+                fl.pop_precomputed_grad_amax(qkvg.grad)
         a = _cr(1, seq, _HQ * _D, grad=True)
         mk.sigmoid_mul(a, torch.randn_like(a, requires_grad=True)).sum().backward()
         mk.sigmoid_mul(a, _cr(1, seq, 8704)[..., 4608:].detach().requires_grad_(True)).sum().backward()
@@ -284,6 +301,10 @@ def _check_warmup_prevents_mid_step_recompilation() -> None:
         mk.packed_silu_mul_with_fp8(_cr(seq, 2 * 19968, grad=True))[0].sum().backward()
         mk.packed_silu_mul_with_fp8_saved(_cr(seq, 2 * 19968, grad=True))[0].sum().backward()
     assert _compiled_binaries() == wc
+    dev = torch.cuda.current_device()
+    for fn in _KERNELS:
+        for compiled in fn.device_caches[dev][0].values():
+            assert compiled.n_spills == 0, f"{fn.__name__} spilled {compiled.n_spills} registers"
 
 
 def _unique_cuda_bytes(model: torch.nn.Module) -> int:
@@ -419,7 +440,7 @@ def _head_ref(bh, bw, labels, tr, *, tw: bool, denom: float):
 
 
 def _check_fused_muse_head_loss_parity(dtype: torch.dtype, tol: float) -> None:
-    assert _SPARSE_COMPACTION_MIN_TOKENS == 128 and muse_glimmer_fused_head_enabled()
+    assert _SPARSE_COMPACTION_MIN_TOKENS == 2048 and muse_glimmer_fused_head_enabled()
     seq, hidden, vocab = _SPARSE_COMPACTION_MIN_TOKENS + 1, 256, 512
     cfg = MuseGlimmerTextConfig(
         hidden_size=hidden, vocab_size=vocab, output_multiplier=0.19611613513818404, final_logit_softcapping=5.0
@@ -529,21 +550,26 @@ def _check_frozen_fp8_muse_head_loss_and_restoration() -> None:
     rx, _, ref_loss, ref_acc = _head_ref(bh, bw, labels, tr, tw=False, denom=float(vc))
 
     fp8_w, empty_w = FrozenFP8Weight.from_tensor(bw), torch.empty((0,), device="cuda", dtype=BF16)
-    for sp in (False, True):
-        h = bh.clone().requires_grad_(True)
-        loss, acc = fused_muse_head_loss(
-            h,
-            empty_w,
-            labels,
-            output_multiplier=tr.logit_scale,
-            softcap=tr.softcap,
-            sparse_compaction=sp,
-            quantized_weight=fp8_w,
-        )
-        loss.backward()
-        assert abs(loss.item() - ref_loss.item()) <= 5e-2 * max(abs(ref_loss.item()), 1.0)
-        assert abs(acc.item() - ref_acc.item()) <= 5e-2 and torch.count_nonzero(h.grad[:, -1, :]) == 0
-        _close_rel(h.grad[:, :-1, :], rx.grad[:, :-1, :], 8e-2, f"fp8_head[{sp}] dx")
+    bwd_modes = [("0", 8e-2)]
+    if nvfp4.supports_frozen_nvfp4_device(torch.device("cuda")):
+        bwd_modes.append(("1", 0.16))
+    for nvfp4_flag, dx_tol in bwd_modes:
+        with env_pinned("HALO_FROZEN_FP8_BWD_NVFP4", nvfp4_flag):
+            for sp in (False, True):
+                h = bh.clone().requires_grad_(True)
+                loss, acc = fused_muse_head_loss(
+                    h,
+                    empty_w,
+                    labels,
+                    output_multiplier=tr.logit_scale,
+                    softcap=tr.softcap,
+                    sparse_compaction=sp,
+                    quantized_weight=fp8_w,
+                )
+                loss.backward()
+                assert abs(loss.item() - ref_loss.item()) <= 5e-2 * max(abs(ref_loss.item()), 1.0)
+                assert abs(acc.item() - ref_acc.item()) <= 5e-2 and torch.count_nonzero(h.grad[:, -1, :]) == 0
+                _close_rel(h.grad[:, :-1, :], rx.grad[:, :-1, :], dx_tol, f"fp8_head[nvfp4={nvfp4_flag},{sp}] dx")
 
     torch.manual_seed(43)
     model = tiny_family_model(TINY_DENSE_FAMILIES["muse_glimmer"]).cuda().bfloat16().train()
@@ -889,6 +915,136 @@ def _check_norm_backward_amax_special_values() -> None:
                     assert expected.item() == 1.0
 
 
+def _check_fp8_saved_post_norm_hat_parity_and_storage() -> None:
+    if not supports_frozen_fp8_device(torch.device("cuda")):
+        return
+    gen = torch.Generator(device="cuda").manual_seed(311)
+    seq = 257
+    bs = _cr(1, seq, _H, gen=gen, dtype=BF16)
+    br = _cr(1, seq, _H, gen=gen, dtype=BF16)
+    wp = _cr(_H, gen=gen, dtype=BF16, scale=0.2, grad=False)
+    wpr = _cr(_H, gen=gen, dtype=BF16, scale=0.2, grad=False)
+    ch, cp = _cr(1, seq, _H, gen=gen, dtype=BF16), _cr(1, seq, _H, gen=gen, dtype=BF16)
+
+    with env_pinned("HALO_FROZEN_FP8_BASE", "1"):
+        s_in = bs.clone().requires_grad_(True)
+        y_in = mk.centered_rms_norm(s_in, wp, _RMS_EPS)
+        assert y_in.grad_fn.saved_tensors[0].dtype == BF16
+
+        s1, r1 = bs.clone().requires_grad_(True), br.clone().requires_grad_(True)
+        y1 = mk.fused_post_norm_add(s1, r1, wp, _POST_EPS, emit_grad_amax=True)
+        saved1 = y1.grad_fn.saved_tensors
+        assert saved1[0].dtype == torch.float8_e4m3fn
+        assert all(t.untyped_storage().data_ptr() != s1.untyped_storage().data_ptr() for t in saved1)
+        y1.backward(ch)
+        amax1 = fl.pop_precomputed_grad_amax(s1.grad)
+
+        s2, r2 = bs.clone().requires_grad_(True), br.clone().requires_grad_(True)
+        hm, pr, _, q, sc = mk.fused_post_norm_add_pre_norm_with_fp8(
+            s2, r2, wp, _POST_EPS, wpr, _RMS_EPS, emit_grad_amax=True
+        )
+        saved2 = hm.grad_fn.saved_tensors
+        assert saved2[0].dtype == torch.float8_e4m3fn
+        assert all(t.untyped_storage().data_ptr() != s2.untyped_storage().data_ptr() for t in saved2)
+        torch.autograd.backward((hm, pr), (ch, cp))
+        amax2 = fl.pop_precomputed_grad_amax(s2.grad)
+
+    with env_pinned("HALO_FROZEN_FP8_BASE", "0"):
+        y1_bf16 = mk.fused_post_norm_add(bs.clone().requires_grad_(True), br.clone(), wp, _POST_EPS)
+        hm_b, pr_b, _, q_b, sc_b = mk.fused_post_norm_add_pre_norm_with_fp8(
+            bs.clone().requires_grad_(True), br.clone(), wp, _POST_EPS, wpr, _RMS_EPS
+        )
+    for lbl, actual, expected in (("post_y", y1, y1_bf16), ("sw_h", hm, hm_b), ("sw_p", pr, pr_b)):
+        torch.testing.assert_close(actual, expected, rtol=1.6e-2, atol=1e-5)
+        _close_rel(actual, expected, 1e-4, f"fp8_hat {lbl}")
+    _close_rel(q.float() * sc, q_b.float() * sc_b, 2e-3, "fp8_hat sw fp8_out")
+
+    rs1, rr1 = bs.float().requires_grad_(True), br.float().requires_grad_(True)
+    (rr1 + _ref_rms(rs1, wp.float(), _POST_EPS)).backward(ch.float())
+    _assert_bitwise(r1.grad, ch)
+    _close_rel(s1.grad, rs1.grad, 1.5e-2, "fp8_hat post ds")
+    _assert_bitwise(amax1, s1.grad.abs().amax().float())
+
+    rs2, rr2 = bs.float().requires_grad_(True), br.float().requires_grad_(True)
+    rh = rr2 + _ref_rms(rs2, wp.float(), _POST_EPS)
+    rp = _ref_rms(rh, wpr.float(), _RMS_EPS)
+    torch.autograd.backward((rh, rp), (ch.float(), cp.float()))
+    _close_rel(s2.grad, rs2.grad, 1.5e-2, "fp8_hat sw ds")
+    _close_rel(r2.grad, rr2.grad, 1e-2, "fp8_hat sw dr")
+    _assert_bitwise(amax2, s2.grad.abs().amax().float())
+
+
+def _check_qkvg_norm_rope_inplace_parity_and_amax() -> None:
+    gen = torch.Generator(device="cuda").manual_seed(317)
+    q_dim, k_dim = _HQ * _D, _HK * _D
+    dims = (q_dim, k_dim, k_dim, q_dim)
+    tot = sum(dims)
+    for bsz, seq in ((1, 257), (2, 128)):
+        ang = _cr(bsz, seq, _D // 2, gen=gen, dtype=FP32)
+        cos_full = torch.cat([ang.cos(), ang.cos()], dim=-1).to(BF16)
+        sin_full = torch.cat([ang.sin(), ang.sin()], dim=-1).to(BF16)
+        base_init = _cr(bsz, seq, tot, gen=gen, dtype=BF16)
+        cot = _cr(bsz, seq, tot, gen=gen, dtype=BF16)
+        cq, ck, cv, cg = cot.split(dims, dim=-1)
+        for has_rope in (True, False):
+            cos, sin = (cos_full, sin_full) if has_rope else (None, None)
+            rq_in, rk_in, rv_in, rg_in = base_init.detach().split(dims, dim=-1)
+            rq = rq_in.clone().view(bsz, seq, _HQ, _D).requires_grad_(True)
+            rk = rk_in.clone().view(bsz, seq, _HK, _D).requires_grad_(True)
+            roq, rok = mk.qk_norm_rope(rq, rk, cos, sin, _RMS_EPS, _QK_SCALE, head_first=False)
+            torch.autograd.backward((roq, rok), (cq.view_as(roq), ck.view_as(rok)))
+
+            for emit_amax in (False, True):
+                for inplace_grad in (False, True):
+                    src = base_init.clone().requires_grad_(True)
+                    qkvg = src.clone()
+                    ptr_before = qkvg.data_ptr()
+                    out = mk.qkvg_norm_rope_inplace(
+                        qkvg,
+                        cos,
+                        sin,
+                        _RMS_EPS,
+                        _QK_SCALE,
+                        num_q_heads=_HQ,
+                        num_kv_heads=_HK,
+                        head_dim=_D,
+                        emit_grad_amax=emit_amax,
+                        inplace_grad=inplace_grad,
+                    )
+                    assert out.data_ptr() == ptr_before
+                    oq, ok, ov, og = out.split(dims, dim=-1)
+                    assert oq.untyped_storage().data_ptr() == out.untyped_storage().data_ptr()
+                    _assert_bitwise(oq.view(bsz, seq, _HQ, _D), roq)
+                    _assert_bitwise(ok.view(bsz, seq, _HK, _D), rok)
+                    _assert_bitwise(ov, rv_in)
+                    _assert_bitwise(og, rg_in)
+
+                    if inplace_grad:
+                        torch.autograd.backward((oq, ok, ov, og), (cq, ck, cv, cg))
+                    else:
+                        cot_snap = cot.clone()
+                        out.backward(cot)
+                        assert torch.equal(cot, cot_snap)
+
+                    dq, dk, dv, dg = src.grad.split(dims, dim=-1)
+                    tag = f"qkvg_ip[B={bsz},S={seq},rope={has_rope},amax={emit_amax},ip={inplace_grad}]"
+                    _close_rel(dq.view_as(rq.grad), rq.grad, 1.5e-2, f"{tag} dq")
+                    _close_rel(dk.view_as(rk.grad), rk.grad, 1.5e-2, f"{tag} dk")
+                    _assert_bitwise(dv, cv)
+                    _assert_bitwise(dg, cg)
+                    amax = fl.pop_precomputed_grad_amax(src.grad)
+                    if emit_amax:
+                        _assert_bitwise(amax, src.grad.abs().amax().float())
+                    else:
+                        assert amax is None
+
+    leaf = _cr(1, 16, tot, gen=gen, dtype=BF16, grad=True)
+    mk.qkvg_norm_rope_inplace(
+        leaf, None, None, _RMS_EPS, _QK_SCALE, num_q_heads=_HQ, num_kv_heads=_HK, head_dim=_D
+    ).sum().backward()
+    assert leaf.grad is not None and leaf.grad.shape == leaf.shape
+
+
 @gpu_test_main(exact_world_size=1, prefix="muse_glimmer_kernels", partial_state=False)
 def run(ctx) -> dict:
     checks: dict[str, bool] = {}
@@ -921,6 +1077,8 @@ def run(ctx) -> dict:
     record_check(checks, "tiny_model_fused_fp8_activation", _check_tiny_model_fused_fp8_activation_parity)
     record_check(checks, "norm_backward_amax_handoff_and_nvfp4", _check_norm_backward_amax_handoff_and_nvfp4)
     record_check(checks, "norm_backward_amax_special_values", _check_norm_backward_amax_special_values)
+    record_check(checks, "fp8_saved_post_norm_hat", _check_fp8_saved_post_norm_hat_parity_and_storage)
+    record_check(checks, "qkvg_norm_rope_inplace", _check_qkvg_norm_rope_inplace_parity_and_amax)
     return {"checks": checks}
 
 

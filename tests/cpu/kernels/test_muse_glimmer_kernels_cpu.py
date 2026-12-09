@@ -174,6 +174,38 @@ def test_fp8_saved_gate_up_and_prequant_validation():
         with patch.object(_mk, "_can_run_triton", return_value=True):
             assert _mk.supports_fp8_saved_gate_up(gu) == (0 < width <= 32768)
 
+    w_fr = torch.zeros(16, dtype=torch.bfloat16, requires_grad=False)
+    w_tr = torch.zeros(16, dtype=torch.bfloat16, requires_grad=True)
+    assert not _mk._can_save_fp8_norm_hat(x, w_fr, 16)
+    with (
+        patch.object(torch.Tensor, "is_cuda", True),
+        patch.object(_mk, "supports_frozen_fp8_device", return_value=True),
+    ):
+        assert _mk._can_save_fp8_norm_hat(x, w_fr, 16)
+        assert not _mk._can_save_fp8_norm_hat(x, w_tr, 16)
+        assert not _mk._can_save_fp8_norm_hat(x.float(), w_fr, 16)
+        assert not _mk._can_save_fp8_norm_hat(x, w_fr, 0)
+        with _env.env_pinned("HALO_FROZEN_FP8_BASE", "0"):
+            assert not _mk._can_save_fp8_norm_hat(x, w_fr, 16)
+
+    qkvg = torch.zeros(1, 4, 96, dtype=torch.bfloat16)
+    cos, sin = torch.ones(1, 4, 16, dtype=torch.bfloat16), torch.zeros(1, 4, 16, dtype=torch.bfloat16)
+    assert not _mk.can_fuse_qkvg_norm_rope_inplace(qkvg, cos, sin, head_dim=16, qk_scale_factor=3.87)
+    with pytest.raises(ValueError, match="contiguous CUDA BF16/FP16"):
+        _mk.qkvg_norm_rope_inplace(qkvg, cos, sin, 1e-5, 3.87, num_q_heads=2, num_kv_heads=1, head_dim=16)
+    with patch.object(_mk, "_can_run_triton", return_value=True):
+        assert _mk.can_fuse_qkvg_norm_rope_inplace(qkvg, cos, sin, head_dim=16, qk_scale_factor=3.87)
+        assert _mk.can_fuse_qkvg_norm_rope_inplace(qkvg, None, None, head_dim=16, qk_scale_factor=3.87)
+        assert not _mk.can_fuse_qkvg_norm_rope_inplace(qkvg.float(), cos, sin, head_dim=16, qk_scale_factor=3.87)
+        assert not _mk.can_fuse_qkvg_norm_rope_inplace(
+            qkvg[..., ::2], cos, sin, head_dim=16, qk_scale_factor=3.87
+        )
+        assert not _mk.can_fuse_qkvg_norm_rope_inplace(
+            qkvg, cos.clone().requires_grad_(True), sin, head_dim=16, qk_scale_factor=3.87
+        )
+        with pytest.raises(ValueError, match="incompatible"):
+            _mk.qkvg_norm_rope_inplace(qkvg, cos, sin, 1e-5, 3.87, num_q_heads=4, num_kv_heads=4, head_dim=16)
+
 
 @pytest.mark.parametrize("case", ["flag_off", "cpu", "owner_hook", "projection_hook", "trainable", "fp8_off"])
 def test_fp8_consumer_guards(case):
@@ -216,11 +248,12 @@ def test_mlp_fused_glu_and_fp8_saved_dispatch(has_fp8_consumer, dtype):
         gu_fp8, gu_scale = torch.empty_like(gate_up, dtype=torch.float8_e4m3fn), torch.ones(6, 2)
         use_saved = has_fp8_consumer and dtype != torch.float32
         fused_ret = (y, (q, scale) if has_fp8_consumer else None, (gu_fp8, gu_scale) if use_saved else None)
+        consumer = object() if has_fp8_consumer else None
         with (
             patch.object(torch.Tensor, "is_cuda", True),
             patch.object(_mk, "_can_run_triton", return_value=True),
             patch.object(_mg, "fused_glu_enabled", return_value=True),
-            patch.object(_mg, "_resolve_fp8_consumer", return_value=object() if has_fp8_consumer else None),
+            patch.object(_mg, "_resolve_fp8_consumer", return_value=consumer),
             patch.object(_mg, "run_packed_projection", side_effect=(gate_up, x)) as project,
             patch.object(_mg, "packed_silu_mul_fused", return_value=fused_ret) as fused,
         ):
@@ -231,6 +264,7 @@ def test_mlp_fused_glu_and_fp8_saved_dispatch(has_fp8_consumer, dtype):
         assert source[0] == (X_SRC_PACKED_SILU_MUL_FP8 if use_saved else X_SRC_PACKED_SILU_MUL)
         assert source[1] is (gu_fp8 if use_saved else gate_up)
         assert project.call_args.kwargs["prequant_fp8"] == ((q, scale) if has_fp8_consumer else None)
+        assert project.call_args.kwargs["packed_info"] is consumer
     finally:
         cls.forward = original
 
@@ -634,6 +668,30 @@ def test_decoder_attention_patches_bshd_kwargs_and_env_helpers():
             finally:
                 hk.remove()
             assert len(a_qk) == 1 and len(a_orig) == 1
+
+        q_dim = cfg.num_attention_heads * cfg.head_dim
+        k_dim = cfg.num_key_value_heads * cfg.head_dim
+        dims = (q_dim, k_dim, k_dim, q_dim)
+        x_bf = x.bfloat16()
+        qkvg_bf = torch.zeros(1, 4, sum(dims), dtype=torch.bfloat16)
+        attn.config._attn_implementation = "flash_attention_2"
+        with (
+            patch.object(torch.Tensor, "is_cuda", True),
+            patch.object(_mg, "resolve_packable_projections", return_value=(object(), dims, (False,) * 4)),
+            patch.object(_mg, "forward_packed_projections", return_value=qkvg_bf),
+            patch.object(_mg, "can_fuse_qkvg_norm_rope_inplace", return_value=True),
+            patch.object(_mg, "qkvg_norm_rope_inplace", return_value=qkvg_bf) as qkvg_ip,
+            patch.object(
+                _mg,
+                "_run_bshd_flash_attention",
+                return_value=torch.zeros(1, 4, cfg.num_attention_heads, cfg.head_dim, dtype=torch.bfloat16),
+            ),
+            patch.object(_mg, "_resolve_fp8_consumer", return_value=None),
+            patch.object(_mg, "sigmoid_mul", side_effect=lambda a, g: a),
+            patch.object(_mg, "run_packed_projection", return_value=x_bf),
+        ):
+            out_attn, _ = attn(x_bf, position_embeddings=(cos.bfloat16(), sin.bfloat16()), attention_mask=None)
+        assert out_attn is x_bf and qkvg_ip.call_count == 1 and qkvg_ip.call_args.kwargs["inplace_grad"] is True
     finally:
         acls.forward = orig_a
 
@@ -665,7 +723,7 @@ def test_decoder_attention_patches_bshd_kwargs_and_env_helpers():
         for raw, exp in (("", True), ("0", False), ("1", True)):
             with _env.env_pinned(var, raw):
                 assert fn() is exp
-    assert _env.DEFAULT_SELECTIVE_GC_BUDGET_FRACTION == 0.90 and _SPARSE_COMPACTION_MIN_TOKENS == 128
+    assert _env.DEFAULT_SELECTIVE_GC_BUDGET_FRACTION == 0.90 and _SPARSE_COMPACTION_MIN_TOKENS == 2048
     for raw, exp in (("", 0.90), ("0.85", 0.85), ("1.5", 0.90), ("0", 0.90)):
         with _env.env_pinned("HALO_SELECTIVE_GC_BUDGET_FRACTION", raw):
             assert _env.selective_gc_budget_fraction() == exp

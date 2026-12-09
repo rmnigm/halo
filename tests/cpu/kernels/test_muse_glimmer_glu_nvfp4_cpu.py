@@ -27,7 +27,12 @@ from halo.kernels.frozen_lora_linear import (
 from halo.kernels.frozen_nvfp4_linear import nvfp4_mm_prequant, quantize_bwd_from_fp8, quantize_nvfp4_swizzled
 from halo.kernels.fused_glu import GluCombine
 from halo.kernels.muse_glimmer import packed_silu_mul_fused, packed_silu_mul_with_fp8
-from halo.kernels.muse_glimmer_glu_nvfp4 import GLU_NVFP4_BM, GLU_NVFP4_BN
+from halo.kernels.muse_glimmer_glu_nvfp4 import (
+    GLU_NVFP4_BM,
+    GLU_NVFP4_BN,
+    GLU_NVFP4_MIN_TOKENS,
+    can_fuse_glu_nvfp4_bwd,
+)
 from halo.models import packed_lora as _pl
 from halo.models.families import muse_glimmer as _mg
 
@@ -146,6 +151,16 @@ def test_fp8_backward_dx_prequant_and_mlp_glu_nvfp4_guards():
     with patch.object(FrozenFP8Weight, "uses_nvfp4_bwd_cache", new=property(lambda _self: False)):
         assert _mg._resolve_glu_nvfp4_weight(owner, 128) is None
 
+    assert GLU_NVFP4_MIN_TOKENS == 4096
+    with (
+        patch.object(torch.Tensor, "is_cuda", True),
+        patch.object(_gn, "supports_frozen_nvfp4_device", return_value=True),
+        patch.object(_gn, "fp8_weight_uses_nvfp4_bwd", return_value=True),
+    ):
+        for m, expected in ((1024, False), (2048, False), (4095, False), (4096, True), (8192, True)):
+            gu = torch.empty((m, 256), dtype=torch.bfloat16, requires_grad=True)
+            assert can_fuse_glu_nvfp4_bwd(gu, fw) is expected
+
 
 @pytest.mark.parametrize("fp8_gate_up", [False, True], ids=["bf16_gu", "fp8_gu"])
 @pytest.mark.parametrize("emit_nvfp4", [True, False], ids=["emit_nvfp4", "amax_only"])
@@ -198,28 +213,22 @@ def test_sm120_ptxas_zero_spills_and_reg_budget(tmp_path, fp8_gate_up, emit_nvfp
     assert regs and all(r <= 104 for r in regs), f"register budget exceeded (<=104): {regs}\n{result.stderr}"
 
     if not fp8_gate_up and emit_nvfp4:
-        triton_compile(
-            ASTSource(
-                _gn._global_scale_from_ema_kernel,
-                signature={"ema_ptr": "*fp32", "out_ptr": "*fp32"},
-                constexprs={
-                    "FLOOR": _gn.NVFP4_GLOBAL_SCALE_FLOOR,
-                    "ZERO_FALLBACK": _gn._EMA_ZERO_FALLBACK_SCALE,
-                    "DIVISOR": _gn._EMA_GLOBAL_SCALE_DIVISOR,
-                },
-            ),
-            target=target,
-            options={"num_warps": 1},
-        )
-        triton_compile(
-            ASTSource(
-                _gn._update_amax_ema_kernel,
-                signature={"ema_ptr": "*fp32", "actual_bits_ptr": "*i32"},
-                constexprs={"DECAY": _gn._EMA_DECAY},
-            ),
-            target=target,
-            options={"num_warps": 1},
-        )
+        for init in (False, True):
+            triton_compile(
+                ASTSource(
+                    _gn._advance_amax_ema_kernel,
+                    signature={"state_ptr": "*fp32", "out_scalar_ptr": "*fp32"},
+                    constexprs={
+                        "FLOOR": _gn.NVFP4_GLOBAL_SCALE_FLOOR,
+                        "ZERO_FALLBACK": _gn._EMA_ZERO_FALLBACK_SCALE,
+                        "DIVISOR": _gn._EMA_GLOBAL_SCALE_DIVISOR,
+                        "DECAY": _gn._EMA_DECAY,
+                        "INIT": init,
+                    },
+                ),
+                target=target,
+                options={"num_warps": 1},
+            )
 
 
 if __name__ == "__main__":

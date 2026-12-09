@@ -71,7 +71,7 @@ def test_abs_amax_streaming_cached_and_zero_spills():
         got = nvfp4_abs_amax(t)
         assert torch.isnan(got) if special != special else got.item() == abs(special)
 
-    for n, k in ((48, 17), (128, 128), (1280, 128), (8704, 6656), (6656, 19968), (39936, 6656)):
+    for n, k in ((48, 17), (128, 128), (192, 128), (1280, 128), (8704, 6656), (6656, 19968), (39936, 6656)):
         w = torch.randn(n, k, device="cuda", generator=gen, dtype=torch.bfloat16) * 0.1
         if n >= 128:
             w[0].zero_()
@@ -104,7 +104,7 @@ def test_abs_amax_streaming_cached_and_zero_spills():
         fp8_s.clear_col_major_cache()
         assert fp8_s.w_nvfp4_bwd_cache is None
 
-    compiled = nvfp4._quantize_bwd_from_fp8_kernel[(4, 2)](
+    compiled = nvfp4._quantize_bwd_from_fp8_kernel[(128 // nvfp4._BWD_FP8_BK, 2)](
         torch.zeros((128, 128), device="cuda", dtype=torch.float8_e4m3fn),
         torch.ones((128,), device="cuda", dtype=torch.float32),
         torch.ones((), device="cuda", dtype=torch.float32),
@@ -117,7 +117,7 @@ def test_abs_amax_streaming_cached_and_zero_spills():
         2,
         BK=nvfp4._BWD_FP8_BK,
         BN=nvfp4._BWD_FP8_BN,
-        num_warps=4,
+        num_warps=nvfp4._BWD_FP8_NUM_WARPS,
         enable_fp_fusion=False,
     )
     assert compiled.n_spills == 0, f"quantize_bwd_from_fp8 spills={compiled.n_spills}"

@@ -363,46 +363,81 @@ def _launch_signature(updates: Sequence[_FusedUpdate]) -> tuple | None:
     return tuple(entries)
 
 
+class _CachedLaunch(NamedTuple):
+    sig: tuple
+    index_dev: Tensor
+    hparams_dev: Tensor
+    num_programs: int
+    seeds_host: Tensor
+    grads_host: Tensor
+    hparams_host: Tensor
+    h_col_host: Tensor
+    h_col_dev: Tensor
+    ready_event: Any
+
+
 def _fused_adam_bf16_step_cached(
     updates: Sequence[_FusedUpdate],
     grad_scale: Tensor | None,
     skip: Tensor | None,
-    cache: dict[tuple, tuple[tuple, Tensor, Tensor, int]],
+    cache: dict[tuple, _CachedLaunch],
     cache_key: tuple,
 ) -> None:
-    """Step non-empty ``updates`` in one kernel launch, reusing device-resident ``(index, hparams, num_programs)``
-    tables when stable ``(p, exp_avg, exp_avg_sq)`` addresses match and refreshing seeds, grad offsets, and hparams."""
+    """Step non-empty ``updates`` in one kernel launch, reusing device-resident tables and persistent pinned host
+    staging buffers when stable ``(p, exp_avg, exp_avg_sq)`` addresses match."""
     device = updates[0].tensors[0].device
-    stream_key = torch.cuda.current_stream(device).cuda_stream if device.type == "cuda" else 0
+    is_cuda = device.type == "cuda"
+    stream_key = torch.cuda.current_stream(device).cuda_stream if is_cuda else 0
     full_key = (cache_key, stream_key)
     sig = _launch_signature(updates)
     cached = cache.get(full_key) if sig is not None else None
-    if cached is not None and cached[0] == sig:
-        _, index_dev, hparams_dev, num_programs = cached
+    if cached is not None and cached.sig == sig:
+        index_dev, hparams_dev, num_programs = cached.index_dev, cached.hparams_dev, cached.num_programs
+        if cached.ready_event is not None:
+            cached.ready_event.synchronize()
         grad_base = updates[0].tensors[1].data_ptr()
         grad_size = updates[0].tensors[1].element_size()
-        seeds_cpu = torch.tensor([u.seed for u in updates], dtype=torch.int64).pin_memory()
-        grad_offs_cpu = torch.tensor(
-            [(u.tensors[1].data_ptr() - grad_base) // grad_size for u in updates], dtype=torch.int64
-        ).pin_memory()
-        index_dev[_ROW_SEED.value].copy_(seeds_cpu, non_blocking=True)
-        index_dev[_ROW_GRAD.value].copy_(grad_offs_cpu, non_blocking=True)
+        cached.seeds_host.copy_(torch.tensor([u.seed for u in updates], dtype=torch.int64))
+        cached.grads_host.copy_(
+            torch.tensor([(u.tensors[1].data_ptr() - grad_base) // grad_size for u in updates], dtype=torch.int64)
+        )
+        index_dev[_ROW_SEED.value].copy_(cached.seeds_host, non_blocking=True)
+        index_dev[_ROW_GRAD.value].copy_(cached.grads_host, non_blocking=True)
         h0 = updates[0].hparams
         if all(u.hparams is h0 or u.hparams == h0 for u in updates):
-            h_col = torch.tensor(h0, dtype=torch.float32).pin_memory().to(device, non_blocking=True).unsqueeze(1)
-            hparams_dev.copy_(h_col, non_blocking=True)
+            cached.h_col_host.copy_(torch.tensor(h0, dtype=torch.float32).unsqueeze(1))
+            cached.h_col_dev.copy_(cached.h_col_host, non_blocking=True)
+            hparams_dev.copy_(cached.h_col_dev)
         else:
-            h_mat_cpu = torch.tensor(
-                list(zip(*(u.hparams for u in updates), strict=True)), dtype=torch.float32
-            ).pin_memory()
-            hparams_dev.copy_(h_mat_cpu, non_blocking=True)
+            cached.hparams_host.copy_(
+                torch.tensor(list(zip(*(u.hparams for u in updates), strict=True)), dtype=torch.float32)
+            )
+            hparams_dev.copy_(cached.hparams_host, non_blocking=True)
+        if cached.ready_event is not None:
+            cached.ready_event.record(torch.cuda.current_stream(device))
     else:
         index, hparams, num_programs = _launch_tables(updates)
         # A pageable copy would synchronize the stream at the step's head.
         index_dev = index.pin_memory().to(device, non_blocking=True)
         hparams_dev = hparams.pin_memory().to(device, non_blocking=True)
         if sig is not None:
-            cache[full_key] = (sig, index_dev, hparams_dev, num_programs)
+            n_u, n_h = len(updates), len(updates[0].hparams)
+            cuda_live = is_cuda and torch.cuda.is_available()
+            ready_event = torch.cuda.Event() if cuda_live else None
+            h_col_host = torch.empty((n_h, 1), dtype=torch.float32).pin_memory()
+            h_col_dev = torch.empty((n_h, 1), device=device if cuda_live else "cpu", dtype=torch.float32)
+            cache[full_key] = _CachedLaunch(
+                sig,
+                index_dev,
+                hparams_dev,
+                num_programs,
+                torch.empty((n_u,), dtype=torch.int64).pin_memory(),
+                torch.empty((n_u,), dtype=torch.int64).pin_memory(),
+                torch.empty((n_h, n_u), dtype=torch.float32).pin_memory(),
+                h_col_host,
+                h_col_dev,
+                ready_event,
+            )
     _launch_fused(updates, index_dev, hparams_dev, num_programs, grad_scale, skip, _tensors_per_launch(device))
 
 
@@ -478,7 +513,7 @@ class AdamWBF16(DeviceStepSkipMixin, torch.optim.Optimizer):
         require_param_names(self.param_groups, type(self).__name__)
         self._use_triton = use_triton
         self._grad_scale: Tensor | None = None
-        self._launch_cache: dict[tuple, tuple[tuple, Tensor, Tensor, int]] = {}
+        self._launch_cache: dict[tuple, _CachedLaunch] = {}
 
     def defer_grad_scale(self, scale: Tensor) -> None:
         """Multiply every gradient by ``scale`` (a device fp32 scalar) once, inside the next :meth:`step`. Each is

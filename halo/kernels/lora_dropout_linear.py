@@ -27,6 +27,7 @@ _MAX_RANK = 128
 _DEFAULT_WARMUP_RANKS = (8, 16, 32, 64)
 _DEFAULT_WARMUP_BRANCH_COUNTS = (1, 2, 3)
 _SPLIT_REDUCE_BLOCK = 1024
+_seed_scratch = torch.empty((_MAX_BRANCHES,), dtype=torch.int64, device="cpu")
 
 
 def _is_triton_interpret() -> bool:
@@ -151,7 +152,7 @@ def _resolve_fwd_split_k(m: int, k: int, block_m: int, block_k: int) -> tuple[in
 
 @functools.lru_cache(maxsize=256)
 def _resolve_dwa_split_m(m: int, k: int, block_m: int, block_k: int) -> tuple[int, int]:
-    return _resolve_split(triton.cdiv(k, block_k), triton.cdiv(m, block_m), 384, 16, 4, 2)
+    return _resolve_split(triton.cdiv(k, block_k), triton.cdiv(m, block_m), 256, 16, 4, 2)
 
 
 @triton.jit
@@ -866,8 +867,7 @@ def sample_lora_dropout_seeds(num_branches: int, *, generator: torch.Generator |
     """Draw ``num_branches`` 63-bit integer seeds on CPU without synchronizing the CUDA stream."""
     if not (1 <= num_branches <= _MAX_BRANCHES):
         raise ValueError(f"sample_lora_dropout_seeds: expected 1..{_MAX_BRANCHES} LoRA branches, got {num_branches}")
-    raw = torch.randint(0, (1 << 63) - 1, (num_branches,), dtype=torch.int64, device="cpu", generator=generator)
-    return tuple(int(v) for v in raw.tolist())
+    return tuple(_seed_scratch[:num_branches].random_(0, (1 << 63) - 1, generator=generator).tolist())
 
 
 def supports_fused_lora_dropout_linear(

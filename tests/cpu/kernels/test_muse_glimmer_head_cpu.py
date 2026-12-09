@@ -98,7 +98,8 @@ def test_resolve_chunk_sizes_bound_logits(elem_size, exp_chunk):
 
 
 def test_sparse_compaction_matches_reference_and_respects_gates():
-    base_h, base_w, labels, n_valid, ref_h, ref_loss, ref_acc = _make_head_batch(7, 1024, 32, 64, FP32)
+    assert _mgh._SPARSE_COMPACTION_MIN_TOKENS == 2048
+    base_h, base_w, labels, n_valid, ref_h, ref_loss, ref_acc = _make_head_batch(7, 2064, 32, 64, FP32)
     rec: list[dict] = []
     h, w = base_h.clone().requires_grad_(True), base_w.clone().requires_grad_(False)
     with patch.object(_mgh, "liger_fused_linear_cross_entropy", _fake_liger_flce(rec)):
@@ -110,16 +111,16 @@ def test_sparse_compaction_matches_reference_and_respects_gates():
     _close(acc, ref_acc, atol=1e-6, rtol=1e-6)
     _close(h.grad, ref_h.grad, atol=1e-5, rtol=1e-5)
 
-    # Below threshold or trainable weight disables compaction.
+    # Below threshold (including 1024) or trainable weight disables compaction.
     rec_s, rec_tw = [], []
     with patch.object(_mgh, "liger_fused_linear_cross_entropy", _fake_liger_flce(rec_s)):
-        _hl(base_h[:, :64, :].clone().requires_grad_(True), w, labels[:, :64], sparse_compaction=True)
-    assert rec_s[0]["input_shape"] == (63, 32)
+        _hl(base_h[:, :1024, :].clone().requires_grad_(True), w, labels[:, :1024], sparse_compaction=True)
+    assert rec_s[0]["input_shape"] == (1023, 32)
     h_tw, w_tw = base_h.clone().requires_grad_(True), base_w.clone().requires_grad_(True)
     with patch.object(_mgh, "liger_fused_linear_cross_entropy", _fake_liger_flce(rec_tw)):
         loss_tw, _ = _hl(h_tw, w_tw, labels, sparse_compaction=True)
     loss_tw.backward()
-    assert rec_tw[0]["input_shape"] == (1023, 32) and w_tw.grad is not None and w_tw.grad.norm() > 0
+    assert rec_tw[0]["input_shape"] == (2063, 32) and w_tw.grad is not None and w_tw.grad.norm() > 0
 
 
 @pytest.mark.parametrize("sparse", [False, True], ids=["dense", "sparse"])
@@ -127,8 +128,9 @@ def test_sparse_compaction_matches_reference_and_respects_gates():
 @pytest.mark.parametrize("n_items", [None, 0, torch.tensor(0)], ids=["none", "int0", "tensor0"])
 def test_all_masked_and_zero_denominator_stay_finite(sparse, train_w, n_items):
     torch.manual_seed(13)
-    h, w = torch.randn(1, 256, 16, requires_grad=True), torch.randn(32, 16, requires_grad=train_w)
-    labels, rec = torch.full((1, 256), LABEL_IGNORE_INDEX, dtype=torch.long), []
+    seq = _mgh._SPARSE_COMPACTION_MIN_TOKENS + 16
+    h, w = torch.randn(1, seq, 16, requires_grad=True), torch.randn(32, 16, requires_grad=train_w)
+    labels, rec = torch.full((1, seq), LABEL_IGNORE_INDEX, dtype=torch.long), []
     with patch.object(_mgh, "liger_fused_linear_cross_entropy", _fake_liger_flce(rec)):
         loss, acc = _hl(h, w, labels, mult=0.5, num_items_in_batch=n_items, sparse_compaction=sparse)
     loss.backward()
@@ -152,11 +154,12 @@ def test_empty_targets_hook_and_kwarg_fallbacks():
                 assert not _mghf._can_fuse_lm_head(head)
             finally:
                 handle.remove()
+        legacy_head = nn.Linear(16, 32, bias=False, dtype=BF16)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", FutureWarning)
-            lh = head.register_backward_hook(lambda *_a: None)
+            lh = legacy_head.register_backward_hook(lambda *_a: None)
         try:
-            assert not _mghf._can_fuse_lm_head(head)
+            assert not _mghf._can_fuse_lm_head(legacy_head)
         finally:
             lh.remove()
 

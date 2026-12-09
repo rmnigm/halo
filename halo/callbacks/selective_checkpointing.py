@@ -22,7 +22,7 @@ from halo.models.gradient_checkpointing import in_backward_pass
 from halo.models.gradient_checkpointing_plan import (
     StepMemory,
     apply_checkpointed_layer_indices,
-    plan_budget_bytes_for_fraction,
+    plan_budget_bytes_fixed_slack,
     plan_layers,
     scale_step_memory_for_max_tokens,
     select_checkpointed_layer_indices,
@@ -35,10 +35,8 @@ from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
 
-# Headroom floor kept free before caching column-major FP8 transposes so allocator bursts never OOM.
-FP8_COL_CACHE_SAFETY_RESERVE_BYTES = 2 * 2**30
-# Minimum per-layer recompute footprint at which trading sliding-layer activation caches for NVFP4-bwd pays off.
-NVFP4_BWD_TRADE_MIN_LAYER_BYTES = 2 * 2**30
+# Headroom floor kept free before caching backward weights so allocator bursts never OOM.
+FP8_COL_CACHE_SAFETY_RESERVE_BYTES = 1 * 2**30
 
 
 def _predict_selective_peak(step: StepMemory, num_layers: int, checkpointed: set[int]) -> int:
@@ -156,7 +154,7 @@ class SelectiveCheckpointingCallback(TrainerCallback):
             if self.total_device_bytes is not None
             else rank_min([torch.cuda.get_device_properties(torch.cuda.current_device()).total_memory])[0]
         )
-        budget = plan_budget_bytes_for_fraction(
+        budget = plan_budget_bytes_fixed_slack(
             world,
             total_bytes,
             selective_gc_budget_fraction() if self.budget_fraction is None else self.budget_fraction,
@@ -174,40 +172,13 @@ class SelectiveCheckpointingCallback(TrainerCallback):
 
         cached_fp8_targets: list[tuple[str, FrozenFP8Weight]] = []
         cum_bytes = 0
-        if not checkpointed:
-            if predicted + FP8_COL_CACHE_SAFETY_RESERVE_BYTES < budget:
-                for owner_key, fw in (*nvfp4_candidates, *fp8_only_candidates):
-                    extra = fw.col_cache_bytes
-                    if extra > 0 and predicted + cum_bytes + extra + FP8_COL_CACHE_SAFETY_RESERVE_BYTES <= budget:
-                        cached_fp8_targets.append((owner_key, fw))
-                        cum_bytes += extra
-        elif nvfp4_candidates:
-            has_full_attn = (
-                layer_types is not None
-                and len(layer_types) == num_layers
-                and any(k == "full_attention" for k in layer_types)
-            )
-            if has_full_attn and world.layer_recompute_bytes >= NVFP4_BWD_TRADE_MIN_LAYER_BYTES:
-                assert layer_types is not None
-                base_full_unckpt = sum(
-                    k == "full_attention" and i not in checkpointed for i, k in enumerate(layer_types)
-                )
-                trade_count = max(len(checkpointed), num_layers - base_full_unckpt)
-                trade_ckpt = select_checkpointed_layer_indices(num_layers, trade_count, layer_types)
-                floor_peak = _predict_selective_peak(world, num_layers, trade_ckpt)
-            else:
-                floor_peak = predicted
-            if floor_peak + FP8_COL_CACHE_SAFETY_RESERVE_BYTES < budget:
-                for owner_key, fw in nvfp4_candidates:
-                    extra = fw.col_cache_bytes
-                    if extra > 0 and floor_peak + cum_bytes + extra + FP8_COL_CACHE_SAFETY_RESERVE_BYTES <= budget:
-                        cached_fp8_targets.append((owner_key, fw))
-                        cum_bytes += extra
-            if cum_bytes and floor_peak < predicted:
-                layer_budget = budget - cum_bytes - FP8_COL_CACHE_SAFETY_RESERVE_BYTES
-                checkpointed, predicted = _resolve_selective_checkpointed_layers(
-                    world, num_layers, layer_budget, layer_types
-                )
+        cache_pool = (*nvfp4_candidates, *fp8_only_candidates) if not checkpointed else nvfp4_candidates
+        if predicted + FP8_COL_CACHE_SAFETY_RESERVE_BYTES < budget:
+            for owner_key, fw in cache_pool:
+                extra = fw.col_cache_bytes
+                if extra > 0 and predicted + cum_bytes + extra + FP8_COL_CACHE_SAFETY_RESERVE_BYTES <= budget:
+                    cached_fp8_targets.append((owner_key, fw))
+                    cum_bytes += extra
 
         reject_divergent_settings(
             {"checkpointed_layers": sorted(checkpointed), "cached_fp8_col_layers": [k for k, _ in cached_fp8_targets]},
@@ -215,6 +186,8 @@ class SelectiveCheckpointingCallback(TrainerCallback):
             "Set HALO_SELECTIVE_GC=0 to keep full checkpointing.",
         )
         applied = apply_checkpointed_layer_indices(model, checkpointed)
+        if self.reader is CUDA_MEMORY and torch.cuda.is_available():
+            torch.cuda.empty_cache()
         cached_bytes = sum(fw.cache_col_major() for _, fw in cached_fp8_targets)
         self.checkpointed_indices, self.cached_fp8_col_count = checkpointed, len(cached_fp8_targets)
 

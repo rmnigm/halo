@@ -590,7 +590,13 @@ def test_static_launch_table_cache_hits_validation_heterogeneous_hparams_and_str
     """Cached launch tables hit on stable pointers (refreshing seeds, grad offsets, and homogeneous/heterogeneous
     hparams), invalidate on storage swap, reject non-contiguous/mismatched shards, and isolate CUDA streams."""
     capability((12, 0))
-    monkeypatch.setattr(torch.Tensor, "pin_memory", lambda self: self)
+    pin_calls = [0]
+
+    def _spy_pin(self):
+        pin_calls[0] += 1
+        return self
+
+    monkeypatch.setattr(torch.Tensor, "pin_memory", _spy_pin)
     builds, orig_tables = [0], adamw_bf16._launch_tables
 
     def spy_tables(updates):
@@ -612,11 +618,13 @@ def test_static_launch_table_cache_hits_validation_heterogeneous_hparams_and_str
         p.grad = torch.ones(32, dtype=torch.bfloat16)
     opt = AdamWBF16([(f"w{i}", p) for i, p in enumerate(params)], lr=1e-2)
     opt.step()
-    assert builds[0] == 1
+    pins_after_first = pin_calls[0]
+    assert builds[0] == 1 and pins_after_first > 0
 
     opt.param_groups[0]["lr"] = 5e-3
     opt.step()
-    assert builds[0] == 1 and len(seen) == 2 and seen[0][0] != seen[1][0] and not torch.equal(seen[0][2], seen[1][2])
+    assert builds[0] == 1 and pin_calls[0] == pins_after_first
+    assert len(seen) == 2 and seen[0][0] != seen[1][0] and not torch.equal(seen[0][2], seen[1][2])
     assert seen[1][0] == [sr_seed_pair(_SR_KEY, 2, sr_param_index(f"w{i}"))[0] for i in range(4)]
 
     new_grads = [torch.full((32,), 2.0, dtype=torch.bfloat16) for _ in range(4)]

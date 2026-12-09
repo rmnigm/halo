@@ -1,5 +1,5 @@
 """Fused Triton kernels for Muse Glimmer's decoder layers: centered RMSNorm, post-norm residual add, sandwich
-post-norm + add + pre-norm, QK-norm + RoPE, attention sigmoid gating, and packed SiLU-GLU with FP8/NVFP4."""
+post-norm + add + pre-norm, QK-norm + RoPE (standalone and packed in-place), sigmoid gating, and SiLU-GLU."""
 
 from __future__ import annotations
 
@@ -20,6 +20,7 @@ from halo.kernels.frozen_lora_linear import (
     quantize_rowwise_fp8,
     register_precomputed_grad_amax,
     register_precomputed_grad_nvfp4,
+    supports_frozen_fp8_device,
     to_fp8_nan_preserving,
 )
 from halo.kernels.fused_glu import GluCombine
@@ -34,6 +35,7 @@ from halo.kernels.muse_glimmer_glu_nvfp4 import (
 _MAX_SINGLE_BLOCK = 8192
 # Deterministic partial-reduction groups for trainable norm weight gradients (no fp32 atomics).
 _DW_GROUPS = 256
+_QKVG_BWD_GROUPS = 512
 _SIGMOID_BLOCK = 1024
 _MAX_FP8_GLU_BLOCK = 32768
 _LOOPED_FP8_GLU_BLOCK = 8192
@@ -44,6 +46,17 @@ _FP8_SCALE_EPS_CONST = tl.constexpr(FP8_SCALE_EPS)
 
 def _can_run_triton(*tensors: torch.Tensor) -> bool:
     return all(t.is_cuda and is_plain_tensor(t) and t.dtype in SUPPORTED_DTYPES for t in tensors)
+
+
+def _can_save_fp8_norm_hat(x: torch.Tensor, w_post: torch.Tensor, n_cols: int) -> bool:
+    return (
+        not w_post.requires_grad
+        and x.dtype in _FP8_DTYPES
+        and n_cols > 0
+        and x.is_cuda
+        and frozen_fp8_base_enabled()
+        and supports_frozen_fp8_device(x.device)
+    )
 
 
 def _work_dtype(dtype: torch.dtype) -> torch.dtype:
@@ -139,6 +152,9 @@ def _centered_rms_norm_fwd_kernel(
     fp8_ptr=None,
     scale_ptr=None,
     EMIT_FP8: tl.constexpr = False,
+    x_hat_fp8_ptr=None,
+    x_hat_scale_ptr=None,
+    SAVE_X_HAT_FP8: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK_N)
@@ -146,13 +162,18 @@ def _centered_rms_norm_fwd_kernel(
     x = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)
     rstd = tl.rsqrt(tl.sum(x * x, axis=0) / n_cols + eps)
     tl.store(rstd_ptr + row, rstd)
+    x_hat = x * rstd
     w = tl.load(w_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-    out = (x * rstd) * (1.0 + w)
+    out = x_hat * (1.0 + w)
     if HAS_RESIDUAL:
         r = tl.load(r_ptr + row * stride_r + cols, mask=mask, other=0.0).to(tl.float32)
         out = r + out.to(x_ptr.dtype.element_ty).to(tl.float32)
     rounded = out.to(y_ptr.dtype.element_ty)
     tl.store(y_ptr + row * n_cols + cols, rounded, mask=mask)
+    if SAVE_X_HAT_FP8:
+        xh_q, xh_s = quantize_fp8_row_values(tl.where(mask, x_hat, 0.0))
+        tl.store(x_hat_fp8_ptr + row * n_cols + cols, xh_q, mask=mask)
+        tl.store(x_hat_scale_ptr + row, xh_s)
     if EMIT_FP8:
         quantized, scale = quantize_fp8_row_values(tl.where(mask, rounded.to(tl.float32), 0.0))
         tl.store(fp8_ptr + row * n_cols + cols, quantized, mask=mask)
@@ -177,6 +198,8 @@ def _centered_rms_norm_bwd_kernel(
     COMPUTE_DW: tl.constexpr,
     amax_u32_ptr=None,
     EMIT_DX_AMAX: tl.constexpr = False,
+    x_hat_scale_ptr=None,
+    X_IS_FP8_HAT: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
     cols = tl.arange(0, BLOCK_N)
@@ -188,9 +211,9 @@ def _centered_rms_norm_bwd_kernel(
     for row_i in range(pid, n_rows, num_groups):
         row = tl.cast(row_i, tl.int64)
         dy = tl.load(dy_ptr + row * stride_dy + cols, mask=mask, other=0.0).to(tl.float32)
-        x = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)
+        x_raw = tl.load(x_ptr + row * stride_x + cols, mask=mask, other=0.0).to(tl.float32)
         rstd = tl.load(rstd_ptr + row)
-        x_hat = x * rstd
+        x_hat = (x_raw * tl.load(x_hat_scale_ptr + row)) if X_IS_FP8_HAT else (x_raw * rstd)
         if COMPUTE_DW:
             dw_acc += dy * x_hat
         if COMPUTE_DX:
@@ -225,6 +248,9 @@ class _CenteredRMSNorm(torch.autograd.Function):
         n_rows, n_cols = x_2d.shape
         y_2d = torch.empty((n_rows, n_cols), device=x.device, dtype=out_dtype)
         rstd = torch.empty((n_rows,), device=x.device, dtype=torch.float32)
+        save_fp8_hat = has_res and _can_save_fp8_norm_hat(x, weight, n_cols)
+        xh_fp8 = torch.empty((n_rows, n_cols), device=x.device, dtype=torch.float8_e4m3fn) if save_fp8_hat else None
+        xh_scale = torch.empty((n_rows,), device=x.device, dtype=torch.float32) if save_fp8_hat else None
         if n_rows > 0:
             block, num_warps = _norm_launch_config(n_cols)
             ptrs, dims = (x_2d, r_2d, w, y_2d, rstd), (n_cols, x_2d.stride(0), r_2d.stride(0), float(eps))
@@ -237,37 +263,48 @@ class _CenteredRMSNorm(torch.autograd.Function):
                 fp8_ptr=fp8_p,
                 scale_ptr=sc_p,
                 EMIT_FP8=fp8_out is not None,
+                x_hat_fp8_ptr=xh_fp8,
+                x_hat_scale_ptr=xh_scale,
+                SAVE_X_HAT_FP8=save_fp8_hat,
                 num_warps=num_warps,
             )
         ctx.mark_non_differentiable(rstd)
-        ctx.save_for_backward(x_2d, w, rstd)
-        ctx.shape, ctx.res_dtype, ctx.emit_grad_amax = shape, residual.dtype if has_res else None, emit_grad_amax
+        ctx.save_for_backward(*((xh_fp8, xh_scale, w, rstd) if save_fp8_hat else (x_2d, w, rstd)))
+        ctx.shape, ctx.x_dtype, ctx.save_fp8_hat = shape, x.dtype, save_fp8_hat
+        ctx.res_dtype, ctx.emit_grad_amax = residual.dtype if has_res else None, emit_grad_amax
         return y_2d.view(shape), rstd
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_out: torch.Tensor, _grad_rstd: torch.Tensor | None = None):
-        x_2d, w, rstd = ctx.saved_tensors
+        if ctx.save_fp8_hat:
+            x_saved, xh_scale, w, rstd = ctx.saved_tensors
+        else:
+            x_saved, w, rstd = ctx.saved_tensors
+            xh_scale = None
         need_dx, need_dw = ctx.needs_input_grad[0], ctx.needs_input_grad[1]
         # grad_out is never mutated by the norm backward, so d_residual can alias it safely.
         dr = grad_out.to(ctx.res_dtype) if (ctx.res_dtype is not None and ctx.needs_input_grad[3]) else None
-        n_rows, n_cols = x_2d.shape
+        n_rows, n_cols = x_saved.shape
         if not need_dx and not need_dw:
             return (None, None, None, dr, None, None)[: len(ctx.needs_input_grad)]
         if n_rows == 0:
-            dx_out = torch.empty_like(x_2d).view(ctx.shape) if need_dx else None
+            dx_out = (
+                torch.empty((0, n_cols), device=x_saved.device, dtype=ctx.x_dtype).view(ctx.shape) if need_dx else None
+            )
             _register_grad_amax(dx_out, None, zero=bool(ctx.emit_grad_amax))
             dw_out = torch.zeros_like(w) if need_dw else None
             return (dx_out, dw_out, None, dr, None, None)[: len(ctx.needs_input_grad)]
         dy_2d = _as_2d(grad_out)
         block, num_warps = _norm_launch_config(n_cols)
-        dx = torch.empty_like(x_2d, memory_format=torch.contiguous_format) if need_dx else None
+        dx = torch.empty((n_rows, n_cols), device=x_saved.device, dtype=ctx.x_dtype) if need_dx else None
         emit_amax = bool(dx is not None and ctx.emit_grad_amax)
-        amax_i32 = torch.zeros((), device=x_2d.device, dtype=torch.int32) if emit_amax else None
+        amax_i32 = torch.zeros((), device=x_saved.device, dtype=torch.int32) if emit_amax else None
         num_groups = min(n_rows, _DW_GROUPS) if need_dw else n_rows
-        pdw = torch.empty((num_groups, n_cols), device=x_2d.device, dtype=torch.float32) if need_dw else None
-        ptrs = (dy_2d, x_2d, w, rstd, dx if dx is not None else x_2d, pdw if pdw is not None else rstd)
-        dims = (n_rows, n_cols, num_groups, dy_2d.stride(0), x_2d.stride(0))
+        pdw = torch.empty((num_groups, n_cols), device=x_saved.device, dtype=torch.float32) if need_dw else None
+        dx_buf = dx if dx is not None else torch.empty((0, 0), device=x_saved.device, dtype=ctx.x_dtype)
+        ptrs = (dy_2d, x_saved, w, rstd, dx_buf, pdw if pdw is not None else rstd)
+        dims = (n_rows, n_cols, num_groups, dy_2d.stride(0), x_saved.stride(0))
         _centered_rms_norm_bwd_kernel[(num_groups,)](
             *ptrs,
             *dims,
@@ -276,6 +313,8 @@ class _CenteredRMSNorm(torch.autograd.Function):
             COMPUTE_DW=need_dw,
             amax_u32_ptr=amax_i32,
             EMIT_DX_AMAX=emit_amax,
+            x_hat_scale_ptr=xh_scale,
+            X_IS_FP8_HAT=ctx.save_fp8_hat,
             num_warps=num_warps,
         )
         dx_out = dx.view(ctx.shape) if dx is not None else None
@@ -353,6 +392,9 @@ def _fused_post_norm_add_pre_norm_fwd_kernel(
     fp8_ptr=None,
     scale_ptr=None,
     EMIT_FP8: tl.constexpr = False,
+    s_hat_fp8_ptr=None,
+    s_hat_scale_ptr=None,
+    SAVE_S_HAT_FP8: tl.constexpr = False,
 ):
     row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK_N)
@@ -362,11 +404,16 @@ def _fused_post_norm_add_pre_norm_fwd_kernel(
     s = tl.load(s_ptr + row * stride_s + cols, mask=mask, other=0.0).to(tl.float32)
     rstd_post = tl.rsqrt(tl.sum(s * s, axis=0) / n_cols + eps_post)
     tl.store(rstd_post_ptr + row, rstd_post)
+    s_hat = s * rstd_post
     w_post = tl.load(w_post_ptr + cols, mask=mask, other=0.0).to(tl.float32)
-    norm_s = ((s * rstd_post) * (1.0 + w_post)).to(s_ptr.dtype.element_ty).to(tl.float32)
+    norm_s = (s_hat * (1.0 + w_post)).to(s_ptr.dtype.element_ty).to(tl.float32)
     r = tl.load(r_ptr + row * stride_r + cols, mask=mask, other=0.0).to(tl.float32)
     h_rounded = (r + norm_s).to(h_dtype)
     tl.store(h_ptr + row * n_cols + cols, h_rounded, mask=mask)
+    if SAVE_S_HAT_FP8:
+        sh_q, sh_s = quantize_fp8_row_values(tl.where(mask, s_hat, 0.0))
+        tl.store(s_hat_fp8_ptr + row * n_cols + cols, sh_q, mask=mask)
+        tl.store(s_hat_scale_ptr + row, sh_s)
     # Keep the exact rounded h_mid in registers for pre-norm so forward matches two separate calls.
     h_f32 = tl.where(mask, h_rounded.to(tl.float32), 0.0)
     rstd_pre = tl.rsqrt(tl.sum(h_f32 * h_f32, axis=0) / n_cols + eps_pre)
@@ -407,6 +454,8 @@ def _fused_post_norm_add_pre_norm_bwd_kernel(
     NEED_DW_PRE: tl.constexpr,
     amax_u32_ptr=None,
     EMIT_DS_AMAX: tl.constexpr = False,
+    s_hat_scale_ptr=None,
+    S_IS_FP8_HAT: tl.constexpr = False,
 ):
     pid = tl.program_id(0)
     cols = tl.arange(0, BLOCK_N)
@@ -432,9 +481,9 @@ def _fused_post_norm_add_pre_norm_bwd_kernel(
         if COMPUTE_DR:
             tl.store(dr_ptr + row * n_cols + cols, dh_total.to(dr_dtype), mask=mask)
         if COMPUTE_DS or NEED_DW_POST:
-            s = tl.load(s_ptr + row * stride_s + cols, mask=mask, other=0.0).to(tl.float32)
+            s_raw = tl.load(s_ptr + row * stride_s + cols, mask=mask, other=0.0).to(tl.float32)
             rstd_post = tl.load(rstd_post_ptr + row)
-            s_hat = s * rstd_post
+            s_hat = (s_raw * tl.load(s_hat_scale_ptr + row)) if S_IS_FP8_HAT else (s_raw * rstd_post)
             if NEED_DW_POST:
                 dw_post_acc += dh_total * s_hat
             if COMPUTE_DS:
@@ -477,6 +526,9 @@ class _FusedPostNormAddPreNorm(torch.autograd.Function):
         p_2d = torch.empty((n_rows, n_cols), device=dev, dtype=out_dtype)
         rstd_post = torch.empty((n_rows,), device=dev, dtype=torch.float32)
         rstd_pre = torch.empty((n_rows,), device=dev, dtype=torch.float32)
+        save_fp8_hat = _can_save_fp8_norm_hat(sublayer_out, w_post, n_cols)
+        sh_fp8 = torch.empty((n_rows, n_cols), device=dev, dtype=torch.float8_e4m3fn) if save_fp8_hat else None
+        sh_scale = torch.empty((n_rows,), device=dev, dtype=torch.float32) if save_fp8_hat else None
         if n_rows > 0:
             block, num_warps = _norm_launch_config(n_cols)
             ptrs = (s_2d, r_2d, wp, wpr, h_2d, p_2d, rstd_post, rstd_pre)
@@ -489,53 +541,64 @@ class _FusedPostNormAddPreNorm(torch.autograd.Function):
                 fp8_ptr=fp8_p,
                 scale_ptr=sc_p,
                 EMIT_FP8=fp8_out is not None,
+                s_hat_fp8_ptr=sh_fp8,
+                s_hat_scale_ptr=sh_scale,
+                SAVE_S_HAT_FP8=save_fp8_hat,
                 num_warps=num_warps,
             )
         ctx.mark_non_differentiable(rstd_pre)
-        ctx.save_for_backward(s_2d, h_2d, wp, wpr, rstd_post, rstd_pre)
-        ctx.shape, ctx.res_dtype, ctx.emit_grad_amax = shape, residual.dtype, emit_grad_amax
+        saved_post = (sh_fp8, sh_scale) if save_fp8_hat else (s_2d,)
+        ctx.save_for_backward(*saved_post, h_2d, wp, wpr, rstd_post, rstd_pre)
+        ctx.shape, ctx.s_dtype, ctx.save_fp8_hat = shape, sublayer_out.dtype, save_fp8_hat
+        ctx.res_dtype, ctx.emit_grad_amax = residual.dtype, emit_grad_amax
         return h_2d.view(shape), p_2d.view(shape), rstd_pre
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_h_mid: torch.Tensor | None, grad_pre_normed: torch.Tensor | None, _grad_rstd=None):
-        s_2d, h_2d, w_post, w_pre, rstd_post, rstd_pre = ctx.saved_tensors
+        if ctx.save_fp8_hat:
+            s_saved, sh_scale, h_2d, w_post, w_pre, rstd_post, rstd_pre = ctx.saved_tensors
+        else:
+            s_saved, h_2d, w_post, w_pre, rstd_post, rstd_pre = ctx.saved_tensors
+            sh_scale = None
         need_ds, need_dr, need_dw_post, _, need_dw_pre, _ = ctx.needs_input_grad[:6]
         if not (need_ds or need_dr or need_dw_post or need_dw_pre):
             return (None,) * len(ctx.needs_input_grad)
-        n_rows, n_cols = s_2d.shape
+        n_rows, n_cols = s_saved.shape
         if n_rows == 0:
-            ds_out = torch.empty(ctx.shape, device=s_2d.device, dtype=s_2d.dtype) if need_ds else None
+            ds_out = torch.empty(ctx.shape, device=s_saved.device, dtype=ctx.s_dtype) if need_ds else None
             _register_grad_amax(ds_out, None, zero=bool(ctx.emit_grad_amax))
-            dr_out = torch.empty(ctx.shape, device=s_2d.device, dtype=ctx.res_dtype) if need_dr else None
+            dr_out = torch.empty(ctx.shape, device=s_saved.device, dtype=ctx.res_dtype) if need_dr else None
             dw_p = torch.zeros_like(w_post) if need_dw_post else None
             dw_pr = torch.zeros_like(w_pre) if need_dw_pre else None
             return (ds_out, dr_out, dw_p, None, dw_pr, None, None, None)[: len(ctx.needs_input_grad)]
         dh_2d = _as_2d(grad_h_mid) if grad_h_mid is not None else torch.zeros_like(h_2d)
         dp_2d = _as_2d(grad_pre_normed) if grad_pre_normed is not None else torch.zeros_like(h_2d)
         block, num_warps = _norm_launch_config(n_cols)
-        ds_2d = torch.empty_like(s_2d, memory_format=torch.contiguous_format) if need_ds else None
-        dr_2d = torch.empty((n_rows, n_cols), device=s_2d.device, dtype=ctx.res_dtype) if need_dr else None
+        ds_2d = torch.empty((n_rows, n_cols), device=s_saved.device, dtype=ctx.s_dtype) if need_ds else None
+        dr_2d = torch.empty((n_rows, n_cols), device=s_saved.device, dtype=ctx.res_dtype) if need_dr else None
         emit_amax = bool(ds_2d is not None and ctx.emit_grad_amax)
-        amax_i32 = torch.zeros((), device=s_2d.device, dtype=torch.int32) if emit_amax else None
+        amax_i32 = torch.zeros((), device=s_saved.device, dtype=torch.int32) if emit_amax else None
         num_groups = min(n_rows, _DW_GROUPS) if (need_dw_post or need_dw_pre) else n_rows
-        pdw_post = torch.empty((num_groups, n_cols), device=s_2d.device, dtype=torch.float32) if need_dw_post else None
-        pdw_pre = torch.empty((num_groups, n_cols), device=s_2d.device, dtype=torch.float32) if need_dw_pre else None
+        pdw_shape = (num_groups, n_cols)
+        pdw_post = torch.empty(pdw_shape, device=s_saved.device, dtype=torch.float32) if need_dw_post else None
+        pdw_pre = torch.empty(pdw_shape, device=s_saved.device, dtype=torch.float32) if need_dw_pre else None
+        ds_buf = ds_2d if ds_2d is not None else torch.empty((0, 0), device=s_saved.device, dtype=ctx.s_dtype)
         ptrs = (
             dh_2d,
             dp_2d,
-            s_2d,
+            s_saved,
             h_2d,
             w_post,
             w_pre,
             rstd_post,
             rstd_pre,
-            ds_2d if ds_2d is not None else s_2d,
+            ds_buf,
             dr_2d if dr_2d is not None else h_2d,
             pdw_post if pdw_post is not None else rstd_post,
             pdw_pre if pdw_pre is not None else rstd_pre,
         )
-        dims = (n_rows, n_cols, num_groups, dh_2d.stride(0), dp_2d.stride(0), s_2d.stride(0))
+        dims = (n_rows, n_cols, num_groups, dh_2d.stride(0), dp_2d.stride(0), s_saved.stride(0))
         kw = {
             "COMPUTE_DS": need_ds,
             "COMPUTE_DR": need_dr,
@@ -543,6 +606,8 @@ class _FusedPostNormAddPreNorm(torch.autograd.Function):
             "NEED_DW_PRE": need_dw_pre,
             "amax_u32_ptr": amax_i32,
             "EMIT_DS_AMAX": emit_amax,
+            "s_hat_scale_ptr": sh_scale,
+            "S_IS_FP8_HAT": ctx.save_fp8_hat,
         }
         _fused_post_norm_add_pre_norm_bwd_kernel[(num_groups,)](*ptrs, *dims, BLOCK_N=block, num_warps=num_warps, **kw)
         ds_out = ds_2d.view(ctx.shape) if ds_2d is not None else None
@@ -638,6 +703,10 @@ def _qk_norm_rope_fwd_kernel(
     stride_kb,
     stride_ks,
     stride_kh,
+    stride_oqb,
+    stride_oqs,
+    stride_okb,
+    stride_oks,
     stride_cos_b,
     stride_cos_s,
     stride_sin_b,
@@ -656,12 +725,13 @@ def _qk_norm_rope_fwd_kernel(
 
     if h < H_q:
         in_base = q_ptr + b * stride_qb + s * stride_qs + h * stride_qh
-        out_base = oq_ptr + (((b * H_q + h) * S + s) if HEAD_FIRST else ((b * S + s) * H_q + h)) * D
+        out_base = oq_ptr + (((b * H_q + h) * S + s) * D if HEAD_FIRST else (b * stride_oqb + s * stride_oqs + h * D))
         scale = tl.full([], 1.0, tl.float32) * qk_scale_factor
     else:
         hk = h - H_q
         in_base = k_ptr + b * stride_kb + s * stride_ks + hk * stride_kh
-        out_base = ok_ptr + (((b * H_k + hk) * S + s) if HEAD_FIRST else ((b * S + s) * H_k + hk)) * D
+        ok_off = ((b * H_k + hk) * S + s) * D if HEAD_FIRST else (b * stride_okb + s * stride_oks + hk * D)
+        out_base = ok_ptr + ok_off
         scale = tl.full([], 1.0, tl.float32)
 
     if HAS_ROPE:
@@ -772,6 +842,101 @@ def _qk_norm_rope_bwd_kernel(
         tl.store(dx_base + d, _rms_dx(dy, x * rstd, scale, rstd, D).to(dx_dtype), mask=mask)
 
 
+@triton.jit(do_not_specialize=["n_rows", "num_groups", "S", "H_q", "H_k", "total_dim"])
+def _qkvg_norm_rope_bwd_kernel(
+    dqkvg_ptr,
+    qkvg_ptr,
+    cos_ptr,
+    sin_ptr,
+    rstd_ptr,
+    amax_u32_ptr,
+    n_rows,
+    num_groups,
+    S,
+    H_q,
+    H_k,
+    D,
+    total_dim,
+    stride_cos_b,
+    stride_cos_s,
+    stride_sin_b,
+    stride_sin_s,
+    qk_scale_factor,
+    inv_qk_scale,
+    HAS_ROPE: tl.constexpr,
+    EMIT_AMAX: tl.constexpr,
+    BLOCK_D: tl.constexpr,
+    BLOCK_HALF: tl.constexpr,
+):
+    pid_r = tl.program_id(0)
+    h = tl.program_id(1).to(tl.int64)
+    total_heads = H_q + H_k
+    qk_dim = total_heads * D
+    dx_dtype = dqkvg_ptr.dtype.element_ty
+    is_q = h < H_q
+    scale = tl.where(is_q, tl.full([], 1.0, tl.float32) * qk_scale_factor, 1.0)
+    inv_scale = tl.where(is_q, tl.full([], 1.0, tl.float32) * inv_qk_scale, 1.0)
+    local_amax = 0.0
+
+    for row_i in range(pid_r, n_rows, num_groups):
+        bs = tl.cast(row_i, tl.int64)
+        b, s = bs // S, bs % S
+        row_off = bs * total_dim
+        head_off = row_off + h * D
+        rstd = tl.load(rstd_ptr + bs * total_heads + h)
+
+        if HAS_ROPE:
+            half = D // 2
+            d0 = tl.arange(0, BLOCK_HALF)
+            mask0 = d0 < half
+            dy0 = tl.load(dqkvg_ptr + head_off + d0, mask=mask0, other=0.0).to(tl.float32)
+            dy1 = tl.load(dqkvg_ptr + head_off + half + d0, mask=mask0, other=0.0).to(tl.float32)
+            y0 = tl.load(qkvg_ptr + head_off + d0, mask=mask0, other=0.0).to(tl.float32)
+            y1 = tl.load(qkvg_ptr + head_off + half + d0, mask=mask0, other=0.0).to(tl.float32)
+            cos_base = cos_ptr + b * stride_cos_b + s * stride_cos_s
+            sin_base = sin_ptr + b * stride_sin_b + s * stride_sin_s
+            c0 = tl.load(cos_base + d0, mask=mask0, other=0.0).to(tl.float32)
+            s0 = tl.load(sin_base + d0, mask=mask0, other=0.0).to(tl.float32)
+            c1 = tl.load(cos_base + half + d0, mask=mask0, other=0.0).to(tl.float32)
+            s1 = tl.load(sin_base + half + d0, mask=mask0, other=0.0).to(tl.float32)
+
+            m0, m1 = (dy0 * c0 + dy1 * s1) * scale, (dy1 * c1 - dy0 * s0) * scale
+            xh0, xh1 = (y0 * c0 + y1 * s1) * inv_scale, (y1 * c1 - y0 * s0) * inv_scale
+            dot = tl.sum(m0 * xh0 + m1 * xh1, axis=0) / D
+            dx0 = (rstd * (m0 - xh0 * dot)).to(dx_dtype)
+            dx1 = (rstd * (m1 - xh1 * dot)).to(dx_dtype)
+            tl.store(dqkvg_ptr + head_off + d0, dx0, mask=mask0)
+            tl.store(dqkvg_ptr + head_off + half + d0, dx1, mask=mask0)
+            if EMIT_AMAX:
+                a0 = tl.abs(tl.where(mask0, dx0.to(tl.float32), 0.0))
+                a1 = tl.abs(tl.where(mask0, dx1.to(tl.float32), 0.0))
+                pair_max = tl.maximum(a0, a1, propagate_nan=tl.PropagateNan.ALL)
+                h_amax = tl.reduce(pair_max, axis=0, combine_fn=max_nan_combine)
+                local_amax = tl.maximum(local_amax, h_amax, propagate_nan=tl.PropagateNan.ALL)
+        else:
+            d = tl.arange(0, BLOCK_D)
+            mask = d < D
+            dy = tl.load(dqkvg_ptr + head_off + d, mask=mask, other=0.0).to(tl.float32)
+            y = tl.load(qkvg_ptr + head_off + d, mask=mask, other=0.0).to(tl.float32)
+            dx = _rms_dx(dy, y * inv_scale, scale, rstd, D).to(dx_dtype)
+            tl.store(dqkvg_ptr + head_off + d, dx, mask=mask)
+            if EMIT_AMAX:
+                h_amax = tl.reduce(tl.abs(tl.where(mask, dx.to(tl.float32), 0.0)), axis=0, combine_fn=max_nan_combine)
+                local_amax = tl.maximum(local_amax, h_amax, propagate_nan=tl.PropagateNan.ALL)
+
+        if EMIT_AMAX:
+            d_vg = tl.arange(0, BLOCK_D)
+            for col_start in range(qk_dim + h * BLOCK_D, total_dim, total_heads * BLOCK_D):
+                cols = col_start + d_vg
+                m_vg = cols < total_dim
+                vg = tl.load(dqkvg_ptr + row_off + cols, mask=m_vg, other=0.0).to(tl.float32)
+                vg_amax = tl.reduce(tl.abs(tl.where(m_vg, vg, 0.0)), axis=0, combine_fn=max_nan_combine)
+                local_amax = tl.maximum(local_amax, vg_amax, propagate_nan=tl.PropagateNan.ALL)
+
+    if EMIT_AMAX:
+        _store_grad_amax(amax_u32_ptr, local_amax)
+
+
 def _rope_ptrs_and_strides(cos: torch.Tensor | None, sin: torch.Tensor | None, fallback: torch.Tensor):
     if cos is None or sin is None:
         return fallback, fallback, 0, 0, 0, 0
@@ -843,10 +1008,16 @@ class _QKNormRope(torch.autograd.Function):
         if B * S > 0 and (H_q + H_k) > 0 and D > 0:
             block_d, block_half, num_warps = _qk_launch_config(D, has_rope)
             ptrs = (q, k, cos_c, sin_c, out_q, out_k, rstd)
-            dims = (S, H_q, H_k, D, q.stride(0), q.stride(1), q.stride(2), k.stride(0), k.stride(1), k.stride(2))
+            in_s = (q.stride(0), q.stride(1), q.stride(2), k.stride(0), k.stride(1), k.stride(2))
+            out_s = (out_q.stride(0), out_q.stride(1), out_k.stride(0), out_k.stride(1))
             _qk_norm_rope_fwd_kernel[(B * S, H_q + H_k)](
                 *ptrs,
-                *dims,
+                S,
+                H_q,
+                H_k,
+                D,
+                *in_s,
+                *out_s,
                 *rope_strides,
                 float(eps),
                 float(qk_scale_factor),
@@ -928,6 +1099,106 @@ class _QKNormRope(torch.autograd.Function):
         return (dq if need_dq else None), (dk if need_dk else None), dcos, dsin, None, None, None
 
 
+class _QKVGNormRopeInplace(torch.autograd.Function):
+    @staticmethod
+    def forward(
+        ctx,
+        qkvg: torch.Tensor,
+        cos: torch.Tensor | None,
+        sin: torch.Tensor | None,
+        eps: float,
+        qk_scale_factor: float,
+        H_q: int,
+        H_k: int,
+        D: int,
+        emit_grad_amax: bool,
+        inplace_grad: bool,
+    ) -> torch.Tensor:
+        B, S, total_dim = qkvg.shape
+        has_rope = cos is not None
+        q_dim, qk_dim = H_q * D, (H_q + H_k) * D
+        rstd = torch.empty((B * S, H_q + H_k), device=qkvg.device, dtype=torch.float32)
+        cos_c, sin_c, *rope_strides = _rope_ptrs_and_strides(cos, sin, qkvg)
+        if B * S > 0:
+            q_view = qkvg[..., :q_dim].view(B, S, H_q, D)
+            k_view = qkvg[..., q_dim:qk_dim].view(B, S, H_k, D)
+            block_d, block_half, num_warps = _qk_launch_config(D, has_rope)
+            in_s = (S * total_dim, total_dim, D, S * total_dim, total_dim, D)
+            out_s = (S * total_dim, total_dim, S * total_dim, total_dim)
+            _qk_norm_rope_fwd_kernel[(B * S, H_q + H_k)](
+                q_view,
+                k_view,
+                cos_c,
+                sin_c,
+                q_view,
+                k_view,
+                rstd,
+                S,
+                H_q,
+                H_k,
+                D,
+                *in_s,
+                *out_s,
+                *rope_strides,
+                float(eps),
+                float(qk_scale_factor),
+                HEAD_FIRST=False,
+                HAS_ROPE=has_rope,
+                BLOCK_D=block_d,
+                BLOCK_HALF=block_half,
+                num_warps=num_warps,
+            )
+        ctx.mark_dirty(qkvg)
+        ctx.save_for_backward(*((qkvg, cos_c, sin_c, rstd) if has_rope else (qkvg, rstd)))
+        ctx.meta = (has_rope, H_q, H_k, D, float(qk_scale_factor), bool(emit_grad_amax), bool(inplace_grad))
+        return qkvg
+
+    @staticmethod
+    @once_differentiable
+    def backward(ctx, grad_qkvg: torch.Tensor):
+        if not ctx.needs_input_grad[0]:
+            return (None,) * 10
+        has_rope, H_q, H_k, D, qk_scale, emit_amax, inplace_grad = ctx.meta
+        saved = ctx.saved_tensors
+        qkvg, cos, sin, rstd = saved if has_rope else (saved[0], None, None, saved[1])
+        B, S, total_dim = qkvg.shape
+        n_rows = B * S
+        if n_rows == 0:
+            empty = torch.empty_like(qkvg)
+            _register_grad_amax(empty, None, zero=emit_amax)
+            return empty, None, None, None, None, None, None, None, None, None
+        dqkvg = grad_qkvg if (inplace_grad and grad_qkvg.is_contiguous()) else grad_qkvg.contiguous().clone()
+        amax_i32 = torch.zeros((), device=qkvg.device, dtype=torch.int32) if emit_amax else None
+        cos_c, sin_c, *rope_strides = _rope_ptrs_and_strides(cos, sin, qkvg)
+        block_d, block_half, num_warps = _qk_launch_config(D, has_rope)
+        num_groups = min(n_rows, _QKVG_BWD_GROUPS)
+        _qkvg_norm_rope_bwd_kernel[(num_groups, H_q + H_k)](
+            dqkvg,
+            qkvg,
+            cos_c,
+            sin_c,
+            rstd,
+            amax_i32,
+            n_rows,
+            num_groups,
+            S,
+            H_q,
+            H_k,
+            D,
+            total_dim,
+            *rope_strides,
+            qk_scale,
+            1.0 / qk_scale,
+            HAS_ROPE=has_rope,
+            EMIT_AMAX=emit_amax,
+            BLOCK_D=block_d,
+            BLOCK_HALF=block_half,
+            num_warps=num_warps,
+        )
+        _register_grad_amax(dqkvg, amax_i32)
+        return dqkvg, None, None, None, None, None, None, None, None, None
+
+
 def _qk_norm_rope_eager(q, k, cos, sin, eps: float, qk_scale_factor: float, *, head_first: bool = True):
     dtype, wdtype = q.dtype, _work_dtype(q.dtype)
     qf, kf = q.to(wdtype), k.to(wdtype)
@@ -957,6 +1228,74 @@ def qk_norm_rope(
     if _can_run_triton(*tensors) and q.shape[3] <= 2048:
         return _QKNormRope.apply(q, k, cos, sin, float(eps), float(qk_scale_factor), bool(head_first))
     return _qk_norm_rope_eager(q, k, cos, sin, float(eps), float(qk_scale_factor), head_first=bool(head_first))
+
+
+def can_fuse_qkvg_norm_rope_inplace(
+    qkvg: torch.Tensor,
+    cos: torch.Tensor | None,
+    sin: torch.Tensor | None,
+    *,
+    head_dim: int,
+    qk_scale_factor: float,
+) -> bool:
+    """Whether contiguous packed ``[B, S, Q+K+V+G]`` can execute in-place BSHD QK-norm + RoPE."""
+    if (
+        qkvg.ndim != 3
+        or not qkvg.is_contiguous()
+        or qkvg.dtype not in _FP8_DTYPES
+        or not _can_run_triton(qkvg)
+        or not (0 < head_dim <= 2048)
+        or qk_scale_factor <= 0.0
+    ):
+        return False
+    if cos is None and sin is None:
+        return True
+    if cos is None or sin is None or head_dim % 2 != 0:
+        return False
+    return (
+        _can_run_triton(cos, sin)
+        and not cos.requires_grad
+        and not sin.requires_grad
+        and all(
+            t.ndim == 3 and t.shape[0] in (1, qkvg.shape[0]) and t.shape[1:] == (qkvg.shape[1], head_dim)
+            for t in (cos, sin)
+        )
+    )
+
+
+def qkvg_norm_rope_inplace(
+    qkvg: torch.Tensor,
+    cos: torch.Tensor | None,
+    sin: torch.Tensor | None,
+    eps: float,
+    qk_scale_factor: float,
+    *,
+    num_q_heads: int,
+    num_kv_heads: int,
+    head_dim: int,
+    emit_grad_amax: bool = False,
+    inplace_grad: bool = False,
+) -> torch.Tensor:
+    """Normalize and RoPE ``q`` and ``k`` in-place inside contiguous packed ``qkvg [B, S, total_dim]``."""
+    qk_dim = (num_q_heads + num_kv_heads) * head_dim
+    if num_q_heads <= 0 or num_kv_heads <= 0 or qkvg.ndim != 3 or qkvg.shape[-1] < qk_dim:
+        heads = (num_q_heads, num_kv_heads, head_dim)
+        raise ValueError(f"qkvg shape {tuple(qkvg.shape)} incompatible with {heads}")
+    if not can_fuse_qkvg_norm_rope_inplace(qkvg, cos, sin, head_dim=head_dim, qk_scale_factor=qk_scale_factor):
+        raise ValueError("qkvg_norm_rope_inplace requires contiguous CUDA BF16/FP16 3D qkvg and non-grad RoPE")
+    target = qkvg.clone() if (qkvg.is_leaf and qkvg.requires_grad) else qkvg
+    return _QKVGNormRopeInplace.apply(
+        target,
+        cos,
+        sin,
+        float(eps),
+        float(qk_scale_factor),
+        int(num_q_heads),
+        int(num_kv_heads),
+        int(head_dim),
+        bool(emit_grad_amax),
+        bool(inplace_grad),
+    )
 
 
 @triton.jit(do_not_specialize=["col_tiles"])
@@ -1431,6 +1770,24 @@ def warm_muse_glimmer_kernels(model: nn.Module, *, text_cfg=None) -> None:
                 for c, s in ((cos, sin), (None, None)):
                     oq, ok = qk_norm_rope(q, k, c, s, rms_eps, qk_scale, head_first=head_first)
                     torch.autograd.grad((oq, ok), (q, k), (torch.ones_like(oq), torch.ones_like(ok)))
+            qkvg_w = (2 * num_q_heads + 2 * num_kv_heads) * head_dim
+            qkvg = _warm_zeros((1, 2, qkvg_w), device, dt)
+            if can_fuse_qkvg_norm_rope_inplace(qkvg, cos, sin, head_dim=head_dim, qk_scale_factor=qk_scale):
+                for c, s in ((cos, sin), (None, None)):
+                    for emit_amax in (False, True):
+                        out_qkvg = qkvg_norm_rope_inplace(
+                            qkvg,
+                            c,
+                            s,
+                            rms_eps,
+                            qk_scale,
+                            num_q_heads=num_q_heads,
+                            num_kv_heads=num_kv_heads,
+                            head_dim=head_dim,
+                            emit_grad_amax=emit_amax,
+                        )
+                        dqkvg = torch.autograd.grad(out_qkvg, qkvg, torch.ones_like(out_qkvg))[0]
+                        pop_precomputed_grad_amax(dqkvg)
             a = _warm_zeros((1, 2, num_q_heads * head_dim), device, dt)
             for g_grad in (True, False):
                 g = _warm_zeros((1, 2, num_q_heads * head_dim), device, dt, requires_grad=g_grad)

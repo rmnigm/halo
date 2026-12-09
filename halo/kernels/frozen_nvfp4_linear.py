@@ -14,6 +14,8 @@ from halo.env import frozen_fp8_base_enabled, frozen_fp8_bwd_nvfp4_enabled
 from halo.kernels.lowp.fake_quant_triton import mul_rn
 
 NVFP4_DIM_ALIGNMENT = 128
+# Backward GEMM dX = dy @ W contracts over out_features (K_bwd), which only needs one 4-block SWIZZLE_32_4_4 k-tile.
+NVFP4_BWD_K_ALIGNMENT = 64
 NVFP4_GLOBAL_SCALE_FLOOR = torch.finfo(torch.float32).tiny
 _E2M1_LEVELS = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 _E2M1_MIDPOINTS = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
@@ -21,9 +23,11 @@ _GLOBAL_SCALE_DIVISOR = 2688.0
 # Row-wise FP8 E4M3 weights satisfy |w_fp8 * w_scale| <= 448 * amax(w_scale), so divisor / 448 is exact (6.0).
 _FP8_E4M3_MAX = 448.0
 _QUANT_BLOCKS = 128
-# Single-pass FP8 -> NVFP4 backward tile: BN=64 matches one 4-block SWIZZLE_32_4_4 k-tile; BK=32 matches 128 blocks.
-_BWD_FP8_BK = 32
+# Single-pass FP8 -> NVFP4 backward tile: BN=64 matches one 4-block SWIZZLE_32_4_4 k-tile; BK=64 with 8 warps keeps
+# 16 elements/thread (0 spills on SM120) while widening coalesced FP8 row loads to 64 B.
+_BWD_FP8_BK = 64
 _BWD_FP8_BN = 64
+_BWD_FP8_NUM_WARPS = 8
 
 
 @functools.cache
@@ -115,7 +119,8 @@ def _global_scale_kernel(amax_ptr, out_ptr, FLOOR: tl.constexpr, DIVISOR: tl.con
 @triton.jit(do_not_specialize=["m", "k", "sx0", "sx1", "sq", "k_tiles"])
 def _quantize_nvfp4_kernel(
     x_ptr,
-    global_ptr,
+    amax_ptr,
+    global_out_ptr,
     q_ptr,
     scale_ptr,
     m,
@@ -125,14 +130,21 @@ def _quantize_nvfp4_kernel(
     sq,
     k_tiles,
     BLOCKS: tl.constexpr,
+    FLOOR: tl.constexpr,
+    DIVISOR: tl.constexpr = 2688.0,
 ):
+    pid_m = tl.program_id(0)
+    pid_k = tl.program_id(1)
+    global_scale = tl.maximum(nvfp4_div_rn(tl.load(amax_ptr), DIVISOR), FLOOR, propagate_nan=tl.PropagateNan.ALL)
+    if pid_m == 0 and pid_k == 0:
+        tl.store(global_out_ptr, global_scale)
     idx = tl.arange(0, BLOCKS)
-    row = tl.program_id(0).to(tl.int64) * (BLOCKS // 4) + idx // 4
-    block = tl.program_id(1).to(tl.int64) * 4 + idx % 4
+    row = pid_m.to(tl.int64) * (BLOCKS // 4) + idx // 4
+    block = pid_k.to(tl.int64) * 4 + idx % 4
     valid = (row < m) & (block < k // 16)
     cols = block[:, None] * 16 + tl.arange(0, 16)[None, :]
     vals = tl.load(x_ptr + row[:, None] * sx0 + cols * sx1, valid[:, None], other=0).to(tl.float32)
-    packed, scale, _ = nvfp4_quantize_blocks(vals, tl.load(global_ptr), valid, BLOCKS)
+    packed, scale, _ = nvfp4_quantize_blocks(vals, global_scale, valid, BLOCKS)
     tl.store(q_ptr + row[:, None] * sq + block[:, None] * 8 + tl.arange(0, 8)[None, :], packed, valid[:, None])
     tl.store(scale_ptr + nvfp4_scale_offset(row, block, k_tiles), scale, row < tl.cdiv(m, 128) * 128)
 
@@ -262,28 +274,32 @@ def quantize_nvfp4_swizzled(
     m, k = x_2d.shape
     q, scales = _allocate_quantized(m, k, x_2d.device)
     amax_f32 = nvfp4_abs_amax(x_2d) if amax is None else amax.detach()
-    global_scale = nvfp4_global_scale(amax_f32)
-    if m > 0:
-        if x_2d.is_cuda:
-            if not supports_frozen_nvfp4_device(x_2d.device):
-                raise ValueError("NVFP4 quantization requires CUDA SM100+ and PyTorch with float4_e2m1fn_x2/scaled_mm.")
-            k_tiles = triton.cdiv(k // 16, 4)
-            grid = (triton.cdiv(m, 128) * 128 // (_QUANT_BLOCKS // 4), k_tiles)
-            _quantize_nvfp4_kernel[grid](
-                x_2d,
-                global_scale,
-                q,
-                scales,
-                m,
-                k,
-                *x_2d.stride(),
-                q.stride(0),
-                k_tiles,
-                BLOCKS=_QUANT_BLOCKS,
-                num_warps=4,
-                enable_fp_fusion=False,
-            )
-        else:
+    if m > 0 and x_2d.is_cuda:
+        if not supports_frozen_nvfp4_device(x_2d.device):
+            raise ValueError("NVFP4 quantization requires CUDA SM100+ and PyTorch with float4_e2m1fn_x2/scaled_mm.")
+        global_scale = torch.empty((), device=x_2d.device, dtype=torch.float32)
+        k_tiles = triton.cdiv(k // 16, 4)
+        grid = (triton.cdiv(m, 128) * 128 // (_QUANT_BLOCKS // 4), k_tiles)
+        _quantize_nvfp4_kernel[grid](
+            x_2d,
+            amax_f32,
+            global_scale,
+            q,
+            scales,
+            m,
+            k,
+            *x_2d.stride(),
+            q.stride(0),
+            k_tiles,
+            BLOCKS=_QUANT_BLOCKS,
+            FLOOR=NVFP4_GLOBAL_SCALE_FLOOR,
+            DIVISOR=_GLOBAL_SCALE_DIVISOR,
+            num_warps=4,
+            enable_fp_fusion=False,
+        )
+    else:
+        global_scale = nvfp4_global_scale(amax_f32)
+        if m > 0:
             codes, logical_scales = _quantize_eager(x_2d, global_scale)
             q.copy_(codes)
             scales.copy_(swizzle_nvfp4_scales(logical_scales))
@@ -334,11 +350,11 @@ def quantize_bwd_from_fp8(
             k_tiles,
             BK=_BWD_FP8_BK,
             BN=_BWD_FP8_BN,
-            num_warps=4,
+            num_warps=_BWD_FP8_NUM_WARPS,
             enable_fp_fusion=False,
         )
         return qb.view(torch.float4_e2m1fn_x2), sb, gs
-    deq_t = (w_2d.float() * s_1d.unsqueeze(1)).to(out_dtype).t()
+    deq_t = (w_2d.float() * s_1d.unsqueeze(1)).t()
     codes, logical_scales = _quantize_eager(deq_t, gs)
     return codes.view(torch.float4_e2m1fn_x2), swizzle_nvfp4_scales(logical_scales), gs
 

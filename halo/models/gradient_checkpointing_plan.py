@@ -20,6 +20,10 @@ CHECKPOINTING_OFF = 0
 # step, so an EP group plans with more headroom than its measured step showed.
 DENSE_BUDGET_FRACTION = 0.85
 EP_BUDGET_FRACTION = 0.75
+# Additive slack pricing constants for selective GC under expandable_segments: shifts default 0.90 to a 0.94
+# reserved ceiling with a >= 2% slack floor rather than double-penalizing via peak / reserved_peak.
+FIXED_SLACK_HEADROOM_BONUS = 0.04
+FIXED_SLACK_MIN_FRACTION = 0.02
 PLAN_OFF_REMEDY = (
     "Set gradient_checkpointing_plan: off (with gradient_checkpointing_kwargs.every_n_layers for a fixed policy)"
 )
@@ -201,6 +205,15 @@ def plan_budget_bytes_for_fraction(step: StepMemory, total_device_bytes: int, fr
     allocated-to-reserved ratio, since the device holds what the allocator reserves, fragmentation included."""
     device_share = max(0, int(total_device_bytes * fraction) - step.non_torch_bytes)
     return device_share * step.peak // max(step.reserved_peak, step.peak, 1)
+
+
+def plan_budget_bytes_fixed_slack(step: StepMemory, total_device_bytes: int, fraction: float) -> int:
+    """Allocated budget for ``fraction`` of ``total_device_bytes`` using additive allocator slack
+    ``reserved_peak - peak`` instead of multiplicative ``peak / reserved_peak`` scaling."""
+    ceiling = min(1.0, fraction + FIXED_SLACK_HEADROOM_BONUS) if fraction < 1.0 else fraction
+    min_slack = int(total_device_bytes * FIXED_SLACK_MIN_FRACTION) if fraction < 1.0 else 0
+    slack = max(0, step.reserved_peak - step.peak, min_slack)
+    return max(0, int(total_device_bytes * ceiling) - step.non_torch_bytes - slack)
 
 
 def plan_budget_bytes(step: StepMemory, total_device_bytes: int, ep_group_size: int) -> int:

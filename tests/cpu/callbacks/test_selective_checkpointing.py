@@ -240,15 +240,14 @@ def test_selective_checkpointing_fp8_col_cache_headroom_and_safety_reserve():
     assert 2 * gib == FP8_COL_CACHE_SAFETY_RESERVE_BYTES
     model = _tiny_qwen3(layers=8).bfloat16()
     layers, x = plan_layers(model), torch.randn(1, 4, 64, dtype=torch.bfloat16)
-    for idx, mode in ((0, "fp8_bwd"), (1, "bf16_bwd")):
-        mlp = layers[idx].mlp
-        for proj in (mlp.gate_proj, mlp.up_proj):
-            proj.weight.requires_grad_(False)
-        projs = (mlp.gate_proj, mlp.up_proj)
-        info = resolve_packable_projections(mlp, "_halo_packed_gate_up_w", projs, x, require_cuda=False, fp8_mode=mode)
-        assert info is not None and isinstance(info[0], FrozenQuantizedPackedBase)
+    mlp = layers[0].mlp
+    for proj in (mlp.gate_proj, mlp.up_proj):
+        proj.weight.requires_grad_(False)
+    projs = (mlp.gate_proj, mlp.up_proj)
+    info = resolve_packable_projections(mlp, "_halo_packed_gate_up_w", projs, x, require_cuda=False, use_fp8=True)
+    assert info is not None and isinstance(info[0], FrozenQuantizedPackedBase)
 
-    fw0, fw1 = layers[0].mlp._halo_packed_gate_up_w.weight, layers[1].mlp._halo_packed_gate_up_w.weight
+    fw0 = layers[0].mlp._halo_packed_gate_up_w.weight
     fw0_bytes = fw0.w_fp8.numel() * fw0.w_fp8.element_size()
     ids = torch.randint(0, 256, (1, 16), generator=torch.Generator().manual_seed(1))
 
@@ -262,7 +261,7 @@ def test_selective_checkpointing_fp8_col_cache_headroom_and_safety_reserve():
         state.global_step = step
         cb.on_step_end(None, state, None, model=model)
     assert cb.checkpointed_indices == set() and cb.cached_fp8_col_count == 1
-    assert fw0.w_col_cache is not None and fw1.w_col_cache is None
+    assert fw0.w_col_cache is not None
 
     roomy = _sm(50_000, 45_000, 50_000, 10_000, 1_000, 50_000)
     pred0 = _predict_selective_peak(roomy, 8, set())
@@ -302,7 +301,7 @@ def test_selective_checkpointing_nvfp4_bwd_trade_rules(monkeypatch):
     for proj in (mlp.gate_proj, mlp.up_proj):
         proj.weight.requires_grad_(False)
     info = resolve_packable_projections(
-        mlp, "_halo_packed_gate_up_w", (mlp.gate_proj, mlp.up_proj), x, require_cuda=False, fp8_mode="fp8_bwd"
+        mlp, "_halo_packed_gate_up_w", (mlp.gate_proj, mlp.up_proj), x, require_cuda=False, use_fp8=True
     )
     assert info is not None
     fw = mlp._halo_packed_gate_up_w.weight

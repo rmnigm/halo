@@ -463,31 +463,16 @@ The embedding trainer injects LoRA into its backbone in place, on data paralleli
 
 ## Frozen quantized linear bases
 
-`halo/models/packed_lora.py` packs frozen, bias-free linear projections while leaving their LoRA
-parameters in the model's dtype. The optional NVFP4 backend stores independent forward and backward
-weights with 1×16 E4M3 block scales in PyTorch's `SWIZZLE_32_4_4` layout and dispatches GEMMs through
-native two-level `F.scaled_mm` (with an optional 16-point Walsh-Hadamard block rotation controlled by
-`HALO_FROZEN_NVFP4_HADAMARD`). On Blackwell SM100+, `FrozenFP8Weight` in `fp8_bwd` mode also supports
-caching half-size NVFP4 backward weights (`HALO_FROZEN_FP8_BWD_NVFP4`, enabled by default) and
-single-pass on-the-fly FP8-to-NVFP4 backward quantization when uncached
-(`HALO_FROZEN_FP8_BWD_NVFP4_STREAMING`, enabled by default) so forward remains row-wise FP8 while
-backward `dX` runs in NVFP4 with zero extra static memory when the cache planner leaves a weight
-uncached. For Muse Glimmer's packed FP8 `gate_up` projections, `HALO_MUSE_GLIMMER_FUSED_GLU_LORA`
-fuses LoRA-B, SiLU GLU, optional FP8 activation output, and NVFP4 backward quantization so the
-intermediate BF16 `d_gate_up` gradient buffer is never materialized. Selective checkpointing assigns
-backward caches only to FP8-backed weights (caching NVFP4 backward weights in leftover headroom, or
-trading sliding-layer recompute at large per-layer activation footprints without reducing
-uncheckpointed `full_attention` layers).
+`halo/models/packed_lora.py` packs frozen, bias-free linear projections into row-wise FP8 E4M3 (`FrozenFP8Weight`,
+`HALO_FROZEN_FP8_BASE`) while leaving LoRA parameters in the model's dtype. On Blackwell SM100+, `FrozenFP8Weight`
+also caches half-size NVFP4 backward weights with 1×16 E4M3 `SWIZZLE_32_4_4` block scales and quantizes uncached
+weights on the fly in one pass (`HALO_FROZEN_FP8_BWD_NVFP4`), so forward stays row-wise FP8 while backward `dX` runs
+through native two-level `F.scaled_mm`. Packing excludes FSDP-managed or DTensor weights, trainable bases, biases and
+custom module hooks.
 
-The [environment variable catalog](../reference/configuration-reference.md#environment-variables)
-defines the projection scopes, including Muse Glimmer's fused head loss. Packing excludes
-FSDP-managed or DTensor weights, trainable bases, biases and custom module hooks. The backend is an
-approximation to BF16 training; kernel parity does not establish training-loss parity.
-
-Saving a full state dict, moving a module's dtype or device, and merging adapters use the same
-dequantized forward weight. Dequantization reconstructs the stored quantized values; it cannot recover
-the source BF16 values discarded during quantization. Adapter-only checkpoints keep PEFT's names and
-shapes and reload on the selected base model.
+Saving a full state dict, moving a module's dtype or device, and merging adapters dequantize the stored FP8 forward
+weight. Adapter-only checkpoints keep PEFT's names and shapes and reload on the base model. See the
+[environment variable catalog](../reference/configuration-reference.md#environment-variables).
 
 ## Quantized training (QLoRA)
 

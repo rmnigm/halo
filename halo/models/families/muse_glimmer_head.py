@@ -13,7 +13,7 @@ import torch.nn as nn
 from transformers.modeling_outputs import CausalLMOutputWithPast
 from transformers.models.muse_glimmer import modeling_muse_glimmer
 
-from halo.env import muse_glimmer_fused_head_enabled, muse_glimmer_sparse_head_enabled
+from halo.env import muse_glimmer_fused_head_enabled
 from halo.kernels.muse_glimmer_head import fused_muse_head_loss
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.head_transform import MuseHeadTransform
@@ -183,9 +183,7 @@ def apply_muse_glimmer_head_patch() -> None:
                 output_multiplier=transform.logit_scale,
                 softcap=transform.softcap,
                 num_items_in_batch=num_items_in_batch,
-                sparse_compaction=muse_glimmer_sparse_head_enabled(),
                 quantized_weight=quantized_base.weight if quantized_base is not None else None,
-                fp8_bwd_mode=quantized_base.mode if quantized_base is not None else None,
             )
             return _build_output(
                 output_cls, output_fields, outputs, loss=loss, logits=None, token_accuracy=token_accuracy

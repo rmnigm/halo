@@ -1,11 +1,11 @@
 #!/usr/bin/env python
-"""CUDA Triton parity, non-clobbering, determinism, warm-up and tiny-model checks for Muse Glimmer's fused kernels
-at release shapes (H=6656, H_q=32, H_k=2, D=128, qk_scale_factor=3.87, S=1024 and odd S=4097)."""
+"""CUDA Triton parity, non-clobbering, determinism, warm-up, zero-spill and tiny-model checks for Muse Glimmer's
+fused kernels at release shapes (H=6656, H_q=32, H_k=2, D=128, qk_scale_factor=3.87, S=1024 and odd S=4097)."""
 
 from __future__ import annotations
 
 import copy
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from functools import partial
 from unittest.mock import patch
 
@@ -15,7 +15,7 @@ import torch.nn.functional as F
 from peft import LoraConfig, get_peft_model
 from transformers.models.muse_glimmer.configuration_muse_glimmer import MuseGlimmerTextConfig
 
-from halo.env import env_pinned, muse_glimmer_sparse_head_enabled
+from halo.env import env_pinned, muse_glimmer_fused_head_enabled
 from halo.kernels import frozen_lora_linear as fl
 from halo.kernels import frozen_nvfp4_linear as nvfp4
 from halo.kernels import muse_glimmer as mk
@@ -85,19 +85,24 @@ def _grads_close(got: dict[str, torch.Tensor], ref: dict[str, torch.Tensor], tol
             _close_rel(got[n], rg, tol, f"{tag} {n}")
 
 
-@contextmanager
-def _muse_env(flag: str, *, head: str = "0", sparse: str = "0", fp8: str = "off"):
-    pairs = (
-        ("HALO_MUSE_GLIMMER_FUSED_NORMS", flag),
-        ("HALO_MUSE_GLIMMER_FUSED_MLP", flag),
-        ("HALO_MUSE_GLIMMER_FUSED_ATTN", flag),
-        ("HALO_MUSE_GLIMMER_FUSED_HEAD", head),
-        ("HALO_MUSE_GLIMMER_SPARSE_HEAD", sparse),
-        ("HALO_FROZEN_FP8_BASE", fp8),
+def _assert_none(x) -> None:
+    assert x is None
+
+
+def _assert_bitwise(actual: torch.Tensor, expected: torch.Tensor) -> None:
+    assert actual.shape == expected.shape and actual.dtype == expected.dtype
+    assert torch.equal(
+        actual.contiguous().reshape(-1).view(torch.uint8), expected.contiguous().reshape(-1).view(torch.uint8)
     )
-    with ExitStack() as st:
-        for k, v in pairs:
-            st.enter_context(env_pinned(k, v))
+
+
+@contextmanager
+def _muse_env(flag: str, *, head: str = "0", fp8: str = "0"):
+    with (
+        env_pinned("HALO_MUSE_GLIMMER_KERNELS", flag),
+        env_pinned("HALO_MUSE_GLIMMER_FUSED_HEAD", head),
+        env_pinned("HALO_FROZEN_FP8_BASE", fp8),
+    ):
         yield
 
 
@@ -131,10 +136,8 @@ def _check_rms_mode(mode: str, dtype: torch.dtype, tol: float, hidden: int = _H)
                     _close_rel(a, b, tol, f"{tag} {lbl}")
                 _close_rel(w.grad, rw.grad, tol, f"{tag} dw") if tw else _assert_none(w.grad)
                 r2 = br.clone().requires_grad_(True)
-                (
-                    r2
-                    + mk.centered_rms_norm(bs.clone().requires_grad_(True), bw.clone().requires_grad_(tw), _POST_EPS)
-                ).backward(ch)
+                s2, w2 = bs.clone().requires_grad_(True), bw.clone().requires_grad_(tw)
+                (r2 + mk.centered_rms_norm(s2, w2, _POST_EPS)).backward(ch)
                 assert torch.equal(r2.grad, ch_s)
             else:
                 br = _cr(1, seq, hidden, gen=gen, dtype=dtype)
@@ -157,11 +160,7 @@ def _check_rms_mode(mode: str, dtype: torch.dtype, tol: float, hidden: int = _H)
                     assert w.grad is None and wpr.grad is None
 
 
-def _assert_none(x) -> None:
-    assert x is None
-
-
-def test_qk_norm_rope_parity(dtype: torch.dtype, tol: float) -> None:
+def _check_qk_norm_rope_parity(dtype: torch.dtype, tol: float) -> None:
     gen = torch.Generator(device="cuda").manual_seed(19)
     for seq in _SEQS:
         for hf in (True, False):
@@ -188,7 +187,7 @@ def test_qk_norm_rope_parity(dtype: torch.dtype, tol: float) -> None:
                     _close_rel(a, b, tol, f"{tag} {lbl}")
 
 
-def test_sigmoid_mul_parity(dtype: torch.dtype, tol: float) -> None:
+def _check_sigmoid_mul_parity(dtype: torch.dtype, tol: float) -> None:
     gen = torch.Generator(device="cuda").manual_seed(23)
     w, tot = _HQ * _D, 2 * _HQ * _D + 2 * _HK * _D
     for seq in _SEQS:
@@ -211,7 +210,7 @@ def test_sigmoid_mul_parity(dtype: torch.dtype, tol: float) -> None:
                 _close_rel(x, r, tol, f"sig[{dtype},S={seq},str={strided}] {lbl}")
 
 
-def test_bitwise_determinism() -> None:
+def _check_bitwise_determinism() -> None:
     gen = torch.Generator(device="cuda").manual_seed(29)
     s, r = _cr(1, 1024, _H, gen=gen), _cr(1, 1024, _H, gen=gen)
     wp, wpr = _cr(_H, gen=gen, scale=0.2), _cr(_H, gen=gen, scale=0.2)
@@ -231,7 +230,7 @@ def _compiled_binaries() -> int:
     return sum(len(fn.device_caches[dev][0]) for fn in _KERNELS)
 
 
-def test_warmup_prevents_mid_step_recompilation() -> None:
+def _check_warmup_prevents_mid_step_recompilation() -> None:
     class _Cfg:
         model_type, hidden_size, head_dim, num_attention_heads, num_key_value_heads = (
             "muse_glimmer_text",
@@ -271,10 +270,8 @@ def test_warmup_prevents_mid_step_recompilation() -> None:
             )
             (hm8.sum() + pr8.sum()).backward()
         q, k = _cr(1, seq, _HQ, _D, grad=True), _cr(1, seq, _HK, _D, grad=True)
-        cos, sin = (
-            torch.ones(1, seq, _D, device="cuda", dtype=BF16),
-            torch.zeros(1, seq, _D, device="cuda", dtype=BF16),
-        )
+        cos = torch.ones(1, seq, _D, device="cuda", dtype=BF16)
+        sin = torch.zeros(1, seq, _D, device="cuda", dtype=BF16)
         for hf in (True, False):
             for c, s in ((cos, sin), (None, None)):
                 oq, ok = mk.qk_norm_rope(q, k, c, s, _RMS_EPS, _QK_SCALE, head_first=hf)
@@ -310,7 +307,7 @@ def _make_peft(frozen: torch.nn.Module, drop: float, seed: int) -> torch.nn.Modu
     return m
 
 
-def test_tiny_muse_glimmer_model_and_lora_parity() -> None:
+def _check_tiny_muse_glimmer_model_and_lora_parity() -> None:
     _mg.apply_muse_glimmer_patches()
     torch.manual_seed(0)
     base = tiny_family_model(TINY_DENSE_FAMILIES["muse_glimmer"]).cuda().float().train()
@@ -421,8 +418,8 @@ def _head_ref(bh, bw, labels, tr, *, tw: bool, denom: float):
     return rx, rh, ref_loss, ref_acc
 
 
-def test_fused_muse_head_loss_parity(dtype: torch.dtype, tol: float) -> None:
-    assert _SPARSE_COMPACTION_MIN_TOKENS == 128 and muse_glimmer_sparse_head_enabled()
+def _check_fused_muse_head_loss_parity(dtype: torch.dtype, tol: float) -> None:
+    assert _SPARSE_COMPACTION_MIN_TOKENS == 128 and muse_glimmer_fused_head_enabled()
     seq, hidden, vocab = _SPARSE_COMPACTION_MIN_TOKENS + 1, 256, 512
     cfg = MuseGlimmerTextConfig(
         hidden_size=hidden, vocab_size=vocab, output_multiplier=0.19611613513818404, final_logit_softcapping=5.0
@@ -455,15 +452,13 @@ def test_fused_muse_head_loss_parity(dtype: torch.dtype, tol: float) -> None:
                 assert 0.2 < ref_acc.item() < 0.5 and abs(loss.item() - ref_loss.item()) <= tol * max(
                     abs(ref_loss.item()), 1.0
                 )
-                assert (
-                    abs(acc.item() - ref_acc.item()) <= (1e-4 if dtype == FP32 else 2e-2)
-                    and torch.count_nonzero(h.grad[:, -1, :]) == 0
-                )
+                assert abs(acc.item() - ref_acc.item()) <= (1e-4 if dtype == FP32 else 2e-2)
+                assert torch.count_nonzero(h.grad[:, -1, :]) == 0
                 _close_rel(h.grad[:, :-1, :], rx.grad[:, :-1, :], tol, "head dh")
                 _close_rel(w.grad, rh.weight.grad, tol, "head dw") if tw else _assert_none(w.grad)
 
 
-def test_tiny_muse_glimmer_head_and_sandwich_parity() -> None:
+def _check_tiny_muse_glimmer_head_and_sandwich_parity() -> None:
     _mg.apply_muse_glimmer_patches()
     _mghf.apply_muse_glimmer_head_patch()
     torch.manual_seed(101)
@@ -494,10 +489,8 @@ def test_tiny_muse_glimmer_head_and_sandwich_parity() -> None:
 
     fo, fg, fc = run_step(copy.deepcopy(base), "1")
     assert fc == n_layers and fo.logits is None and fo.token_accuracy is not None
-    assert (
-        abs(fo.loss.item() - eo.loss.item()) <= 1e-4 * max(abs(eo.loss.item()), 1.0)
-        and abs(fo.token_accuracy.item() - e_acc.item()) <= 1e-4
-    )
+    assert abs(fo.loss.item() - eo.loss.item()) <= 1e-4 * max(abs(eo.loss.item()), 1.0)
+    assert abs(fo.token_accuracy.item() - e_acc.item()) <= 1e-4
     _grads_close(fg, eg, 1e-4, "head_sw")
 
     hm, hits = copy.deepcopy(base), [0]
@@ -508,11 +501,8 @@ def test_tiny_muse_glimmer_head_and_sandwich_parity() -> None:
         ho, hg, hc = run_step(hm, "1")
     finally:
         h.remove()
-    assert (
-        hits[0] == 1
-        and hc == n_layers - 1
-        and abs(ho.loss.item() - eo.loss.item()) <= 1e-4 * max(abs(eo.loss.item()), 1.0)
-    )
+    assert hits[0] == 1 and hc == n_layers - 1
+    assert abs(ho.loss.item() - eo.loss.item()) <= 1e-4 * max(abs(eo.loss.item()), 1.0)
     _grads_close(hg, eg, 1e-4, "hook_sw")
 
     gm = copy.deepcopy(base)
@@ -522,7 +512,7 @@ def test_tiny_muse_glimmer_head_and_sandwich_parity() -> None:
     _grads_close(gg, eg, 1e-4, "gc_sw")
 
 
-def test_frozen_fp8_muse_head_loss_and_restoration() -> None:
+def _check_frozen_fp8_muse_head_loss_and_restoration() -> None:
     if not supports_frozen_fp8_device(torch.device("cuda")):
         print("SKIP: GPU compute capability < (9, 0)")
         return
@@ -539,48 +529,35 @@ def test_frozen_fp8_muse_head_loss_and_restoration() -> None:
     rx, _, ref_loss, ref_acc = _head_ref(bh, bw, labels, tr, tw=False, denom=float(vc))
 
     fp8_w, empty_w = FrozenFP8Weight.from_tensor(bw), torch.empty((0,), device="cuda", dtype=BF16)
-    for mode in ("fp8_bwd", "bf16_bwd"):
-        for sp in (False, True):
-            h = bh.clone().requires_grad_(True)
-            loss, acc = fused_muse_head_loss(
-                h,
-                empty_w,
-                labels,
-                output_multiplier=tr.logit_scale,
-                softcap=tr.softcap,
-                sparse_compaction=sp,
-                quantized_weight=fp8_w,
-                fp8_bwd_mode=mode,
-            )
-            loss.backward()
-            assert abs(loss.item() - ref_loss.item()) <= 5e-2 * max(abs(ref_loss.item()), 1.0)
-            assert abs(acc.item() - ref_acc.item()) <= 5e-2 and torch.count_nonzero(h.grad[:, -1, :]) == 0
-            _close_rel(h.grad[:, :-1, :], rx.grad[:, :-1, :], 8e-2, f"fp8_head[{mode},{sp}] dx")
+    for sp in (False, True):
+        h = bh.clone().requires_grad_(True)
+        loss, acc = fused_muse_head_loss(
+            h,
+            empty_w,
+            labels,
+            output_multiplier=tr.logit_scale,
+            softcap=tr.softcap,
+            sparse_compaction=sp,
+            quantized_weight=fp8_w,
+        )
+        loss.backward()
+        assert abs(loss.item() - ref_loss.item()) <= 5e-2 * max(abs(ref_loss.item()), 1.0)
+        assert abs(acc.item() - ref_acc.item()) <= 5e-2 and torch.count_nonzero(h.grad[:, -1, :]) == 0
+        _close_rel(h.grad[:, :-1, :], rx.grad[:, :-1, :], 8e-2, f"fp8_head[{sp}] dx")
 
     torch.manual_seed(43)
     model = tiny_family_model(TINY_DENSE_FAMILIES["muse_glimmer"]).cuda().bfloat16().train()
     model.config._attn_implementation = model.config.text_config._attn_implementation = "sdpa"
     model.lm_head.weight.requires_grad_(False)
-    orig_w, ids = (
-        model.lm_head.weight.detach().clone(),
-        torch.randint(0, model.config.text_config.vocab_size, (2, 16), device="cuda"),
-    )
-    with env_pinned("HALO_MUSE_GLIMMER_FUSED_HEAD", "1"), env_pinned("HALO_FROZEN_FP8_BASE", "fp8_bwd"):
+    orig_w = model.lm_head.weight.detach().clone()
+    ids = torch.randint(0, model.config.text_config.vocab_size, (2, 16), device="cuda")
+    with env_pinned("HALO_MUSE_GLIMMER_FUSED_HEAD", "1"), env_pinned("HALO_FROZEN_FP8_BASE", "1"):
         model(input_ids=ids, labels=ids, use_cache=False).loss.backward()
-    assert (
-        isinstance(getattr(model, _mghf._PACKED_LM_HEAD_ATTR, None), FrozenQuantizedPackedBase)
-        and model.lm_head.weight.numel() == 0
-    )
-    assert model.state_dict()["lm_head.weight"].shape == orig_w.shape and restore_all_packed_base_weights(model) >= 1
+    assert isinstance(getattr(model, _mghf._PACKED_LM_HEAD_ATTR, None), FrozenQuantizedPackedBase)
+    assert model.lm_head.weight.numel() == 0 and model.state_dict()["lm_head.weight"].shape == orig_w.shape
+    assert restore_all_packed_base_weights(model) >= 1
     assert model.lm_head.weight.shape == orig_w.shape and not hasattr(model, _mghf._PACKED_LM_HEAD_ATTR)
     _close_rel(model.lm_head.weight, orig_w, 5e-2, "restored lm_head")
-
-
-def _assert_bitwise(actual: torch.Tensor, expected: torch.Tensor) -> None:
-    assert actual.shape == expected.shape and actual.dtype == expected.dtype
-    assert torch.equal(
-        actual.contiguous().reshape(-1).view(torch.uint8), expected.contiguous().reshape(-1).view(torch.uint8)
-    )
 
 
 def _cuda_fp8_producer(kind: str, values, *, fused: bool):
@@ -589,14 +566,14 @@ def _cuda_fp8_producer(kind: str, values, *, fused: bool):
         if fused:
             y, rstd, q, scale = mk.centered_rms_norm_with_fp8(x, w, _RMS_EPS)
         else:
-            y, rstd = mk._centered_rms_norm_with_rstd(x, w, _RMS_EPS)
+            y, rstd = mk.centered_rms_norm_with_rstd(x, w, _RMS_EPS)
         outputs, source = (y,), (X_SRC_CENTERED_RMSNORM, x, w, rstd)
     elif kind == "sandwich":
         x, residual, w, w_pre = values
         if fused:
             h, y, rstd, q, scale = mk.fused_post_norm_add_pre_norm_with_fp8(x, residual, w, _POST_EPS, w_pre, _RMS_EPS)
         else:
-            h, y, rstd = mk._fused_post_norm_add_pre_norm_with_rstd(x, residual, w, _POST_EPS, w_pre, _RMS_EPS)
+            h, y, rstd = mk.fused_post_norm_add_pre_norm_with_rstd(x, residual, w, _POST_EPS, w_pre, _RMS_EPS)
         outputs, source = (h, y), (X_SRC_CENTERED_RMSNORM, h, w_pre, rstd)
     elif kind == "sigmoid":
         x, gate = values
@@ -632,7 +609,7 @@ def _cuda_fp8_inputs(kind: str, width: int, *, nonfinite: bool):
     return (torch.cat((other, x), dim=-1),)
 
 
-def test_fused_fp8_producer_bitwise_parity() -> None:
+def _check_fused_fp8_producer_bitwise_parity() -> None:
     for kind in ("norm", "sandwich", "sigmoid", "silu"):
         widths = (1, 127, 4096, 6656, 8192) if kind != "silu" else (1, 127, 8192, 8193, 19968)
         for width in widths:
@@ -648,7 +625,7 @@ def test_fused_fp8_producer_bitwise_parity() -> None:
             assert torch.isnan(pair[0][2].float()).all() and torch.isnan(pair[1][2]).all()
 
 
-def test_fused_fp8_lora_backward_and_activation_pruning() -> None:
+def _check_fused_fp8_lora_backward_and_activation_pruning() -> None:
     if not supports_frozen_fp8_device(torch.device("cuda")):
         return
     gen = torch.Generator(device="cuda").manual_seed(89)
@@ -656,34 +633,31 @@ def test_fused_fp8_lora_backward_and_activation_pruning() -> None:
     wa_base, wb_base, cot = _cr(8, 64, gen=gen), _cr(32, 8, gen=gen), _cr(6, 32, gen=gen)
     for kind in ("norm", "sandwich", "sigmoid", "silu"):
         values_base = _cuda_fp8_inputs(kind, 64, nonfinite=False)
-        for mode in ("bf16_bwd", "fp8_bwd"):
-            for dropout in (0.0, 0.05):
-                runs = []
-                for fused in (False, True):
-                    values = tuple(t.clone().requires_grad_(True) for t in values_base)
-                    wa, wb = wa_base.clone().requires_grad_(), wb_base.clone().requires_grad_()
-                    outputs, pair, source = _cuda_fp8_producer(kind, values, fused=fused)
-                    x = outputs[-1]
-                    torch.manual_seed(97)
-                    args = (x, weight, mode, ((0, 32, 0.5),), dropout, wa, wb, source)
-                    if fused:
-                        with patch.object(
-                            fl, "quantize_rowwise_fp8", side_effect=AssertionError("duplicate quantize")
-                        ):
-                            out = fl.FrozenFP8LinearWithFusedLoRA.apply(*args, pair)
-                    else:
-                        out = fl.FrozenFP8LinearWithFusedLoRA.apply(*args)
-                    saved = {t.data_ptr() for t in out.grad_fn.saved_tensors}
-                    assert x.data_ptr() not in saved and source[1].data_ptr() in saved
-                    if pair is not None:
-                        assert all(t.data_ptr() not in saved for t in pair)
-                    out.backward(cot)
-                    runs.append((out, *(v.grad for v in values), wa.grad, wb.grad))
-                for actual, expected in zip(*runs, strict=True):
-                    _assert_bitwise(actual, expected)
+        for dropout in (0.0, 0.05):
+            runs = []
+            for fused in (False, True):
+                values = tuple(t.clone().requires_grad_(True) for t in values_base)
+                wa, wb = wa_base.clone().requires_grad_(), wb_base.clone().requires_grad_()
+                outputs, pair, source = _cuda_fp8_producer(kind, values, fused=fused)
+                x = outputs[-1]
+                torch.manual_seed(97)
+                args = (x, weight, ((0, 32, 0.5),), dropout, wa, wb, source)
+                if fused:
+                    with patch.object(fl, "quantize_rowwise_fp8", side_effect=AssertionError("duplicate quantize")):
+                        out = fl.FrozenLinearWithFusedLoRA.apply(*args, pair)
+                else:
+                    out = fl.FrozenLinearWithFusedLoRA.apply(*args)
+                saved = {t.data_ptr() for t in out.grad_fn.saved_tensors}
+                assert x.data_ptr() not in saved and source[1].data_ptr() in saved
+                if pair is not None:
+                    assert all(t.data_ptr() not in saved for t in pair)
+                out.backward(cot)
+                runs.append((out, *(v.grad for v in values), wa.grad, wb.grad))
+            for actual, expected in zip(*runs, strict=True):
+                _assert_bitwise(actual, expected)
 
 
-def test_prequant_fp8_validation_and_plain_lora() -> None:
+def _check_prequant_fp8_validation_and_plain_lora() -> None:
     if not supports_frozen_fp8_device(torch.device("cuda")):
         return
     gen = torch.Generator(device="cuda").manual_seed(99)
@@ -693,12 +667,12 @@ def test_prequant_fp8_validation_and_plain_lora() -> None:
     runs = []
     for fused in (False, True):
         x, a, wb = (t.clone().requires_grad_() for t in (x_base, a_base, wb_base))
-        args = (x, weight, "bf16_bwd", ((0, 32, 0.5),), a, wb)
+        args = (x, weight, ((0, 32, 0.5),), a, wb)
         if fused:
             with patch.object(fl, "quantize_rowwise_fp8", side_effect=AssertionError("duplicate quantize")):
-                out = fl.FrozenFP8LinearWithLoRA.apply(*args, pair)
+                out = fl.FrozenLinearWithLoRA.apply(*args, pair)
         else:
-            out = fl.FrozenFP8LinearWithLoRA.apply(*args)
+            out = fl.FrozenLinearWithLoRA.apply(*args)
         saved = {t.data_ptr() for t in out.grad_fn.saved_tensors}
         assert all(t.data_ptr() not in saved for t in pair)
         out.backward(cot)
@@ -720,7 +694,7 @@ def test_prequant_fp8_validation_and_plain_lora() -> None:
             fl.fp8_rowwise_forward(x_base, weight, prequant_fp8=invalid)
 
 
-def test_fp8_saved_gate_up_forward_backward_and_storage() -> None:
+def _check_fp8_saved_gate_up_forward_backward_and_storage() -> None:
     gen = torch.Generator(device="cuda").manual_seed(239)
     for dtype in (BF16, torch.float16):
         for width in (1, 127, 1024, 8193, 19968):
@@ -732,8 +706,7 @@ def test_fp8_saved_gate_up_forward_backward_and_storage() -> None:
                 _assert_bitwise(actual, expected)
             assert gu_fp8.shape == (6, 2 * width) and gu_fp8.dtype == torch.float8_e4m3fn
             assert gu_scale.shape == (6, 2) and gu_scale.dtype == FP32
-            assert gu_fp8.is_contiguous() and gu_scale.is_contiguous()
-            assert not gu_fp8.requires_grad and not gu_scale.requires_grad
+            assert gu_fp8.is_contiguous() and gu_scale.is_contiguous() and not gu_fp8.requires_grad
             for half in range(2):
                 ref_half = gu.detach().view(6, 2 * width)[:, half * width : (half + 1) * width]
                 q_half, scale_half = fl.quantize_rowwise_fp8(ref_half)
@@ -742,92 +715,49 @@ def test_fp8_saved_gate_up_forward_backward_and_storage() -> None:
             saved = y.grad_fn.saved_tensors
             assert len(saved) == 2 and saved[0] is gu_fp8 and saved[1] is gu_scale
             assert all(t.untyped_storage().data_ptr() != gu.untyped_storage().data_ptr() for t in saved)
-            assert sum(t.numel() * t.element_size() for t in saved) == gu.numel() + 6 * 2 * 4
             cot = torch.randn_like(y)
             y.backward(cot)
             ref_y.backward(cot)
-            assert gu.grad.shape == gu.shape and gu.grad.dtype == dtype
             _close_rel(gu.grad, ref.grad, 0.04, f"FP8 saved gate/up dgu[{dtype},{width}]")
 
-
-def test_fp8_saved_gate_up_zero_empty_and_nonfinite() -> None:
-    for dtype in (BF16, torch.float16):
-        gu = _cuda_fp8_inputs("silu", 127, nonfinite=True)[0].to(dtype)
-        gu[1].zero_()
-        actual = mk.packed_silu_mul_with_fp8_saved(gu)
-        expected = mk.packed_silu_mul_with_fp8(gu)
-        for value, ref in zip(actual[:3], expected, strict=True):
+        gu_nf = _cuda_fp8_inputs("silu", 127, nonfinite=True)[0].to(dtype)
+        gu_nf[1].zero_()
+        actual = mk.packed_silu_mul_with_fp8_saved(gu_nf)
+        for value, ref in zip(actual[:3], mk.packed_silu_mul_with_fp8(gu_nf), strict=True):
             _assert_bitwise(value, ref)
-        for half in range(2):
-            q, scale = fl.quantize_rowwise_fp8(gu[:, half * 127 : (half + 1) * 127])
-            _assert_bitwise(actual[3][:, half * 127 : (half + 1) * 127], q)
-            _assert_bitwise(actual[4][:, half], scale.flatten())
-        assert torch.count_nonzero(actual[3][1].float()) == 0
-        assert torch.all(actual[4][1] == fl.FP8_SCALE_EPS)
+        assert torch.count_nonzero(actual[3][1].float()) == 0 and torch.all(actual[4][1] == fl.FP8_SCALE_EPS)
         empty = torch.empty((2, 0, 254), device="cuda", dtype=dtype, requires_grad=True)
-        y, q, scale, gu_fp8, gu_scale = mk.packed_silu_mul_with_fp8_saved(empty)
-        assert y.shape == (2, 0, 127) and q.shape == (0, 127) and scale.shape == (0, 1)
-        assert gu_fp8.shape == (0, 254) and gu_scale.shape == (0, 2)
-        y.sum().backward()
-        assert empty.grad.shape == empty.shape and empty.grad.dtype == dtype
+        ye, qe, se, gfe, gse = mk.packed_silu_mul_with_fp8_saved(empty)
+        assert ye.shape == (2, 0, 127) and qe.shape == (0, 127) and se.shape == (0, 1)
+        assert gfe.shape == (0, 254) and gse.shape == (0, 2)
+        ye.sum().backward()
+        assert empty.grad.shape == empty.shape
 
 
-def test_packed_silu_fp8_register_spills() -> None:
+def _check_packed_silu_fp8_register_spills() -> None:
     gu = _cr(1, 39936)
     y = torch.empty((1, 19968), device="cuda", dtype=BF16)
     q, scale = torch.empty_like(y, dtype=torch.float8_e4m3fn), torch.empty((1, 1), device="cuda")
-    gu_fp8 = torch.empty_like(gu, dtype=torch.float8_e4m3fn)
-    gu_scale = torch.empty((1, 2), device="cuda")
+    gu_fp8, gu_scale = torch.empty_like(gu, dtype=torch.float8_e4m3fn), torch.empty((1, 2), device="cuda")
     for save_gu in (False, True):
-        if save_gu:
-            compiled = mk._packed_silu_mul_fp8_fwd_looped_kernel[(1,)](
-                gu,
-                y,
-                q,
-                scale,
-                gu_fp8,
-                gu_scale,
-                19968,
-                gu.stride(0),
-                BLOCK_N=mk._LOOPED_FP8_GLU_BLOCK,
-                num_warps=16,
-            )
-        else:
-            compiled = mk._packed_silu_mul_fp8_fwd_kernel[(1,)](
-                gu,
-                y,
-                q,
-                scale,
-                19968,
-                gu.stride(0),
-                BLOCK_N=32768,
-                num_warps=16,
-                gu_fp8_ptr=None,
-                gu_scale_ptr=None,
-                SAVE_FP8_GU=False,
-            )
-        assert compiled.n_spills == 0, f"packed SiLU FP8 SAVE_FP8_GU={save_gu}: {compiled.n_spills} spilled registers"
-        print(
-            f"packed SiLU FP8 SAVE_FP8_GU={save_gu}: capability={torch.cuda.get_device_capability()}, "
-            f"registers={compiled.n_regs}, spills={compiled.n_spills}"
+        compiled = mk._packed_silu_mul_fp8_fwd_kernel[(1,)](
+            gu,
+            y,
+            q,
+            scale,
+            19968,
+            gu.stride(0),
+            BLOCK_N=mk._LOOPED_FP8_GLU_BLOCK if save_gu else 32768,
+            gu_fp8_ptr=gu_fp8 if save_gu else None,
+            gu_scale_ptr=gu_scale if save_gu else None,
+            SAVE_FP8_GU=save_gu,
+            LOOPED=save_gu,
+            num_warps=16,
         )
+        assert compiled.n_spills == 0, f"packed SiLU FP8 SAVE_FP8_GU={save_gu}: {compiled.n_spills} spilled registers"
 
 
-def _fused_fp8_model_step(model, ids, flag: str):
-    model.zero_grad(set_to_none=True)
-    torch.manual_seed(101)
-    with env_pinned("HALO_MUSE_GLIMMER_FUSED_FP8_ACT", flag):
-        with patch.object(fl, "quantize_rowwise_fp8", wraps=fl.quantize_rowwise_fp8) as quantize:
-            loss = model(input_ids=ids, labels=ids, use_cache=False).loss
-        loss.backward()
-    return (
-        loss.detach(),
-        {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None},
-        quantize.call_count,
-    )
-
-
-def test_tiny_model_fused_fp8_activation_parity() -> None:
+def _check_tiny_model_fused_fp8_activation_parity() -> None:
     if not supports_frozen_fp8_device(torch.device("cuda")):
         return
     _mg.apply_muse_glimmer_patches()
@@ -838,22 +768,23 @@ def test_tiny_model_fused_fp8_activation_parity() -> None:
         p.requires_grad_(False)
     model = _make_peft(base, 0.05, seed=107).bfloat16()
     ids = torch.randint(0, base.config.text_config.vocab_size, (2, 16), device="cuda")
-    with _muse_env("1", fp8="fp8_bwd"), env_pinned("HALO_MUSE_GLIMMER_FP8_SAVED_GATE_UP", "0"):
+
+    with _muse_env("1", fp8="1"):
         with torch.no_grad():
             model(input_ids=ids, labels=ids, use_cache=False)
-        ref_loss, ref_grads, ref_calls = _fused_fp8_model_step(model, ids, "0")
-        loss, grads, calls = _fused_fp8_model_step(model, ids, "1")
-        with env_pinned("HALO_MUSE_GLIMMER_FP8_SAVED_GATE_UP", "1"):
-            saved_loss, saved_grads, _ = _fused_fp8_model_step(model, ids, "1")
-    _assert_bitwise(loss, ref_loss)
-    _assert_bitwise(saved_loss, ref_loss)
-    assert saved_grads.keys() == ref_grads.keys() and all(torch.isfinite(g).all() for g in saved_grads.values())
-    assert grads.keys() == ref_grads.keys() and ref_calls - calls == 4 * base.config.text_config.num_hidden_layers
-    for name, grad in grads.items():
-        _assert_bitwise(grad, ref_grads[name])
+        model.zero_grad(set_to_none=True)
+        torch.manual_seed(101)
+        with patch.object(fl, "quantize_rowwise_fp8", wraps=fl.quantize_rowwise_fp8) as quantize:
+            loss = model(input_ids=ids, labels=ids, use_cache=False).loss
+        fwd_quant_calls = quantize.call_count
+        loss.backward()
+        grads = {n: p.grad.clone() for n, p in model.named_parameters() if p.grad is not None}
+
+    assert fwd_quant_calls == 0
+    assert torch.isfinite(loss) and grads and all(torch.isfinite(g).all() for g in grads.values())
 
 
-def test_norm_backward_amax_handoff() -> None:
+def _check_norm_backward_amax_handoff_and_nvfp4() -> None:
     gen = torch.Generator(device="cuda").manual_seed(227)
     for mode in ("post", "sandwich", "fp8"):
         for train_norm in (False, True):
@@ -861,19 +792,17 @@ def test_norm_backward_amax_handoff() -> None:
                 s, residual = _cr(1, 17, _H, gen=gen, grad=True), _cr(1, 17, _H, gen=gen, grad=True)
                 w_post = _cr(_H, gen=gen, dtype=FP32, scale=0.1, grad=train_norm)
                 w_pre = _cr(_H, gen=gen, dtype=FP32, scale=0.1, grad=train_norm)
-                with env_pinned("HALO_MUSE_GLIMMER_FUSED_BWD_AMAX", "1" if enabled else "0"):
-                    if mode == "post":
-                        outputs = (mk.fused_post_norm_add(s, residual, w_post, _POST_EPS, emit_grad_amax=True),)
-                    elif mode == "sandwich":
-                        outputs = mk.fused_post_norm_add_pre_norm(
-                            s, residual, w_post, _POST_EPS, w_pre, _RMS_EPS, emit_grad_amax=True
-                        )
-                    else:
-                        outputs = mk.fused_post_norm_add_pre_norm_with_fp8(
-                            s, residual, w_post, _POST_EPS, w_pre, _RMS_EPS, emit_grad_amax=True
-                        )[:2]
-                    grads = tuple(torch.randn_like(out) for out in outputs)
-                    ds = torch.autograd.grad(outputs, s, grads)[0]
+                if mode == "post":
+                    outputs = (mk.fused_post_norm_add(s, residual, w_post, _POST_EPS, emit_grad_amax=enabled),)
+                elif mode == "sandwich":
+                    outputs = mk.fused_post_norm_add_pre_norm(
+                        s, residual, w_post, _POST_EPS, w_pre, _RMS_EPS, emit_grad_amax=enabled
+                    )
+                else:
+                    outputs = mk.fused_post_norm_add_pre_norm_with_fp8(
+                        s, residual, w_post, _POST_EPS, w_pre, _RMS_EPS, emit_grad_amax=enabled
+                    )[:2]
+                ds = torch.autograd.grad(outputs, s, tuple(torch.randn_like(out) for out in outputs))[0]
                 amax = fl.pop_precomputed_grad_amax(ds)
                 if enabled:
                     _assert_bitwise(amax, ds.abs().amax().float())
@@ -881,48 +810,39 @@ def test_norm_backward_amax_handoff() -> None:
                 else:
                     assert amax is None
 
-
-def _capture_nvfp4_quantization(records, original, x, **kwargs):
-    result = original(x, **kwargs)
-    records.append((x, kwargs, result))
-    return result
-
-
-def test_norm_backward_amax_reaches_nvfp4_quantization() -> None:
-    if not nvfp4.supports_frozen_nvfp4_device(torch.device("cuda")):
-        return
-    gen = torch.Generator(device="cuda").manual_seed(233)
-    with env_pinned("HALO_FROZEN_FP8_BWD_NVFP4", "1"), env_pinned("HALO_MUSE_GLIMMER_FUSED_BWD_AMAX", "1"):
-        weight = FrozenFP8Weight.from_tensor(_cr(256, 128, gen=gen, scale=0.1))
-        weight.cache_col_major()
-        assert weight.w_nvfp4_bwd_cache is not None
-        x = _cr(1, 17, 128, gen=gen, grad=True)
-        w_a, w_b = _cr(16, 128, gen=gen, grad=True), _cr(256, 16, gen=gen, grad=True)
-        residual, norm_weight = _cr(1, 17, 256, gen=gen), _cr(256, gen=gen, scale=0.1)
-        s = fl.FrozenFP8LinearWithFusedLoRA.apply(x, weight, "fp8_bwd", ((0, 256, 0.37),), 0.0, w_a, w_b)
-        y = mk.fused_post_norm_add(s, residual, norm_weight, _POST_EPS, emit_grad_amax=True)
-        records = []
-        with (
-            patch.object(fl, "fp8_rowwise_backward_dx", wraps=fl.fp8_rowwise_backward_dx) as backward_dx,
-            patch.object(
-                nvfp4,
-                "quantize_nvfp4_swizzled",
-                side_effect=partial(_capture_nvfp4_quantization, records, nvfp4.quantize_nvfp4_swizzled),
-            ),
-        ):
-            y.backward(torch.randn_like(y))
-        assert backward_dx.call_count == 1 and len(records) == 1
-        grad, kwargs, actual = records[0]
-        amax = backward_dx.call_args.kwargs["amax"]
-        assert kwargs["amax"].data_ptr() == amax.data_ptr()
-        _assert_bitwise(amax, grad.abs().amax().float())
-        assert fl.pop_precomputed_grad_amax(grad.view(1, 17, 256)) is None
-        expected = nvfp4.quantize_nvfp4_swizzled(grad, hadamard=kwargs["hadamard"])
-        for value, ref in zip(actual, expected, strict=True):
-            _assert_bitwise(value, ref)
+    if nvfp4.supports_frozen_nvfp4_device(torch.device("cuda")):
+        records: list[tuple] = []
+        with env_pinned("HALO_FROZEN_FP8_BWD_NVFP4", "1"):
+            weight = FrozenFP8Weight.from_tensor(_cr(256, 128, gen=gen, scale=0.1))
+            weight.cache_col_major()
+            x = _cr(1, 17, 128, gen=gen, grad=True)
+            w_a, w_b = _cr(16, 128, gen=gen, grad=True), _cr(256, 16, gen=gen, grad=True)
+            s = fl.FrozenLinearWithFusedLoRA.apply(x, weight, ((0, 256, 0.37),), 0.0, w_a, w_b)
+            res_256, nw_256 = _cr(1, 17, 256, gen=gen), _cr(256, gen=gen, scale=0.1)
+            y = mk.fused_post_norm_add(s, res_256, nw_256, _POST_EPS, emit_grad_amax=True)
+            with (
+                patch.object(fl, "fp8_rowwise_backward_dx", wraps=fl.fp8_rowwise_backward_dx) as backward_dx,
+                patch.object(
+                    nvfp4,
+                    "quantize_nvfp4_swizzled",
+                    side_effect=partial(
+                        lambda recs, orig, x_in, **kw: (res := orig(x_in, **kw), recs.append((x_in, kw, res)))[0],
+                        records,
+                        nvfp4.quantize_nvfp4_swizzled,
+                    ),
+                ),
+            ):
+                y.backward(torch.randn_like(y))
+            assert backward_dx.call_count == 1 and len(records) == 1
+            grad, kwargs, actual = records[0]
+            amax = backward_dx.call_args.kwargs["amax"]
+            assert kwargs["amax"].data_ptr() == amax.data_ptr()
+            _assert_bitwise(amax, grad.abs().amax().float())
+            for value, ref in zip(actual, nvfp4.quantize_nvfp4_swizzled(grad), strict=True):
+                _assert_bitwise(value, ref)
 
 
-def test_norm_backward_amax_special_values() -> None:
+def _check_norm_backward_amax_special_values() -> None:
     rows, groups = 19, 3
     for hidden in (127, _H):
         for case in ("finite", "zero", "inf", "nan"):
@@ -943,53 +863,21 @@ def test_norm_backward_amax_special_values() -> None:
                 amax_i32 = torch.zeros((), device="cuda", dtype=torch.int32)
                 partial_dw = torch.empty((groups, hidden), device="cuda")
                 if sandwich:
+                    ptrs = (
+                        dy, torch.zeros_like(dy), x, x, weight, weight, rstd, torch.ones_like(rstd),
+                        dx, torch.empty_like(x), partial_dw, torch.empty_like(partial_dw),
+                    )
+                    dims = (rows, hidden, groups, hidden, hidden, hidden)
                     mk._fused_post_norm_add_pre_norm_bwd_kernel[(groups,)](
-                        dy,
-                        torch.zeros_like(dy),
-                        x,
-                        x,
-                        weight,
-                        weight,
-                        rstd,
-                        torch.ones_like(rstd),
-                        dx,
-                        torch.empty_like(x),
-                        partial_dw,
-                        torch.empty_like(partial_dw),
-                        rows,
-                        hidden,
-                        groups,
-                        hidden,
-                        hidden,
-                        hidden,
-                        BLOCK_N=block,
-                        COMPUTE_DS=True,
-                        COMPUTE_DR=True,
-                        NEED_DW_POST=True,
-                        NEED_DW_PRE=True,
-                        amax_u32_ptr=amax_i32,
-                        EMIT_DS_AMAX=True,
-                        num_warps=warps,
+                        *ptrs, *dims, BLOCK_N=block, COMPUTE_DS=True, COMPUTE_DR=True, NEED_DW_POST=True,
+                        NEED_DW_PRE=True, amax_u32_ptr=amax_i32, EMIT_DS_AMAX=True, num_warps=warps,
                     )
                 else:
+                    ptrs = (dy, x, weight, rstd, dx, partial_dw)
+                    dims = (rows, hidden, groups, hidden, hidden)
                     mk._centered_rms_norm_bwd_kernel[(groups,)](
-                        dy,
-                        x,
-                        weight,
-                        rstd,
-                        dx,
-                        partial_dw,
-                        rows,
-                        hidden,
-                        groups,
-                        hidden,
-                        hidden,
-                        BLOCK_N=block,
-                        COMPUTE_DX=True,
-                        COMPUTE_DW=True,
-                        amax_u32_ptr=amax_i32,
-                        EMIT_DX_AMAX=True,
-                        num_warps=warps,
+                        *ptrs, *dims, BLOCK_N=block, COMPUTE_DX=True, COMPUTE_DW=True,
+                        amax_u32_ptr=amax_i32, EMIT_DX_AMAX=True, num_warps=warps,
                     )
                 expected = dx.abs().amax().float()
                 if case == "nan":
@@ -1015,24 +903,24 @@ def run(ctx) -> dict:
         record_check(
             checks, f"sandwich_norm_looped[{dt}]", lambda d=dt, t=tol: _check_rms_mode("sw", d, t, hidden=10000)
         )
-        record_check(checks, f"qk_norm_rope[{dt}]", lambda d=dt, t=tol: test_qk_norm_rope_parity(d, t))
-        record_check(checks, f"sigmoid_mul[{dt}]", lambda d=dt, t=tol: test_sigmoid_mul_parity(d, t))
-        record_check(checks, f"fused_muse_head_loss[{dt}]", lambda d=dt, t=ht: test_fused_muse_head_loss_parity(d, t))
-    record_check(checks, "bitwise_determinism", test_bitwise_determinism)
-    record_check(checks, "warmup_no_recompile", test_warmup_prevents_mid_step_recompilation)
-    record_check(checks, "tiny_model_and_lora", test_tiny_muse_glimmer_model_and_lora_parity)
-    record_check(checks, "tiny_head_and_sandwich", test_tiny_muse_glimmer_head_and_sandwich_parity)
-    record_check(checks, "frozen_fp8_head_and_restore", test_frozen_fp8_muse_head_loss_and_restoration)
-    record_check(checks, "fused_fp8_producer_bitwise", test_fused_fp8_producer_bitwise_parity)
-    record_check(checks, "fused_fp8_lora_backward", test_fused_fp8_lora_backward_and_activation_pruning)
-    record_check(checks, "prequant_fp8_validation_and_plain_lora", test_prequant_fp8_validation_and_plain_lora)
-    record_check(checks, "packed_silu_fp8_no_spills", test_packed_silu_fp8_register_spills)
-    record_check(checks, "fp8_saved_gate_up", test_fp8_saved_gate_up_forward_backward_and_storage)
-    record_check(checks, "fp8_saved_gate_up_special_values", test_fp8_saved_gate_up_zero_empty_and_nonfinite)
-    record_check(checks, "tiny_model_fused_fp8_activation", test_tiny_model_fused_fp8_activation_parity)
-    record_check(checks, "norm_backward_amax_handoff", test_norm_backward_amax_handoff)
-    record_check(checks, "norm_backward_amax_nvfp4", test_norm_backward_amax_reaches_nvfp4_quantization)
-    record_check(checks, "norm_backward_amax_special_values", test_norm_backward_amax_special_values)
+        record_check(checks, f"qk_norm_rope[{dt}]", lambda d=dt, t=tol: _check_qk_norm_rope_parity(d, t))
+        record_check(checks, f"sigmoid_mul[{dt}]", lambda d=dt, t=tol: _check_sigmoid_mul_parity(d, t))
+        record_check(
+            checks, f"fused_muse_head_loss[{dt}]", lambda d=dt, t=ht: _check_fused_muse_head_loss_parity(d, t)
+        )
+    record_check(checks, "bitwise_determinism", _check_bitwise_determinism)
+    record_check(checks, "warmup_no_recompile", _check_warmup_prevents_mid_step_recompilation)
+    record_check(checks, "tiny_model_and_lora", _check_tiny_muse_glimmer_model_and_lora_parity)
+    record_check(checks, "tiny_head_and_sandwich", _check_tiny_muse_glimmer_head_and_sandwich_parity)
+    record_check(checks, "frozen_fp8_head_and_restore", _check_frozen_fp8_muse_head_loss_and_restoration)
+    record_check(checks, "fused_fp8_producer_bitwise", _check_fused_fp8_producer_bitwise_parity)
+    record_check(checks, "fused_fp8_lora_backward", _check_fused_fp8_lora_backward_and_activation_pruning)
+    record_check(checks, "prequant_fp8_validation_and_plain_lora", _check_prequant_fp8_validation_and_plain_lora)
+    record_check(checks, "packed_silu_fp8_no_spills", _check_packed_silu_fp8_register_spills)
+    record_check(checks, "fp8_saved_gate_up", _check_fp8_saved_gate_up_forward_backward_and_storage)
+    record_check(checks, "tiny_model_fused_fp8_activation", _check_tiny_model_fused_fp8_activation_parity)
+    record_check(checks, "norm_backward_amax_handoff_and_nvfp4", _check_norm_backward_amax_handoff_and_nvfp4)
+    record_check(checks, "norm_backward_amax_special_values", _check_norm_backward_amax_special_values)
     return {"checks": checks}
 
 

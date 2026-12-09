@@ -1,10 +1,8 @@
-"""Frozen Blackwell NVFP4 linears with independently quantized forward and backward weights."""
+"""Blackwell SM100+ NVFP4 backward quantization and two-level ``F.scaled_mm`` primitives for frozen FP8 linears."""
 
 from __future__ import annotations
 
 import functools
-from collections.abc import Sequence
-from dataclasses import dataclass
 
 import torch
 import torch.nn as nn
@@ -12,30 +10,20 @@ import torch.nn.functional as F
 import triton
 import triton.language as tl
 
-from halo.env import (
-    frozen_fp8_base_mode,
-    frozen_fp8_bwd_nvfp4_enabled,
-    frozen_nvfp4_base_mode,
-    frozen_nvfp4_hadamard_enabled,
-)
+from halo.env import frozen_fp8_base_enabled, frozen_fp8_bwd_nvfp4_enabled
 from halo.kernels.lowp.fake_quant_triton import mul_rn
 
 NVFP4_DIM_ALIGNMENT = 128
 NVFP4_GLOBAL_SCALE_FLOOR = torch.finfo(torch.float32).tiny
 _E2M1_LEVELS = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
 _E2M1_MIDPOINTS = (0.25, 0.75, 1.25, 1.75, 2.5, 3.5, 5.0)
-_GLOBAL_SCALE_FLOOR = NVFP4_GLOBAL_SCALE_FLOOR
 _GLOBAL_SCALE_DIVISOR = 2688.0
-# Normalized WHT-16 (H_16 / 4) can amplify L_inf by at most 4x, so reserving 2 exponent bits avoids saturation.
-_HADAMARD_GLOBAL_SCALE_DIVISOR = 672.0
-# Row-wise FP8 E4M3 weights satisfy |w_fp8 * w_scale| <= 448 * amax(w_scale), so divisor / 448 is exact (6.0 / 1.5).
+# Row-wise FP8 E4M3 weights satisfy |w_fp8 * w_scale| <= 448 * amax(w_scale), so divisor / 448 is exact (6.0).
 _FP8_E4M3_MAX = 448.0
 _QUANT_BLOCKS = 128
 # Single-pass FP8 -> NVFP4 backward tile: BN=64 matches one 4-block SWIZZLE_32_4_4 k-tile; BK=32 matches 128 blocks.
 _BWD_FP8_BK = 32
 _BWD_FP8_BN = 64
-# Divisible by 64 so block_offset = n0 // 16 aligns on 4-block swizzle tiles while bounding transient memory.
-_BWD_FP8_CHUNK_ROWS = 1024
 
 
 @functools.cache
@@ -95,28 +83,27 @@ def nvfp4_max_nan(a, b):
 
 
 @triton.jit
-def _wht2(vals):
-    a, b = tl.split(vals)
-    return tl.join(a + b, a - b)
-
-
-@triton.jit
-def _wht4(vals, ROWS: tl.constexpr):
-    a, b = tl.split(vals.reshape(ROWS, 2, 2))
-    return tl.join(_wht2(a + b), _wht2(a - b)).reshape(ROWS, 4)
-
-
-@triton.jit
-def _wht8(vals, ROWS: tl.constexpr):
-    a, b = tl.split(vals.reshape(ROWS, 4, 2))
-    return tl.join(_wht4(a + b, ROWS), _wht4(a - b, ROWS)).reshape(ROWS, 8)
-
-
-@triton.jit
-def _wht16(vals, ROWS: tl.constexpr):
-    a, b = tl.split(vals.reshape(ROWS, 8, 2))
-    inv4 = tl.full((ROWS, 16), 0.25, tl.float32)
-    return mul_rn(tl.join(_wht8(a + b, ROWS), _wht8(a - b, ROWS)).reshape(ROWS, 16), inv4)
+def nvfp4_quantize_blocks(vals_f32, global_scale, valid_block, N_BLOCKS: tl.constexpr):
+    """Quantize ``[N_BLOCKS, 16]`` fp32 blocks to packed ``[N_BLOCKS, 8]`` E2M1x2 uint8 bytes, E4M3 scales, and block
+    amax."""
+    block_amax = tl.reduce(tl.abs(vals_f32), 1, nvfp4_max_nan)
+    scale_f32 = tl.minimum(
+        nvfp4_div_rn(nvfp4_div_rn(block_amax, 6.0), global_scale), 448.0, propagate_nan=tl.PropagateNan.ALL
+    )
+    scale = tl.where(valid_block, scale_f32, 0.0).to(tl.float8e4nv)
+    divisor = mul_rn(scale.to(tl.float32), global_scale)
+    normalized = nvfp4_div_rn(vals_f32, tl.where(divisor == 0, 1.0, divisor)[:, None])
+    normalized = tl.where((divisor == 0)[:, None], 0.0, normalized)
+    even, odd = tl.split(normalized.reshape(N_BLOCKS, 8, 2))
+    packed = tl.inline_asm_elementwise(
+        "{ .reg .b8 packed; cvt.rn.satfinite.e2m1x2.f32 packed, $2, $1; cvt.u32.u8 $0, packed; }",
+        constraints="=r,f,f",
+        args=[even, odd],
+        dtype=tl.uint32,
+        is_pure=True,
+        pack=1,
+    ).to(tl.uint8)
+    return packed, scale, block_amax
 
 
 @triton.jit
@@ -125,7 +112,7 @@ def _global_scale_kernel(amax_ptr, out_ptr, FLOOR: tl.constexpr, DIVISOR: tl.con
     tl.store(out_ptr, scale)
 
 
-@triton.jit(do_not_specialize=["m", "k", "sx0", "sx1", "sq", "k_tiles", "row_offset", "block_offset"])
+@triton.jit(do_not_specialize=["m", "k", "sx0", "sx1", "sq", "k_tiles"])
 def _quantize_nvfp4_kernel(
     x_ptr,
     global_ptr,
@@ -137,10 +124,7 @@ def _quantize_nvfp4_kernel(
     sx1,
     sq,
     k_tiles,
-    row_offset,
-    block_offset,
     BLOCKS: tl.constexpr,
-    USE_HADAMARD: tl.constexpr = False,
 ):
     idx = tl.arange(0, BLOCKS)
     row = tl.program_id(0).to(tl.int64) * (BLOCKS // 4) + idx // 4
@@ -148,29 +132,9 @@ def _quantize_nvfp4_kernel(
     valid = (row < m) & (block < k // 16)
     cols = block[:, None] * 16 + tl.arange(0, 16)[None, :]
     vals = tl.load(x_ptr + row[:, None] * sx0 + cols * sx1, valid[:, None], other=0).to(tl.float32)
-    if USE_HADAMARD:
-        vals = _wht16(vals, BLOCKS)
-    amax = tl.reduce(tl.abs(vals), 1, nvfp4_max_nan)
-    global_scale = tl.load(global_ptr)
-    scale_f32 = tl.minimum(
-        nvfp4_div_rn(nvfp4_div_rn(amax, 6.0), global_scale), 448.0, propagate_nan=tl.PropagateNan.ALL
-    )
-    scale = tl.where(valid, scale_f32, 0.0).to(tl.float8e4nv)
-    divisor = mul_rn(scale.to(tl.float32), global_scale)
-    normalized = nvfp4_div_rn(vals, tl.where(divisor == 0, 1.0, divisor)[:, None])
-    normalized = tl.where((divisor == 0)[:, None], 0.0, normalized)
-    even, odd = tl.split(normalized.reshape(BLOCKS, 8, 2))
-    packed = tl.inline_asm_elementwise(
-        "{ .reg .b8 packed; cvt.rn.satfinite.e2m1x2.f32 packed, $2, $1; cvt.u32.u8 $0, packed; }",
-        constraints="=r,f,f",
-        args=[even, odd],
-        dtype=tl.uint32,
-        is_pure=True,
-        pack=1,
-    ).to(tl.uint8)
+    packed, scale, _ = nvfp4_quantize_blocks(vals, tl.load(global_ptr), valid, BLOCKS)
     tl.store(q_ptr + row[:, None] * sq + block[:, None] * 8 + tl.arange(0, 8)[None, :], packed, valid[:, None])
-    offset = nvfp4_scale_offset(row + row_offset, block + block_offset, k_tiles)
-    tl.store(scale_ptr + offset, scale, row < tl.cdiv(m, 128) * 128)
+    tl.store(scale_ptr + nvfp4_scale_offset(row, block, k_tiles), scale, row < tl.cdiv(m, 128) * 128)
 
 
 @triton.jit(do_not_specialize=["n", "k", "sw0", "sq", "k_tiles"])
@@ -187,7 +151,6 @@ def _quantize_bwd_from_fp8_kernel(
     k_tiles,
     BK: tl.constexpr,
     BN: tl.constexpr,
-    USE_HADAMARD: tl.constexpr = False,
 ):
     pid_k = tl.program_id(0).to(tl.int64)
     pid_n = tl.program_id(1).to(tl.int64)
@@ -206,34 +169,13 @@ def _quantize_bwd_from_fp8_kernel(
     vals = mul_rn(tl.trans(w_tile.to(tl.float32)), w_scale[None, :])
 
     blocks_per_tile: tl.constexpr = BN // 16
-    vals = vals.reshape(BK * blocks_per_tile, 16)
-    if USE_HADAMARD:
-        vals = _wht16(vals, BK * blocks_per_tile)
-
-    amax = tl.reduce(tl.abs(vals), 1, nvfp4_max_nan)
-    global_scale = tl.load(global_ptr)
-    scale_f32 = tl.minimum(
-        nvfp4_div_rn(nvfp4_div_rn(amax, 6.0), global_scale), 448.0, propagate_nan=tl.PropagateNan.ALL
-    )
-
     block_idx = tl.arange(0, BK * blocks_per_tile)
     row = pid_k * BK + block_idx // blocks_per_tile
     block = pid_n * blocks_per_tile + block_idx % blocks_per_tile
     valid_block = (row < k) & (block < n // 16)
-    scale = tl.where(valid_block, scale_f32, 0.0).to(tl.float8e4nv)
-
-    divisor = mul_rn(scale.to(tl.float32), global_scale)
-    normalized = nvfp4_div_rn(vals, tl.where(divisor == 0, 1.0, divisor)[:, None])
-    normalized = tl.where((divisor == 0)[:, None], 0.0, normalized)
-    even, odd = tl.split(normalized.reshape(BK * blocks_per_tile, 8, 2))
-    packed = tl.inline_asm_elementwise(
-        "{ .reg .b8 packed; cvt.rn.satfinite.e2m1x2.f32 packed, $2, $1; cvt.u32.u8 $0, packed; }",
-        constraints="=r,f,f",
-        args=[even, odd],
-        dtype=tl.uint32,
-        is_pure=True,
-        pack=1,
-    ).to(tl.uint8)
+    packed, scale, _ = nvfp4_quantize_blocks(
+        vals.reshape(BK * blocks_per_tile, 16), tl.load(global_ptr), valid_block, BK * blocks_per_tile
+    )
 
     q_cols = pid_n * (BN // 2) + tl.arange(0, BN // 2)
     tl.store(
@@ -241,63 +183,35 @@ def _quantize_bwd_from_fp8_kernel(
         packed.reshape(BK, BN // 2),
         mask=mask_k[:, None] & (q_cols[None, :] < n // 2),
     )
-    offset = nvfp4_scale_offset(row, block, k_tiles)
-    tl.store(scale_ptr + offset, scale, row < tl.cdiv(k, 128) * 128)
+    tl.store(scale_ptr + nvfp4_scale_offset(row, block, k_tiles), scale, row < tl.cdiv(k, 128) * 128)
 
 
-def _wht2_eager(x: torch.Tensor) -> torch.Tensor:
-    a, b = x.unbind(-1)
-    return torch.stack((a + b, a - b), dim=-1)
-
-
-def _wht4_eager(x: torch.Tensor) -> torch.Tensor:
-    a, b = x.reshape(*x.shape[:-1], 2, 2).unbind(-1)
-    return torch.stack((_wht2_eager(a + b), _wht2_eager(a - b)), dim=-1).reshape_as(x)
-
-
-def _wht8_eager(x: torch.Tensor) -> torch.Tensor:
-    a, b = x.reshape(*x.shape[:-1], 4, 2).unbind(-1)
-    return torch.stack((_wht4_eager(a + b), _wht4_eager(a - b)), dim=-1).reshape_as(x)
-
-
-def _wht16_eager(x: torch.Tensor) -> torch.Tensor:
-    """Apply symmetric orthogonal 16-point Walsh-Hadamard transform (H_16 / 4) along the last dimension."""
-    a, b = x.reshape(*x.shape[:-1], 8, 2).unbind(-1)
-    return torch.stack((_wht8_eager(a + b), _wht8_eager(a - b)), dim=-1).reshape_as(x) * 0.25
-
-
-def nvfp4_global_scale(amax: torch.Tensor, *, hadamard: bool = False) -> torch.Tensor:
+def nvfp4_global_scale(amax: torch.Tensor) -> torch.Tensor:
     """Derive a 0-d FP32 NVFP4 global scale from a tensor ``amax`` without host sync."""
-    divisor = _HADAMARD_GLOBAL_SCALE_DIVISOR if hadamard else _GLOBAL_SCALE_DIVISOR
     if amax.is_cuda:
         scale = torch.empty_like(amax)
-        _global_scale_kernel[(1,)](amax, scale, FLOOR=_GLOBAL_SCALE_FLOOR, DIVISOR=divisor, num_warps=1)
+        _global_scale_kernel[(1,)](
+            amax, scale, FLOOR=NVFP4_GLOBAL_SCALE_FLOOR, DIVISOR=_GLOBAL_SCALE_DIVISOR, num_warps=1
+        )
         return scale
-    return (amax / divisor).clamp_min(_GLOBAL_SCALE_FLOOR)
+    return (amax / _GLOBAL_SCALE_DIVISOR).clamp_min(NVFP4_GLOBAL_SCALE_FLOOR)
 
 
-def nvfp4_bwd_global_scale_from_fp8_scale(w_scale: torch.Tensor, *, hadamard: bool = False) -> torch.Tensor:
+def nvfp4_bwd_global_scale_from_fp8_scale(w_scale: torch.Tensor) -> torch.Tensor:
     """Derive an exact NVFP4 backward ``global_scale`` directly from row-wise FP8 ``w_scale`` with zero extra pass."""
     amax_scale = (
         w_scale.detach().abs().amax().float() if w_scale.numel() else w_scale.new_zeros((), dtype=torch.float32)
     )
-    divisor = (_HADAMARD_GLOBAL_SCALE_DIVISOR if hadamard else _GLOBAL_SCALE_DIVISOR) / _FP8_E4M3_MAX
+    divisor = _GLOBAL_SCALE_DIVISOR / _FP8_E4M3_MAX
     if amax_scale.is_cuda:
         scale = torch.empty_like(amax_scale)
-        _global_scale_kernel[(1,)](amax_scale, scale, FLOOR=_GLOBAL_SCALE_FLOOR, DIVISOR=divisor, num_warps=1)
+        _global_scale_kernel[(1,)](amax_scale, scale, FLOOR=NVFP4_GLOBAL_SCALE_FLOOR, DIVISOR=divisor, num_warps=1)
         return scale
-    return (amax_scale / divisor).clamp_min(_GLOBAL_SCALE_FLOOR)
+    return (amax_scale / divisor).clamp_min(NVFP4_GLOBAL_SCALE_FLOOR)
 
 
-_global_scale = nvfp4_global_scale
-
-
-def _quantize_eager(
-    x: torch.Tensor, global_scale: torch.Tensor, *, hadamard: bool = False
-) -> tuple[torch.Tensor, torch.Tensor]:
+def _quantize_eager(x: torch.Tensor, global_scale: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     blocks = x.float().reshape(x.shape[0], x.shape[1] // 16, 16)
-    if hadamard:
-        blocks = _wht16_eager(blocks)
     scale = (blocks.abs().amax(-1) / 6.0 / global_scale).clamp_max(448).to(torch.float8_e4m3fn)
     divisor = scale.float() * global_scale
     vals = blocks / divisor.masked_fill(divisor == 0, 1).unsqueeze(-1)
@@ -310,50 +224,14 @@ def _quantize_eager(
     return codes[:, 0::2] | (codes[:, 1::2] << 4), scale
 
 
-def _quantize_into(
-    x: torch.Tensor,
-    q: torch.Tensor,
-    scales: torch.Tensor,
-    global_scale: torch.Tensor,
-    *,
-    rows: int,
-    cols: int,
-    row_offset: int = 0,
-    block_offset: int = 0,
-    hadamard: bool = False,
-) -> None:
-    m, k = x.shape
-    if m == 0:
-        return
-    if x.is_cuda:
-        if not supports_frozen_nvfp4_device(x.device):
-            raise ValueError("NVFP4 quantization requires CUDA SM100+ and PyTorch with float4_e2m1fn_x2/scaled_mm.")
-        grid = (triton.cdiv(m, 128) * 128 // (_QUANT_BLOCKS // 4), triton.cdiv(k // 16, 4))
-        _quantize_nvfp4_kernel[grid](
-            x,
-            global_scale,
-            q,
-            scales,
-            m,
-            k,
-            *x.stride(),
-            q.stride(0),
-            triton.cdiv(cols // 16, 4),
-            row_offset,
-            block_offset,
-            BLOCKS=_QUANT_BLOCKS,
-            USE_HADAMARD=hadamard,
-            num_warps=4,
-            enable_fp_fusion=False,
-        )
-    else:
-        codes, logical_scales = _quantize_eager(x, global_scale, hadamard=hadamard)
-        q.copy_(codes)
-        mt, kt = triton.cdiv(rows, 128), triton.cdiv(cols // 16, 4)
-        scales.view(mt, kt, 32, 4, 4)[
-            row_offset // 128 : triton.cdiv(row_offset + m, 128),
-            block_offset // 4 : triton.cdiv(block_offset + k // 16, 4),
-        ] = swizzle_nvfp4_scales(logical_scales).view(triton.cdiv(m, 128), triton.cdiv(k // 16, 4), 32, 4, 4)
+def _dequantize_eager(q: torch.Tensor, scales: torch.Tensor, global_scale: torch.Tensor) -> torch.Tensor:
+    rows, cols = q.shape[0], q.shape[1] * 2
+    raw = q.view(torch.uint8)
+    codes = torch.stack((raw & 15, raw >> 4), -1).reshape(rows, cols)
+    levels = torch.tensor(_E2M1_LEVELS, device=q.device)
+    vals = levels[(codes & 7).long()] * torch.where(codes & 8 != 0, -1.0, 1.0)
+    logical = unswizzle_nvfp4_scales(scales, rows, cols // 16).float()
+    return (vals.reshape(rows, cols // 16, 16) * logical.unsqueeze(-1) * global_scale).reshape(rows, cols)
 
 
 def _allocate_quantized(rows: int, cols: int, device: torch.device) -> tuple[torch.Tensor, torch.Tensor]:
@@ -372,19 +250,43 @@ def nvfp4_abs_amax(x_2d: torch.Tensor) -> torch.Tensor:
 
 
 def quantize_nvfp4_swizzled(
-    x_2d: torch.Tensor, *, hadamard: bool = False, amax: torch.Tensor | None = None
+    x_2d: torch.Tensor, *, amax: torch.Tensor | None = None
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Quantize ``[M, K]``, K divisible by 16, optionally reusing its unrotated float32 scalar absolute maximum."""
+    """Quantize ``[M, K]``, K divisible by 16, optionally reusing its float32 scalar absolute maximum."""
     if x_2d.ndim != 2 or x_2d.shape[1] == 0 or x_2d.shape[1] % 16:
         raise ValueError("NVFP4 quantization requires a 2D matrix with positive K divisible by 16.")
     if x_2d.dtype not in (torch.bfloat16, torch.float16, torch.float32):
         raise ValueError("NVFP4 quantization requires bfloat16, float16 or float32 input.")
     if amax is not None and (amax.dtype != torch.float32 or amax.ndim != 0 or amax.device != x_2d.device):
         raise ValueError("NVFP4 amax must be a float32 scalar on the input device.")
-    q, scales = _allocate_quantized(*x_2d.shape, x_2d.device)
+    m, k = x_2d.shape
+    q, scales = _allocate_quantized(m, k, x_2d.device)
     amax_f32 = nvfp4_abs_amax(x_2d) if amax is None else amax.detach()
-    global_scale = _global_scale(amax_f32, hadamard=hadamard)
-    _quantize_into(x_2d, q, scales, global_scale, rows=x_2d.shape[0], cols=x_2d.shape[1], hadamard=hadamard)
+    global_scale = nvfp4_global_scale(amax_f32)
+    if m > 0:
+        if x_2d.is_cuda:
+            if not supports_frozen_nvfp4_device(x_2d.device):
+                raise ValueError("NVFP4 quantization requires CUDA SM100+ and PyTorch with float4_e2m1fn_x2/scaled_mm.")
+            k_tiles = triton.cdiv(k // 16, 4)
+            grid = (triton.cdiv(m, 128) * 128 // (_QUANT_BLOCKS // 4), k_tiles)
+            _quantize_nvfp4_kernel[grid](
+                x_2d,
+                global_scale,
+                q,
+                scales,
+                m,
+                k,
+                *x_2d.stride(),
+                q.stride(0),
+                k_tiles,
+                BLOCKS=_QUANT_BLOCKS,
+                num_warps=4,
+                enable_fp_fusion=False,
+            )
+        else:
+            codes, logical_scales = _quantize_eager(x_2d, global_scale)
+            q.copy_(codes)
+            scales.copy_(swizzle_nvfp4_scales(logical_scales))
     return q.view(torch.float4_e2m1fn_x2), scales, global_scale
 
 
@@ -394,11 +296,10 @@ def quantize_bwd_from_fp8(
     w_scale: torch.Tensor,
     *,
     out_dtype: torch.dtype = torch.bfloat16,
-    hadamard: bool = False,
     global_scale: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Quantize transposed row-wise FP8 weight ``(w_fp8 * w_scale).T`` ``[K, N]`` to NVFP4 in one CUDA pass (or
-    bounded row chunks on CPU)."""
+    """Quantize transposed row-wise FP8 weight ``(w_fp8 * w_scale).T`` ``[K, N]`` to NVFP4 in one CUDA pass (or eager
+    CPU fallback)."""
     if w_fp8.ndim != 2 or w_fp8.shape[0] == 0 or w_fp8.shape[1] == 0 or w_fp8.shape[0] % 16:
         raise ValueError("quantize_bwd_from_fp8 requires a 2D weight with positive N divisible by 16 and K > 0.")
     n, k = w_fp8.shape
@@ -413,11 +314,11 @@ def quantize_bwd_from_fp8(
     ):
         raise ValueError("quantize_bwd_from_fp8 requires global_scale to be a 0-d float32 tensor on w_fp8's device.")
     s_1d = w_scale_1d.to(device=w_2d.device, dtype=torch.float32).contiguous()
-    qb, sb = _allocate_quantized(k, n, w_2d.device)
+    gs = nvfp4_bwd_global_scale_from_fp8_scale(s_1d) if global_scale is None else global_scale
     if w_2d.is_cuda:
         if not supports_frozen_nvfp4_device(w_2d.device):
             raise ValueError("NVFP4 quantization requires CUDA SM100+ and PyTorch with float4_e2m1fn_x2/scaled_mm.")
-        gs = nvfp4_bwd_global_scale_from_fp8_scale(s_1d, hadamard=hadamard) if global_scale is None else global_scale
+        qb, sb = _allocate_quantized(k, n, w_2d.device)
         k_tiles = triton.cdiv(n // 16, 4)
         grid = (triton.cdiv(k, 128) * (128 // _BWD_FP8_BK), k_tiles)
         _quantize_bwd_from_fp8_kernel[grid](
@@ -433,129 +334,13 @@ def quantize_bwd_from_fp8(
             k_tiles,
             BK=_BWD_FP8_BK,
             BN=_BWD_FP8_BN,
-            USE_HADAMARD=hadamard,
             num_warps=4,
             enable_fp_fusion=False,
         )
         return qb.view(torch.float4_e2m1fn_x2), sb, gs
-    s_col = s_1d.unsqueeze(1)
-    if global_scale is not None:
-        for n0 in range(0, n, _BWD_FP8_CHUNK_ROWS):
-            n1 = min(n0 + _BWD_FP8_CHUNK_ROWS, n)
-            deq = w_2d[n0:n1].float() * s_col[n0:n1]
-            _quantize_into(
-                deq.t(),
-                qb[:, n0 // 2 : n1 // 2],
-                sb,
-                global_scale,
-                rows=k,
-                cols=n,
-                block_offset=n0 // 16,
-                hadamard=hadamard,
-            )
-        return qb.view(torch.float4_e2m1fn_x2), sb, global_scale
-    if n <= _BWD_FP8_CHUNK_ROWS:
-        deq = (w_2d.float() * s_col).to(out_dtype)
-        gs = _global_scale(deq.abs().amax().float(), hadamard=hadamard)
-        _quantize_into(deq.t(), qb, sb, gs, rows=k, cols=n, hadamard=hadamard)
-        return qb.view(torch.float4_e2m1fn_x2), sb, gs
-    amax_chunks = [
-        (w_2d[n0 : min(n0 + _BWD_FP8_CHUNK_ROWS, n)].float() * s_col[n0 : min(n0 + _BWD_FP8_CHUNK_ROWS, n)])
-        .to(out_dtype)
-        .abs()
-        .amax()
-        .float()
-        for n0 in range(0, n, _BWD_FP8_CHUNK_ROWS)
-    ]
-    gs = _global_scale(torch.stack(amax_chunks).amax(), hadamard=hadamard)
-    for n0 in range(0, n, _BWD_FP8_CHUNK_ROWS):
-        n1 = min(n0 + _BWD_FP8_CHUNK_ROWS, n)
-        deq = (w_2d[n0:n1].float() * s_col[n0:n1]).to(out_dtype)
-        _quantize_into(
-            deq.t(),
-            qb[:, n0 // 2 : n1 // 2],
-            sb,
-            gs,
-            rows=k,
-            cols=n,
-            block_offset=n0 // 16,
-            hadamard=hadamard,
-        )
-    return qb.view(torch.float4_e2m1fn_x2), sb, gs
-
-
-@triton.jit(do_not_specialize=["rows", "cols", "start"])
-def _dequantize_nvfp4_kernel(
-    q_ptr, s_ptr, g_ptr, out_ptr, rows, cols, start, BLOCK: tl.constexpr, USE_HADAMARD: tl.constexpr = False
-):
-    idx = tl.program_id(0).to(tl.int64) * BLOCK + tl.arange(0, BLOCK)
-    row, col = idx // cols + start, idx % cols
-    valid = idx < rows * cols
-    byte = tl.load(q_ptr + row * (cols // 2) + col // 2, valid, other=0).to(tl.int32)
-    code = (byte >> (4 * (col % 2))) & 15
-    mag = code & 7
-    # E2M1 has a subnormal 0.5; the other codes use a one-bit mantissa and bias one.
-    value = tl.where(mag < 2, mag * 0.5, (1.0 + (mag & 1) * 0.5) * tl.exp2((mag >> 1) - 1.0))
-    value = mul_rn(value, tl.where((code & 8) != 0, -1.0, 1.0))
-    scale = tl.load(s_ptr + nvfp4_scale_offset(row, col // 16, tl.cdiv(cols // 16, 4)), valid, other=0.0).to(
-        tl.float32
-    )
-    out = mul_rn(mul_rn(value, scale), tl.load(g_ptr))
-    if USE_HADAMARD:
-        out = _wht16(out.reshape(BLOCK // 16, 16), BLOCK // 16).reshape(BLOCK)
-    tl.store(out_ptr + idx, out, valid)
-
-
-def _dequantize_rows(
-    q: torch.Tensor,
-    scales: torch.Tensor,
-    global_scale: torch.Tensor,
-    start: int,
-    rows: int,
-    out_dtype: torch.dtype,
-    *,
-    hadamard: bool = False,
-) -> torch.Tensor:
-    cols = q.shape[1] * 2
-    out = torch.empty((rows, cols), device=q.device, dtype=out_dtype)
-    if not out.numel():
-        return out
-    if q.is_cuda:
-        _dequantize_nvfp4_kernel[(triton.cdiv(out.numel(), 1024),)](
-            q.view(torch.uint8),
-            scales,
-            global_scale,
-            out,
-            rows,
-            cols,
-            start,
-            BLOCK=1024,
-            USE_HADAMARD=hadamard,
-            num_warps=4,
-            enable_fp_fusion=False,
-        )
-        return out
-    raw = q.view(torch.uint8)[start : start + rows]
-    codes = torch.stack((raw & 15, raw >> 4), -1).reshape(rows, cols)
-    levels = torch.tensor(_E2M1_LEVELS, device=q.device)
-    vals = levels[(codes & 7).long()] * torch.where(codes & 8 != 0, -1.0, 1.0)
-    logical = unswizzle_nvfp4_scales(scales, q.shape[0], cols // 16)[start : start + rows].float()
-    blocks = vals.reshape(rows, cols // 16, 16) * logical.unsqueeze(-1) * global_scale
-    if hadamard:
-        blocks = _wht16_eager(blocks)
-    return blocks.reshape(rows, cols).to(out_dtype)
-
-
-def dequantize_nvfp4(
-    q: torch.Tensor,
-    scales: torch.Tensor,
-    global_scale: torch.Tensor,
-    *,
-    out_dtype: torch.dtype = torch.float32,
-    hadamard: bool = False,
-) -> torch.Tensor:
-    """Decode the stored FP4 codes and both scales into the requested floating dtype."""
-    return _dequantize_rows(q, scales, global_scale, 0, q.shape[0], out_dtype, hadamard=hadamard)
+    deq_t = (w_2d.float() * s_1d.unsqueeze(1)).to(out_dtype).t()
+    codes, logical_scales = _quantize_eager(deq_t, gs)
+    return codes.view(torch.float4_e2m1fn_x2), swizzle_nvfp4_scales(logical_scales), gs
 
 
 def nvfp4_mm_prequant(
@@ -571,9 +356,8 @@ def nvfp4_mm_prequant(
     if q_a.shape[0] == 0:
         return torch.empty((0, w_bwd.shape[0]), device=q_a.device, dtype=out_dtype)
     if not q_a.is_cuda:
-        # Q^T Q = I so multiplying the rotated FP4 payloads directly matches the Blackwell Tensor Core path.
         return (
-            dequantize_nvfp4(q_a, scale_a, global_scale_a) @ dequantize_nvfp4(w_bwd, scale_bwd, global_scale_bwd).t()
+            _dequantize_eager(q_a, scale_a, global_scale_a) @ _dequantize_eager(w_bwd, scale_bwd, global_scale_bwd).t()
         ).to(out_dtype)
     out = F.scaled_mm(
         q_a,
@@ -595,175 +379,29 @@ def nvfp4_mm(
     scales: torch.Tensor,
     global_scale: torch.Tensor,
     *,
-    hadamard: bool = False,
     amax: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Dynamically quantize ``x`` to NVFP4 and compute ``x @ weight^T``."""
     if x.shape[0] == 0:
         return x.new_empty((0, weight.shape[0]))
-    q, sx, gx = quantize_nvfp4_swizzled(x, hadamard=hadamard, amax=amax)
+    q, sx, gx = quantize_nvfp4_swizzled(x, amax=amax)
     return nvfp4_mm_prequant(q, sx, gx, weight, scales, global_scale, x.dtype)
 
 
-_nvfp4_mm = nvfp4_mm
-
-
-@dataclass(frozen=True)
-class FrozenNVFP4Weight:
-    """Two frozen NVFP4 orientations; dequantization restores the stored forward base, not its unquantized source."""
-
-    w_fwd: torch.Tensor
-    scale_fwd: torch.Tensor
-    global_scale_fwd: torch.Tensor
-    w_bwd: torch.Tensor
-    scale_bwd: torch.Tensor
-    global_scale_bwd: torch.Tensor
-    orig_dtype: torch.dtype
-    hadamard: bool = False
-
-    @property
-    def out_features(self) -> int:
-        return self.w_fwd.shape[0]
-
-    @property
-    def in_features(self) -> int:
-        return self.w_fwd.shape[1] * 2
-
-    @property
-    def device(self) -> torch.device:
-        return self.w_fwd.device
-
-    @property
-    def nbytes(self) -> int:
-        tensors = (
-            self.w_fwd,
-            self.scale_fwd,
-            self.global_scale_fwd,
-            self.w_bwd,
-            self.scale_bwd,
-            self.global_scale_bwd,
-        )
-        return sum(t.numel() * t.element_size() for t in tensors)
-
-    @classmethod
-    def from_tensor(cls, weight: torch.Tensor, *, hadamard: bool | None = None) -> FrozenNVFP4Weight:
-        """Quantize both contraction axes of a frozen weight without retaining the floating source."""
-        return cls.from_slices((weight,), hadamard=hadamard)
-
-    @classmethod
-    @torch.no_grad()
-    def from_slices(cls, weights: Sequence[torch.Tensor], *, hadamard: bool | None = None) -> FrozenNVFP4Weight:
-        """Quantize aligned row slices directly into both orientations, without a floating concatenation/transpose."""
-        if not weights:
-            raise ValueError("FrozenNVFP4Weight requires at least one weight.")
-        first = weights[0]
-        if first.ndim != 2:
-            raise ValueError("FrozenNVFP4Weight requires 2D weights.")
-        k = first.shape[1]
-        if any(
-            w.ndim != 2
-            or w.shape[1] != k
-            or w.device != first.device
-            or w.dtype != first.dtype
-            or w.dtype not in (torch.bfloat16, torch.float16, torch.float32)
-            or not w.shape[0]
-            or not k
-            or w.shape[0] % NVFP4_DIM_ALIGNMENT
-            or k % NVFP4_DIM_ALIGNMENT
-            for w in weights
-        ):
-            raise ValueError(
-                "FrozenNVFP4Weight requires matching dtype/device/K and positive dimensions divisible by 128."
-            )
-        use_hadamard = frozen_nvfp4_hadamard_enabled() if hadamard is None else hadamard
-        n = sum(w.shape[0] for w in weights)
-        amax = torch.stack([w.detach().abs().amax().float() for w in weights]).amax()
-        global_scale = _global_scale(amax, hadamard=use_hadamard)
-        qf, sf = _allocate_quantized(n, k, first.device)
-        qb, sb = _allocate_quantized(k, n, first.device)
-        offset = 0
-        for weight in weights:
-            count = weight.shape[0]
-            _quantize_into(
-                weight,
-                qf[offset : offset + count],
-                sf,
-                global_scale,
-                rows=n,
-                cols=k,
-                row_offset=offset,
-                hadamard=use_hadamard,
-            )
-            _quantize_into(
-                weight.t(),
-                qb[:, offset // 2 : (offset + count) // 2],
-                sb,
-                global_scale,
-                rows=k,
-                cols=n,
-                block_offset=offset // 16,
-                hadamard=use_hadamard,
-            )
-            offset += count
-        return cls(
-            qf.view(torch.float4_e2m1fn_x2),
-            sf,
-            global_scale,
-            qb.view(torch.float4_e2m1fn_x2),
-            sb,
-            global_scale.clone(),
-            first.dtype,
-            hadamard=use_hadamard,
-        )
-
-    def dequantize(
-        self, start: int = 0, length: int | None = None, *, out_dtype: torch.dtype | None = None
-    ) -> torch.Tensor:
-        """Decode forward weight rows for state dictionaries, adapter merge and device/dtype restoration."""
-        rows = self.out_features - start if length is None else length
-        if start < 0 or rows < 0 or start + rows > self.out_features:
-            raise ValueError("FrozenNVFP4Weight.dequantize row range is outside the weight.")
-        return _dequantize_rows(
-            self.w_fwd,
-            self.scale_fwd,
-            self.global_scale_fwd,
-            start,
-            rows,
-            self.orig_dtype if out_dtype is None else out_dtype,
-            hadamard=self.hadamard,
-        )
-
-    def forward(self, x_2d: torch.Tensor) -> torch.Tensor:
-        """Apply the frozen forward orientation to dynamically quantized activations."""
-        return _nvfp4_mm(x_2d, self.w_fwd, self.scale_fwd, self.global_scale_fwd, hadamard=self.hadamard)
-
-    def backward_dx(self, grad_2d: torch.Tensor) -> torch.Tensor:
-        """Apply the independently quantized transpose without allocating a weight transpose during backward."""
-        return _nvfp4_mm(grad_2d, self.w_bwd, self.scale_bwd, self.global_scale_bwd, hadamard=self.hadamard)
-
-
 def warm_frozen_nvfp4_kernels(model: nn.Module) -> None:
-    """Warm shape-independent quantization and restoration kernels before the first training step."""
-    nvfp4_mode = frozen_nvfp4_base_mode()
-    bwd_nvfp4 = nvfp4_mode == "off" and frozen_fp8_base_mode() == "fp8_bwd" and frozen_fp8_bwd_nvfp4_enabled()
-    if nvfp4_mode == "off" and not bwd_nvfp4:
+    """Warm shape-independent NVFP4 backward quantization and GEMM kernels before the first training step."""
+    if not (frozen_fp8_base_enabled() and frozen_fp8_bwd_nvfp4_enabled()):
         return
-    hadamard = frozen_nvfp4_hadamard_enabled()
     devices = {
         (p.device, p.dtype) for p in model.parameters() if p.is_cuda and p.dtype in (torch.bfloat16, torch.float16)
     }
     for device, dtype in devices:
         if not supports_frozen_nvfp4_device(device):
-            if nvfp4_mode != "off":
-                raise ValueError("HALO_FROZEN_NVFP4_BASE requires a CUDA SM100+ device and PyTorch NVFP4 support.")
             continue
         with torch.no_grad():
             x = torch.zeros((128, 128), device=device, dtype=dtype)
-            weight = FrozenNVFP4Weight.from_tensor(x, hadamard=hadamard)
-            weight.forward(x)
-            weight.backward_dx(x)
-            weight.dequantize()
-            nvfp4_abs_amax(torch.zeros((16, 256), device=device, dtype=dtype)[:, ::2])
             w_fp8 = torch.zeros((128, 128), device=device, dtype=torch.float8_e4m3fn)
             w_scale = torch.ones((128,), device=device, dtype=torch.float32)
-            quantize_bwd_from_fp8(w_fp8, w_scale, out_dtype=dtype, hadamard=hadamard)
+            w_bwd, s_bwd, gs_bwd = quantize_bwd_from_fp8(w_fp8, w_scale, out_dtype=dtype)
+            nvfp4_mm(x, w_bwd, s_bwd, gs_bwd)
+            nvfp4_abs_amax(torch.zeros((16, 256), device=device, dtype=dtype)[:, ::2])

@@ -165,7 +165,7 @@ class SelectiveCheckpointingCallback(TrainerCallback):
         layer_types = getattr(text_config(cfg), "layer_types", None) if cfg is not None else None
         checkpointed, predicted = _resolve_selective_checkpointed_layers(world, num_layers, budget, layer_types)
 
-        fp8_candidates = list(iter_frozen_fp8_weights(model, mode="fp8_bwd"))
+        fp8_candidates = list(iter_frozen_fp8_weights(model))
         nvfp4_candidates = sorted(
             ((k, fw) for k, fw in fp8_candidates if fw.uses_nvfp4_bwd_cache),
             key=lambda item: (-item[1].w_fp8.numel(), item[0]),

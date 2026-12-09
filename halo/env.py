@@ -7,7 +7,7 @@ import os
 from collections.abc import Iterator
 from contextlib import contextmanager
 from datetime import timedelta
-from typing import Literal, TypeGuard, get_args, overload
+from typing import TypeGuard, overload
 
 logger = logging.getLogger(__name__)
 
@@ -23,11 +23,6 @@ DEFAULT_STORE_TIMEOUT_HOURS = 4
 DEFAULT_FS_PROBE_TIMEOUT_SECONDS = 60
 # Default device memory fraction selective gradient checkpointing may fill on dense runs.
 DEFAULT_SELECTIVE_GC_BUDGET_FRACTION = 0.90
-
-FrozenFP8BaseMode = Literal["off", "bf16_bwd", "fp8_bwd"]
-FROZEN_FP8_BASE_MODES: tuple[str, ...] = get_args(FrozenFP8BaseMode)
-DEFAULT_FROZEN_FP8_BASE_MODE: FrozenFP8BaseMode = "fp8_bwd"
-FrozenNVFP4BaseMode = Literal["off", "mlp", "all"]
 
 # Per name, as some flags are read on every call.
 _warned_flags: set[str] = set()
@@ -190,14 +185,15 @@ def is_accelerate_launch() -> bool:
     return env_str("ACCELERATE_MIXED_PRECISION") is not None or is_accelerate_fsdp_launch()
 
 
+def muse_glimmer_kernels_enabled() -> bool:
+    """Fused CUDA norms, MLP, attention, FP8 activation epilogues, FP8-saved gate/up, and GLU-NVFP4 backward for Muse
+    Glimmer."""
+    return env_flag("HALO_MUSE_GLIMMER_KERNELS", default=True)
+
+
 def muse_glimmer_fused_head_enabled() -> bool:
-    """Fused chunked softcapped linear cross-entropy for Muse Glimmer training forwards."""
+    """Fused chunked softcapped linear cross-entropy (with sparse token compaction on frozen heads) for Muse Glimmer."""
     return env_flag("HALO_MUSE_GLIMMER_FUSED_HEAD", default=True)
-
-
-def muse_glimmer_sparse_head_enabled() -> bool:
-    """Compact supervised tokens before Muse Glimmer's fused head GEMM on frozen heads at >= 128 positions."""
-    return env_flag("HALO_MUSE_GLIMMER_SPARSE_HEAD", default=True)
 
 
 def offload_unused_vision_enabled() -> bool:
@@ -222,79 +218,11 @@ def selective_gc_budget_fraction() -> float:
     return value
 
 
-def muse_glimmer_fused_norms_enabled() -> bool:
-    """Whether Muse Glimmer's centered and unweighted RMSNorms run on the fused CUDA kernels."""
-    return env_flag("HALO_MUSE_GLIMMER_FUSED_NORMS", True)
-
-
-def muse_glimmer_fused_mlp_enabled() -> bool:
-    """Whether Muse Glimmer's SiLU MLP combines gate and up through ``GluCombine.silu()``."""
-    return env_flag("HALO_MUSE_GLIMMER_FUSED_MLP", True)
-
-
-def muse_glimmer_fused_attn_enabled() -> bool:
-    """Whether Muse Glimmer's attention runs fused QK-norm/RoPE and sigmoid output gating on CUDA."""
-    return env_flag("HALO_MUSE_GLIMMER_FUSED_ATTN", True)
-
-
-def muse_glimmer_fused_fp8_act_enabled() -> bool:
-    """Whether Muse Glimmer producers emit row-wise FP8 inputs for frozen CUDA projections."""
-    return env_flag("HALO_MUSE_GLIMMER_FUSED_FP8_ACT", True)
-
-
-def muse_glimmer_fp8_saved_gate_up_enabled() -> bool:
-    """Whether eligible CUDA MLPs save packed gate/up in FP8 for backward."""
-    return env_flag("HALO_MUSE_GLIMMER_FP8_SAVED_GATE_UP", True)
-
-
-def muse_glimmer_fused_bwd_amax_enabled() -> bool:
-    """Whether Muse Glimmer sandwich backwards emit the projection gradient's absolute maximum."""
-    return env_flag("HALO_MUSE_GLIMMER_FUSED_BWD_AMAX", True)
-
-
-def muse_glimmer_fused_glu_nvfp4_enabled() -> bool:
-    """Whether Muse Glimmer's packed SiLU backward fuses NVFP4 gradient quantization for frozen FP8 gate/up bases."""
-    return env_flag("HALO_MUSE_GLIMMER_FUSED_GLU_NVFP4", True)
-
-
-def frozen_fp8_base_mode() -> FrozenFP8BaseMode:
-    """Row-wise FP8 E4M3 mode for frozen packed/standalone LoRA base weights (``off``, ``bf16_bwd``, ``fp8_bwd``);
-    invalid values warn once and fall back to ``fp8_bwd``."""
-    raw = env_str("HALO_FROZEN_FP8_BASE")
-    if not _is_set(raw):
-        return DEFAULT_FROZEN_FP8_BASE_MODE
-    value = raw.strip().lower()
-    if value in FROZEN_FP8_BASE_MODES:
-        return value  # type: ignore[return-value]
-    if "HALO_FROZEN_FP8_BASE" not in _warned_flags:
-        _warned_flags.add("HALO_FROZEN_FP8_BASE")
-        logger.warning(
-            f"Ignoring invalid HALO_FROZEN_FP8_BASE={raw!r} "
-            f"(expected one of {', '.join(FROZEN_FP8_BASE_MODES)}); using {DEFAULT_FROZEN_FP8_BASE_MODE!r}."
-        )
-    return DEFAULT_FROZEN_FP8_BASE_MODE
-
-
-def frozen_nvfp4_base_mode() -> FrozenNVFP4BaseMode:
-    """Return the frozen NVFP4 projection scope; reject unknown values."""
-    value = env_str("HALO_FROZEN_NVFP4_BASE", "off").strip().lower() or "off"
-    if value == "off" or value == "mlp" or value == "all":
-        return value
-    raise ValueError("HALO_FROZEN_NVFP4_BASE must be 'off', 'mlp' or 'all'.")
-
-
-def frozen_nvfp4_hadamard_enabled() -> bool:
-    """Apply 16-point Walsh-Hadamard block rotation inside NVFP4 quantization and dequantization."""
-    return env_flag("HALO_FROZEN_NVFP4_HADAMARD", default=False)
+def frozen_fp8_base_enabled() -> bool:
+    """Row-wise FP8 E4M3 quantization for frozen packed/standalone LoRA base weights on CUDA SM90+."""
+    return env_flag("HALO_FROZEN_FP8_BASE", default=True)
 
 
 def frozen_fp8_bwd_nvfp4_enabled() -> bool:
-    """Cache NVFP4 backward weights for ``FrozenFP8Weight`` (``fp8_bwd`` mode) on Blackwell SM100+; ignored on
-    unsupported devices."""
+    """Cached and streaming Blackwell SM100+ NVFP4 backward weights for ``FrozenFP8Weight``."""
     return env_flag("HALO_FROZEN_FP8_BWD_NVFP4", default=True)
-
-
-def frozen_fp8_bwd_nvfp4_streaming_enabled() -> bool:
-    """Quantize uncached ``FrozenFP8Weight`` backward weights to NVFP4 on the fly in ``fp8_bwd`` mode on Blackwell
-    SM100+ with zero extra static memory."""
-    return env_flag("HALO_FROZEN_FP8_BWD_NVFP4_STREAMING", default=True)

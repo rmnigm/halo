@@ -23,7 +23,7 @@ from halo.kernels.lora_dropout_linear import is_plain_tensor
 GLU_NVFP4_BM = 32
 GLU_NVFP4_BN = 64
 GLU_NVFP4_NUM_WARPS = 8
-GLU_NVFP4_MIN_TOKENS = 4096
+GLU_NVFP4_MIN_TOKENS = 2048
 # 2688 / 4 = 672 leaves 4x dynamic-range headroom above the EMA amax before E4M3 block scales clamp at 448.
 _EMA_GLOBAL_SCALE_DIVISOR = 672.0
 _EMA_ZERO_FALLBACK_SCALE = 1.0 / _EMA_GLOBAL_SCALE_DIVISOR
@@ -83,6 +83,32 @@ def _advance_amax_ema_kernel(
     tl.store(state_ptr, ema)
     scaled = tl.maximum(nvfp4_div_rn(ema, DIVISOR), FLOOR, propagate_nan=tl.PropagateNan.ALL)
     tl.store(state_ptr + 1, tl.where(ema == 0.0, ZERO_FALLBACK, scaled))
+
+
+def prepare_nvfp4_ema_step(fp8_weight: FrozenFP8Weight, device: torch.device) -> tuple[torch.Tensor, bool]:
+    """Return ``(state_3xfp32, emit_nvfp4)`` for an EMA-predicted NVFP4 backward quantization step."""
+    state = fp8_weight.dgu_amax_ema
+    if state is None:
+        return torch.zeros((3,), device=device, dtype=torch.float32), False
+    return state, True
+
+
+def finish_nvfp4_ema_step(fp8_weight: FrozenFP8Weight, state: torch.Tensor, *, emit_nvfp4: bool) -> torch.Tensor:
+    """Advance ``state`` after a kernel wrote ``state[2]`` via ``atomic_max``; returns ``global_scale`` or ``amax``."""
+    out = torch.empty((), device=state.device, dtype=torch.float32)
+    _advance_amax_ema_kernel[(1,)](
+        state,
+        out,
+        FLOOR=NVFP4_GLOBAL_SCALE_FLOOR,
+        ZERO_FALLBACK=_EMA_ZERO_FALLBACK_SCALE,
+        DIVISOR=_EMA_GLOBAL_SCALE_DIVISOR,
+        DECAY=_EMA_DECAY,
+        INIT=not emit_nvfp4,
+        num_warps=1,
+    )
+    if not emit_nvfp4:
+        fp8_weight.dgu_amax_ema = state
+    return out
 
 
 @triton.jit(do_not_specialize=["n_rows", "stride_gus", "k_tiles"])
@@ -210,59 +236,24 @@ def packed_silu_mul_bwd_nvfp4(
         return dgu, None, None
 
     n_tiles = width // GLU_NVFP4_BN
-    state = fp8_weight.dgu_amax_ema
-    if state is None:
-        state = torch.zeros((3,), device=gu_2d.device, dtype=torch.float32)
-        amax_out = torch.empty((), device=gu_2d.device, dtype=torch.float32)
+    state, emit_nvfp4 = prepare_nvfp4_ema_step(fp8_weight, gu_2d.device)
+    if emit_nvfp4:
+        k_tiles = triton.cdiv(packed_width // 16, 4)
+        m_swizzle_tiles = triton.cdiv(n_rows, 128)
+        dy_fp4_u8 = torch.empty((n_rows, width), device=gu_2d.device, dtype=torch.uint8)
+        dy_scale = torch.empty((m_swizzle_tiles * k_tiles * 512,), device=gu_2d.device, dtype=torch.float8_e4m3fn)
+        gs_ptr = state[1:2]
+        grid = (m_swizzle_tiles * (128 // GLU_NVFP4_BM), n_tiles)
+    else:
+        k_tiles = 0
+        dy_fp4_u8 = dy_scale = gs_ptr = None
         grid = (triton.cdiv(n_rows, GLU_NVFP4_BM), n_tiles)
-        _packed_silu_mul_bwd_nvfp4_kernel[grid](
-            gu_2d,
-            gu_scale_2d,
-            grad_2d,
-            None,
-            dgu,
-            None,
-            None,
-            state[2:].view(torch.int32),
-            n_rows,
-            width,
-            gu_2d.stride(0),
-            stride_gus,
-            grad_2d.stride(0),
-            0,
-            BM=GLU_NVFP4_BM,
-            BN=GLU_NVFP4_BN,
-            EMIT_NVFP4=False,
-            FP8_GATE_UP=is_fp8_gu,
-            num_warps=GLU_NVFP4_NUM_WARPS,
-            num_stages=2,
-            enable_fp_fusion=False,
-        )
-        _advance_amax_ema_kernel[(1,)](
-            state,
-            amax_out,
-            FLOOR=NVFP4_GLOBAL_SCALE_FLOOR,
-            ZERO_FALLBACK=_EMA_ZERO_FALLBACK_SCALE,
-            DIVISOR=_EMA_GLOBAL_SCALE_DIVISOR,
-            DECAY=_EMA_DECAY,
-            INIT=True,
-            num_warps=1,
-        )
-        fp8_weight.dgu_amax_ema = state
-        return dgu, None, amax_out
 
-    k_tiles = triton.cdiv(packed_width // 16, 4)
-    m_swizzle_tiles = triton.cdiv(n_rows, 128)
-    dy_fp4_u8 = torch.empty((n_rows, width), device=gu_2d.device, dtype=torch.uint8)
-    dy_scale = torch.empty((m_swizzle_tiles * k_tiles * 512,), device=gu_2d.device, dtype=torch.float8_e4m3fn)
-    global_scale_out = torch.empty((), device=gu_2d.device, dtype=torch.float32)
-
-    grid = (m_swizzle_tiles * (128 // GLU_NVFP4_BM), n_tiles)
     _packed_silu_mul_bwd_nvfp4_kernel[grid](
         gu_2d,
         gu_scale_2d,
         grad_2d,
-        state[1:2],
+        gs_ptr,
         dgu,
         dy_fp4_u8,
         dy_scale,
@@ -275,23 +266,16 @@ def packed_silu_mul_bwd_nvfp4(
         k_tiles,
         BM=GLU_NVFP4_BM,
         BN=GLU_NVFP4_BN,
-        EMIT_NVFP4=True,
+        EMIT_NVFP4=emit_nvfp4,
         FP8_GATE_UP=is_fp8_gu,
         num_warps=GLU_NVFP4_NUM_WARPS,
         num_stages=2,
         enable_fp_fusion=False,
     )
-    _advance_amax_ema_kernel[(1,)](
-        state,
-        global_scale_out,
-        FLOOR=NVFP4_GLOBAL_SCALE_FLOOR,
-        ZERO_FALLBACK=_EMA_ZERO_FALLBACK_SCALE,
-        DIVISOR=_EMA_GLOBAL_SCALE_DIVISOR,
-        DECAY=_EMA_DECAY,
-        INIT=False,
-        num_warps=1,
-    )
-    return dgu, (dy_fp4_u8.view(torch.float4_e2m1fn_x2), dy_scale, global_scale_out), None
+    scalar = finish_nvfp4_ema_step(fp8_weight, state, emit_nvfp4=emit_nvfp4)
+    if not emit_nvfp4:
+        return dgu, None, scalar
+    return dgu, (dy_fp4_u8.view(torch.float4_e2m1fn_x2), dy_scale, scalar), None
 
 
 def warm_muse_glimmer_glu_nvfp4_kernels(model: nn.Module) -> None:

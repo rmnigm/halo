@@ -6,6 +6,7 @@ from __future__ import annotations
 
 from unittest.mock import patch
 
+import pytest
 import torch
 import torch.nn.functional as F
 import triton
@@ -105,6 +106,7 @@ def test_philox_tile_invariance_nonfinite_and_empty() -> None:
         assert fused_add_dropout_lora_a_dx_(xe, dhas, ws, 0.05, (1, 2, 3)) is xe
 
 
+@pytest.mark.parametrize(("dtype", "tol"), DTYPE_TOLS)
 def test_p0_and_dropout_autograd_parity(dtype: torch.dtype, tol: float) -> None:
     gen = torch.Generator(device="cuda").manual_seed(23)
     for nb, rank, k, m, p in (
@@ -136,6 +138,10 @@ def test_p0_and_dropout_autograd_parity(dtype: torch.dtype, tol: float) -> None:
             _assert_close_rel(ws[i].grad, rws[i].grad, tol, f"{tag} dwa[{i}]")
         _assert_close_rel(x.grad, rx.grad, tol, f"{tag} dx")
         _assert_close_rel(dx_b, dx0.float() + rx.grad, tol, f"{tag} dx_ip")
+        if dtype == BF16 and nb >= 2 and p > 0:
+            dx_lm = dx0.clone()
+            kernels._launch_dx(dx_lm, tuple(cots), tuple(bws), p, tuple(seeds), 0, accumulate=True, large_m_override=True)
+            _assert_close_rel(dx_lm, dx0.float() + rx.grad, tol, f"{tag} dx_large_m")
 
 
 def test_determinism_distribution_and_64bit_overflow() -> None:
@@ -207,13 +213,26 @@ def test_x_transform_fp8_gate_up_and_sm120_zero_spills() -> None:
 
     if torch.cuda.get_device_capability() == (12, 0):
         source = (X_SRC_PACKED_SILU_MUL_FP8, torch.zeros((m2, 2 * k2), device="cuda", dtype=torch.float8_e4m3fn), torch.ones((m2, 2), device="cuda", dtype=FP32))
-        dha = torch.ones((m2, 64), device="cuda", dtype=BF16)
-        compiled, orig_run = [], kernels._lora_dropout_dwa_kernel.run
-        with patch.object(kernels._lora_dropout_dwa_kernel, "run", side_effect=lambda *a, **kw: (r := orig_run(*a, **kw), compiled.append(r), r)[2]):
+        x_sp, w_sp, dha = torch.ones((m2, 6656), device="cuda", dtype=BF16), torch.ones((64, 6656), device="cuda", dtype=BF16), torch.ones((m2, 64), device="cuda", dtype=BF16)
+        rms_fp8_src = (X_SRC_CENTERED_RMSNORM, x_sp.to(torch.float8_e4m3fn), torch.ones(6656, device="cuda", dtype=BF16), torch.ones(m2, device="cuda", dtype=FP32))
+        compiled = []
+        orig_runs = {fn: fn.run for fn in (kernels._lora_dropout_fwd_kernel, kernels._lora_dropout_dwa_kernel, kernels._lora_dropout_dx_kernel)}
+        with (
+            patch.object(kernels._lora_dropout_fwd_kernel, "run", side_effect=lambda *a, **kw: (r := orig_runs[kernels._lora_dropout_fwd_kernel](*a, **kw), compiled.append(r), r)[2]),
+            patch.object(kernels._lora_dropout_dwa_kernel, "run", side_effect=lambda *a, **kw: (r := orig_runs[kernels._lora_dropout_dwa_kernel](*a, **kw), compiled.append(r), r)[2]),
+            patch.object(kernels._lora_dropout_dx_kernel, "run", side_effect=lambda *a, **kw: (r := orig_runs[kernels._lora_dropout_dx_kernel](*a, **kw), compiled.append(r), r)[2]),
+        ):
             for p in (0.0, 0.05):
                 for split in (1, 2):
                     kernels._launch_dwa(None, (dha,), p, (70001,), 0, x_source=source, split_m_override=split)
-        assert len(compiled) == 4 and all(c.n_spills == 0 for c in compiled), [(c.n_regs, c.n_spills) for c in compiled]
+            kernels._launch_dwa(None, (dha,) * 3, 0.05, (70001, 70002, 70003), 0, x_source=rms_fp8_src, split_m_override=2)
+            for nb in (1, 2, 3):
+                seeds_nb = tuple(70001 + i for i in range(nb))
+                for split in (1, 2):
+                    kernels._launch_fwd(x_sp, (w_sp,) * nb, 0.05, seeds_nb, 0, split_k_override=split)
+                for large_m in (False, True) if nb >= 2 else (False,):
+                    kernels._launch_dx(x_sp.clone(), (dha,) * nb, (w_sp,) * nb, 0.05, seeds_nb, 0, accumulate=True, large_m_override=large_m)
+        assert len(compiled) == 16 and all(c.n_spills == 0 for c in compiled), [(c.n_regs, c.n_spills) for c in compiled]
 
 
 def _compiled_binaries() -> int:
@@ -227,16 +246,18 @@ def test_warmup_prevents_mid_step_recompilation() -> None:
     warm_lora_dropout_linear(torch.device("cuda"), BF16, branch_counts=(1, 2, 3), ranks=(48, 64), dropout_modes=(False, True), k_values=(64,))
     wc = _compiled_binaries()
     assert wc > 0
-    for m, k, nb in ((1, 2304, 1), (37, 4096, 2), (512, 6656, 3), (4097, 6656, 3), (8192, 19968, 1)):
+    for m, k, nb in ((1, 2304, 1), (37, 4096, 2), (512, 6656, 3), (4097, 6656, 3), (8192, 19968, 1), (8192, 6656, 2), (8192, 6656, 3)):
         x = _cr(m, k)
         ranks = (48, 64, 48)[:nb] if m == 4097 else (64,) * nb
         ws, dhas = [_cr(rank, k) for rank in ranks], [_cr(m, rank) for rank in ranks]
         dx, z_k, o_m = torch.zeros_like(x), torch.zeros(k, device="cuda", dtype=BF16), torch.ones(m, device="cuda")
+        x_fp8 = x.to(torch.float8_e4m3fn)
         for p in (0.0, 0.05):
             seeds = tuple((1 << 50) + 17 * i + (m % 13) for i in range(nb)) if p > 0 else (0,) * nb
             fused_dropout_lora_a_fwd(x, ws, p, seeds)
             fused_dropout_lora_a_dwa(x, dhas, p, seeds)
             fused_dropout_lora_a_dwa(None, dhas, p, seeds, x_source=(X_SRC_CENTERED_RMSNORM, x, z_k, o_m))
+            fused_dropout_lora_a_dwa(None, dhas, p, seeds, x_source=(X_SRC_CENTERED_RMSNORM, x_fp8, z_k, o_m))
             if nb == 1:
                 z_2k = torch.zeros(m, 2 * k, device="cuda", dtype=BF16)
                 fused_dropout_lora_a_dwa(None, dhas, p, seeds, x_source=(X_SRC_PACKED_SILU_MUL, z_2k))

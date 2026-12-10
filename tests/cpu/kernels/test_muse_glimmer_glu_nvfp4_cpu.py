@@ -151,13 +151,13 @@ def test_fp8_backward_dx_prequant_and_mlp_glu_nvfp4_guards():
     with patch.object(FrozenFP8Weight, "uses_nvfp4_bwd_cache", new=property(lambda _self: False)):
         assert _mg._resolve_glu_nvfp4_weight(owner, 128) is None
 
-    assert GLU_NVFP4_MIN_TOKENS == 4096
+    assert GLU_NVFP4_MIN_TOKENS == 2048
     with (
         patch.object(torch.Tensor, "is_cuda", True),
         patch.object(_gn, "supports_frozen_nvfp4_device", return_value=True),
         patch.object(_gn, "fp8_weight_uses_nvfp4_bwd", return_value=True),
     ):
-        for m, expected in ((1024, False), (2048, False), (4095, False), (4096, True), (8192, True)):
+        for m, expected in ((1024, False), (2047, False), (2048, True), (4096, True), (8192, True)):
             gu = torch.empty((m, 256), dtype=torch.bfloat16, requires_grad=True)
             assert can_fuse_glu_nvfp4_bwd(gu, fw) is expected
 

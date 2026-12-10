@@ -20,7 +20,6 @@ from halo.kernels.frozen_nvfp4_linear import warm_frozen_nvfp4_kernels
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled, is_silu_activation
 from halo.kernels.lora_dropout_linear import (
     SUPPORTED_DTYPES,
-    X_SRC_CENTERED_RMSNORM,
     X_SRC_PACKED_SILU_MUL,
     X_SRC_PACKED_SILU_MUL_FP8,
     X_SRC_SIGMOID_MUL,
@@ -37,7 +36,7 @@ from halo.kernels.muse_glimmer import (
     fused_post_norm_add_pre_norm_with_rstd,
     packed_silu_mul_fused,
     qk_norm_rope,
-    qkvg_norm_rope_inplace,
+    qkvg_split_norm_rope_inplace,
     sigmoid_mul,
     sigmoid_mul_with_fp8,
     supports_fp8_saved_gate_up,
@@ -363,31 +362,27 @@ def _patch_attention() -> bool:
             qkvg = forward_packed_projections(
                 hidden_states, *packed_info[:1], projs, *packed_info[1:], x_source=qkvg_x_source, prequant_fp8=qkvg_fp8
             )
-            q_dim, k_dim = packed_info[1][0], packed_info[1][1]
+            q_dim, k_dim, v_dim, g_dim = packed_info[1]
             if (
                 use_bshd_flash
                 and q_dim % self.head_dim == 0
                 and k_dim % self.head_dim == 0
+                and v_dim % self.head_dim == 0
+                and g_dim > 0
                 and can_fuse_qkvg_norm_rope_inplace(
                     qkvg, cos, sin, head_dim=self.head_dim, qk_scale_factor=qk_scale
                 )
             ):
-                qkvg = qkvg_norm_rope_inplace(
+                query_states, key_states, value_states, gate = qkvg_split_norm_rope_inplace(
                     qkvg,
                     cos,
                     sin,
                     eps,
                     qk_scale,
-                    num_q_heads=q_dim // self.head_dim,
-                    num_kv_heads=k_dim // self.head_dim,
+                    qkvg_dims=packed_info[1],
                     head_dim=self.head_dim,
                     emit_grad_amax=_uses_nvfp4_bwd(packed_info[0]),
-                    inplace_grad=True,
                 )
-                q_flat, k_flat, v_flat, gate = qkvg.split(packed_info[1], dim=-1)
-                query_states = q_flat.view(hidden_shape)
-                key_states = k_flat.view(hidden_shape)
-                value_states = v_flat.view(hidden_shape)
             else:
                 q_flat, k_flat, v_flat, gate = qkvg.split(packed_info[1], dim=-1)
                 query_states, key_states = qk_norm_rope(
@@ -488,23 +483,25 @@ def run_sandwich_decoder_block(
     qkvg_fp8 = fp8_info = None
     if _can_fuse_sandwich_norm(input_norm, residual.device) and not has_module_hooks(layer.self_attn):
         attn = layer.self_attn
+        accept_attn_src = _can_accept_x_source(attn)
         fp8_info = (
             _resolve_fp8_consumer(
                 attn, _PACKED_ATTN_ATTR, (attn.q_proj, attn.k_proj, attn.v_proj, attn.gate_proj), residual
             )
-            if _can_accept_x_source(attn)
-            and _can_fuse_attention(attn, residual, attn_kwargs.get("position_embeddings"), None)
+            if accept_attn_src and _can_fuse_attention(attn, residual, attn_kwargs.get("position_embeddings"), None)
             else None
         )
         if fp8_info is not None:
-            hidden_states, rstd, x_fp8, scale_x = centered_rms_norm_with_fp8(
-                residual, input_norm.weight, _norm_epsilon(input_norm)
+            hidden_states, _, x_fp8, scale_x, qkvg_x_source = centered_rms_norm_with_fp8(
+                residual, input_norm.weight, _norm_epsilon(input_norm), return_x_source=accept_attn_src
             )
             qkvg_fp8 = (x_fp8, scale_x)
+        elif accept_attn_src:
+            hidden_states, _, qkvg_x_source = centered_rms_norm_with_rstd(
+                residual, input_norm.weight, _norm_epsilon(input_norm), return_x_source=True
+            )
         else:
-            hidden_states, rstd = centered_rms_norm_with_rstd(residual, input_norm.weight, _norm_epsilon(input_norm))
-        if rstd is not None and _can_accept_x_source(layer.self_attn):
-            qkvg_x_source = (X_SRC_CENTERED_RMSNORM, residual, input_norm.weight, rstd)
+            hidden_states, _ = centered_rms_norm_with_rstd(residual, input_norm.weight, _norm_epsilon(input_norm))
     else:
         hidden_states = input_norm(hidden_states)
 
@@ -516,17 +513,19 @@ def run_sandwich_decoder_block(
         packed_info=fp8_info,
         **attn_kwargs,
     )
-    attn_amax = _uses_nvfp4_bwd(getattr(layer.self_attn, _PACKED_OUT_ATTR, None))
+    o_cache = getattr(layer.self_attn, _PACKED_OUT_ATTR, None)
+    o_nvfp4_w = o_cache.weight if _uses_nvfp4_bwd(o_cache) else None
     post_attn = getattr(layer, post_attn_norm_attr)
     pre_mlp = getattr(layer, pre_mlp_norm_attr)
     post_mlp = getattr(layer, post_mlp_norm_attr)
     mlp = layer.mlp
+    accept_mlp_src = _can_accept_x_source(mlp)
     mlp_fp8_info = (
         _resolve_fp8_consumer(mlp, _PACKED_MLP_ATTR, (mlp.gate_proj, mlp.up_proj), residual)
-        if _can_accept_x_source(mlp) and residual.is_cuda and muse_glimmer_kernels_enabled() and _is_silu_mlp(mlp)
+        if accept_mlp_src and residual.is_cuda and muse_glimmer_kernels_enabled() and _is_silu_mlp(mlp)
         else None
     )
-    mlp_fp8 = None
+    mlp_fp8 = mlp_src = None
     norm_args = (
         attn_out,
         residual,
@@ -535,26 +534,28 @@ def run_sandwich_decoder_block(
         pre_mlp.weight,
         _norm_epsilon(pre_mlp),
     )
+    norm_kw = {"emit_grad_amax": o_nvfp4_w is not None, "nvfp4_weight": o_nvfp4_w}
     if mlp_fp8_info is not None:
-        h_mid, mlp_in, rstd_pre, x_fp8, scale_x = fused_post_norm_add_pre_norm_with_fp8(
-            *norm_args, emit_grad_amax=attn_amax
+        h_mid, mlp_in, _, x_fp8, scale_x, mlp_src = fused_post_norm_add_pre_norm_with_fp8(
+            *norm_args, return_x_source=accept_mlp_src, **norm_kw
         )
         mlp_fp8 = (x_fp8, scale_x)
+    elif accept_mlp_src:
+        h_mid, mlp_in, _, mlp_src = fused_post_norm_add_pre_norm_with_rstd(
+            *norm_args, return_x_source=True, **norm_kw
+        )
     else:
-        h_mid, mlp_in, rstd_pre = fused_post_norm_add_pre_norm_with_rstd(*norm_args, emit_grad_amax=attn_amax)
-    mlp_src = (
-        (X_SRC_CENTERED_RMSNORM, h_mid, pre_mlp.weight, rstd_pre)
-        if rstd_pre is not None and _can_accept_x_source(layer.mlp)
-        else None
-    )
+        h_mid, mlp_in, _ = fused_post_norm_add_pre_norm_with_rstd(*norm_args, **norm_kw)
     mlp_out = _call_with_x_source(layer.mlp, mlp_src, mlp_in, prequant_fp8=mlp_fp8, packed_info=mlp_fp8_info)
-    down_amax = _uses_nvfp4_bwd(getattr(mlp, _PACKED_DOWN_ATTR, None))
+    down_cache = getattr(mlp, _PACKED_DOWN_ATTR, None)
+    down_nvfp4_w = down_cache.weight if _uses_nvfp4_bwd(down_cache) else None
     return fused_post_norm_add(
         mlp_out,
         h_mid,
         post_mlp.weight,
         _norm_epsilon(post_mlp),
-        emit_grad_amax=down_amax,
+        emit_grad_amax=down_nvfp4_w is not None,
+        nvfp4_weight=down_nvfp4_w,
     )
 
 

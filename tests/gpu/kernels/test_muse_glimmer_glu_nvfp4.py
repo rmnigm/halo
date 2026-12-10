@@ -160,7 +160,10 @@ def _check_end_to_end_autograd_cached_and_streaming() -> None:
         assert fp8_short is not None and gu_saved_short is not None
         y_short.backward(torch.randn_like(y_short))
         assert fp8_gate.dgu_amax_ema is None
-        del fp8_gate, gu_short, y_short
+        gu_2k = torch.randn(2048, 512, device="cuda", generator=gen, dtype=torch.bfloat16, requires_grad=True)
+        packed_silu_mul_fused(gu_2k, emit_fp8=True, save_fp8_gu=True, nvfp4_weight=fp8_gate)[0].sum().backward()
+        assert fp8_gate.dgu_amax_ema is not None
+        del fp8_gate, gu_short, gu_2k, y_short
 
         for label, m, hidden, width, cache_bwd, emit_fp8, save_gu in configs:
             w = torch.randn(2 * width, hidden, device="cuda", generator=gen, dtype=torch.bfloat16) * (hidden**-0.5)

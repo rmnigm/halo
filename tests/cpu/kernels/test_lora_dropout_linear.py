@@ -80,6 +80,15 @@ def test_supports_predicate_seeds_splits_and_validation(monkeypatch):
         sm, mtps = kernels._resolve_dwa_split_m(4096, k, 64, 64)
         assert sk >= 2 and (sk - 1) * ktps < triton.cdiv(k, 64) <= sk * ktps
         assert (sm == 1 if k == 19968 else sm >= 2) and (sm - 1) * mtps < triton.cdiv(4096, 64) <= sm * mtps
+    assert kernels._resolve_fwd_split_k(4096, 6656, 64, 32)[0] == 4
+    assert kernels._resolve_fwd_split_k(4096, 19968, 32, 128)[0] == 4
+    assert kernels._resolve_fwd_split_k(8192, 6656, 64, 32)[0] == 1
+    assert kernels._resolve_fwd_split_k(10240, 19968, 32, 128)[0] == 1
+    assert kernels._resolve_tile_config(64, 1, BF16) == (32, 128, 64, 4, 2)
+    assert kernels._resolve_tile_config(64, 3, BF16) == (64, 32, 64, 4, 3)
+    assert kernels._resolve_tile_config(64, 1, BF16, is_dx=True) == (32, 128, 64, 8, 2)
+    assert kernels._resolve_tile_config(64, 3, BF16, is_dx=True, large_m=False) == (64, 64, 64, 4, 1)
+    assert kernels._resolve_tile_config(64, 3, BF16, is_dx=True, large_m=True) == (32, 128, 64, 8, 1)
 
     xe, wse = torch.randn(12, 32, requires_grad=True), [torch.randn(r, 32, requires_grad=True) for r in (8, 16)]
     outs = kernels.fused_dropout_lora_a_group(xe, wse, p=0.5, training=False)
@@ -101,6 +110,15 @@ def test_fp8_gate_up_x_source_contract_and_prepare(monkeypatch):
     source = (kind, gu, scales)
     resolved = kernels._resolve_dwa_x_source(None, source, gu.device, BF16, m)
     assert resolved[:2] == (kind, k) and resolved[2] is gu and resolved[3] is scales
+    # X_SRC_CENTERED_RMSNORM also accepts CUDA row-major float8_e4m3fn x_hat_fp8 with fp32 scale.
+    xh_fp8, w_norm, xh_sc = _fe(m, k, dt=torch.float8_e4m3fn), _fe(k, dt=BF16), _fe(m, dt=FP32)
+    rms_src = (kernels.X_SRC_CENTERED_RMSNORM, xh_fp8, w_norm, xh_sc)
+    rms_kind, rms_saved = kernels.prepare_x_source_for_save(x, rms_src, True)
+    assert rms_kind == kernels.X_SRC_CENTERED_RMSNORM and rms_saved[0] is xh_fp8 and rms_saved[1] is w_norm
+    assert rms_saved[2].shape == (m,) and rms_saved[2].data_ptr() == xh_sc.data_ptr()
+    r_rms = kernels._resolve_dwa_x_source(None, rms_src, xh_fp8.device, BF16, m)
+    assert r_rms[:2] == (kernels.X_SRC_CENTERED_RMSNORM, k) and r_rms[2] is xh_fp8
+    assert r_rms[4].shape == (m,) and r_rms[4].data_ptr() == xh_sc.data_ptr()
     saved_kind, tensors = kernels.prepare_x_source_for_save(x, source, True)
     assert saved_kind == kind and tensors == (gu, scales)
     assert kernels.prepare_x_source_for_save(x, source, False) == (kernels.X_SRC_IDENTITY, ())
@@ -120,9 +138,15 @@ def test_fp8_gate_up_x_source_contract_and_prepare(monkeypatch):
             kernels._resolve_dwa_x_source(None, bad, gu.device, BF16, m)
 
 
-def _compile_kernel(target, kernel, dt, pty, nb, has_drop, flag, *, xt=0, i64=False, aligned=False):
+def _compile_kernel(target, kernel, dt, pty, nb, has_drop, flag, *, xt=0, i64=False, aligned=False, large_m=False):
     bm, bk, br, warps, stages = kernels._resolve_tile_config(
-        64, nb, dt, is_dx=kernel is kernels._lora_dropout_dx_kernel, is_dwa=kernel is kernels._lora_dropout_dwa_kernel, x_transform=xt
+        64,
+        nb,
+        dt,
+        is_dx=kernel is kernels._lora_dropout_dx_kernel,
+        is_dwa=kernel is kernels._lora_dropout_dwa_kernel,
+        x_transform=xt,
+        large_m=large_m,
     )
     ce = {"NUM_BRANCHES": nb, "HAS_DROPOUT": has_drop, "EVEN_R": True, "USE_I64_OFFSET": i64, "BM": bm, "BK": bk, "BLOCK_R": br}
     if kernel is kernels._lora_dropout_fwd_kernel:
@@ -157,24 +181,28 @@ def test_kernels_compile_for_supported_architectures(target):
     for xt in (kernels.X_SRC_CENTERED_RMSNORM, kernels.X_SRC_PACKED_SILU_MUL, kernels.X_SRC_SIGMOID_MUL, kernels.X_SRC_PACKED_SILU_MUL_FP8):
         _compile_kernel(target, kernels._lora_dropout_dwa_kernel, BF16, "*bf16", 3 if xt == 1 else 1, True, True, xt=xt)
     _compile_kernel(target, kernels._lora_dropout_fwd_kernel, BF16, "*bf16", 1, True, False, i64=True)
+    _compile_kernel(target, kernels._lora_dropout_dx_kernel, BF16, "*bf16", 3, True, True, large_m=True)
 
 
 @pytest.mark.parametrize("num_branches", (1, 2, 3))
 @pytest.mark.parametrize(
-    ("kernel", "x_transform"),
+    ("kernel", "x_transform", "large_m"),
     (
-        (kernels._lora_dropout_fwd_kernel, kernels.X_SRC_IDENTITY),
-        (kernels._lora_dropout_dx_kernel, kernels.X_SRC_IDENTITY),
-        (kernels._lora_dropout_dwa_kernel, kernels.X_SRC_IDENTITY),
-        (kernels._lora_dropout_dwa_kernel, kernels.X_SRC_CENTERED_RMSNORM),
-        (kernels._lora_dropout_dwa_kernel, kernels.X_SRC_PACKED_SILU_MUL),
-        (kernels._lora_dropout_dwa_kernel, kernels.X_SRC_SIGMOID_MUL),
-        (kernels._lora_dropout_dwa_kernel, kernels.X_SRC_PACKED_SILU_MUL_FP8),
+        (kernels._lora_dropout_fwd_kernel, kernels.X_SRC_IDENTITY, False),
+        (kernels._lora_dropout_dx_kernel, kernels.X_SRC_IDENTITY, False),
+        (kernels._lora_dropout_dx_kernel, kernels.X_SRC_IDENTITY, True),
+        (kernels._lora_dropout_dwa_kernel, kernels.X_SRC_IDENTITY, False),
+        (kernels._lora_dropout_dwa_kernel, kernels.X_SRC_CENTERED_RMSNORM, False),
+        (kernels._lora_dropout_dwa_kernel, kernels.X_SRC_PACKED_SILU_MUL, False),
+        (kernels._lora_dropout_dwa_kernel, kernels.X_SRC_SIGMOID_MUL, False),
+        (kernels._lora_dropout_dwa_kernel, kernels.X_SRC_PACKED_SILU_MUL_FP8, False),
     ),
-    ids=("fwd", "dx", "dwa", "dwa-rmsnorm", "dwa-silu", "dwa-sigmoid", "dwa-silu-fp8"),
+    ids=("fwd", "dx", "dx-large-m", "dwa", "dwa-rmsnorm", "dwa-silu", "dwa-sigmoid", "dwa-silu-fp8"),
 )
-def test_sm120_aligned_kernels_vectorize_without_spills(tmp_path, kernel, x_transform, num_branches):
-    compiled = _compile_kernel(GPUTarget("cuda", 120, 32), kernel, BF16, "*bf16", num_branches, True, True, xt=x_transform, aligned=True)
+def test_sm120_aligned_kernels_vectorize_without_spills(tmp_path, kernel, x_transform, large_m, num_branches):
+    compiled = _compile_kernel(
+        GPUTarget("cuda", 120, 32), kernel, BF16, "*bf16", num_branches, True, True, xt=x_transform, aligned=True, large_m=large_m
+    )
     ptx = compiled.asm["ptx"]
     assert re.search(r"ld\.global(?:\.[a-z]+)*\.v4\.", ptx) or re.search(r"cp\.async\.(?:ca|cg)\.shared\.global\s+\[[^]]+\],\s*\[[^]]+\],\s*(?:16|0x10)[,;]", ptx)
     assert re.search(r"st\.global(?:\.[a-z]+)*\.v4\.", ptx)

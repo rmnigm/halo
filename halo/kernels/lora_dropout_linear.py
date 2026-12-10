@@ -27,6 +27,8 @@ _MAX_RANK = 128
 _DEFAULT_WARMUP_RANKS = (8, 16, 32, 64)
 _DEFAULT_WARMUP_BRANCH_COUNTS = (1, 2, 3)
 _SPLIT_REDUCE_BLOCK = 1024
+_DX_LARGE_M_THRESHOLD = 8192
+_FWD_NO_SPLIT_M_THRESHOLD = 8192
 _seed_scratch = torch.empty((_MAX_BRANCHES,), dtype=torch.int64, device="cpu")
 
 
@@ -99,7 +101,7 @@ def _resolve_branch_scales(
     return tuple(inv_keep * float(s) for s in scalings)
 
 
-@functools.lru_cache(maxsize=64)
+@functools.lru_cache(maxsize=128)
 def _resolve_tile_config(
     max_r: int,
     num_branches: int,
@@ -108,12 +110,15 @@ def _resolve_tile_config(
     is_dx: bool = False,
     is_dwa: bool = False,
     x_transform: int = X_SRC_IDENTITY,
+    large_m: bool = False,
 ) -> tuple[int, int, int, int, int]:
     """Return ``(BM, BK, BLOCK_R, num_warps, num_stages)`` within SM120's shared-memory and register limits."""
     block_r = max(16, triton.next_power_of_2(max(max_r, 1)))
     if block_r == 64 and dtype != torch.float32:
         if is_dx:
-            return 64, 64, block_r, 4, 1
+            if num_branches == 1:
+                return 32, 128, block_r, 8, 2
+            return (32, 128, block_r, 8, 1) if large_m else (64, 64, block_r, 4, 1)
         if is_dwa:
             stages = (
                 1
@@ -121,8 +126,7 @@ def _resolve_tile_config(
                 else (3 if num_branches == 1 and x_transform != X_SRC_SIGMOID_MUL else 2)
             )
             return 64, 32 if num_branches == 3 else 64, block_r, 4, stages
-        if num_branches == 2:
-            return 32, 64, block_r, 4, 2
+        return (32, 128, block_r, 4, 2) if num_branches == 1 else (64, 32, block_r, 4, 3)
     is_fwd = not is_dx and not is_dwa
     block_m = 32 if (block_r > 64 or num_branches >= 2) else 64
     if dtype == torch.float32:
@@ -147,7 +151,10 @@ def _resolve_split(
 
 @functools.lru_cache(maxsize=256)
 def _resolve_fwd_split_k(m: int, k: int, block_m: int, block_k: int) -> tuple[int, int]:
-    return _resolve_split(triton.cdiv(m, block_m), triton.cdiv(k, block_k), 384, 8, 8, 4)
+    inner_tiles = triton.cdiv(k, block_k)
+    if m >= _FWD_NO_SPLIT_M_THRESHOLD:
+        return 1, inner_tiles
+    return _resolve_split(triton.cdiv(m, block_m), inner_tiles, 256 if block_m >= 64 else 512, 8, 8, 4)
 
 
 @functools.lru_cache(maxsize=256)
@@ -623,10 +630,12 @@ def _unpack_x_source(
             raise ValueError(msg)
         return None
 
-    def _ok_2d(t: object, name: str, cols: int | None = None) -> torch.Tensor | None:
-        if not isinstance(t, torch.Tensor) or not is_plain_tensor(t) or t.device != device or t.dtype not in SUPPORTED_DTYPES:
-            return _fail(f"{name}: expected plain tensor on {device} in {SUPPORTED_DTYPES}")
-        if strict and not t.is_cuda and not _is_triton_interpret():
+    def _ok_2d(
+        t: object, name: str, cols: int | None = None, *, dtypes: tuple[torch.dtype, ...] = SUPPORTED_DTYPES
+    ) -> torch.Tensor | None:
+        if not isinstance(t, torch.Tensor) or not is_plain_tensor(t) or t.device != device or t.dtype not in dtypes:
+            return _fail(f"{name}: expected plain tensor on {device} in {dtypes}")
+        if (strict or t.dtype == torch.float8_e4m3fn) and not t.is_cuda and not _is_triton_interpret():
             return _fail(f"{name}: expected CUDA tensor (or TRITON_INTERPRET=1)")
         v = try_view_2d_row_major(t) if not strict else (_ensure_row_major_2d(t, name) if t.ndim == 2 else None)
         if v is None or v.shape[0] != m or (cols is not None and v.shape[1] != cols):
@@ -637,7 +646,7 @@ def _unpack_x_source(
         return _fail(f"invalid x_source {x_source!r}")
     kind = int(x_source[0])
     if kind == X_SRC_CENTERED_RMSNORM and len(x_source) == 4:
-        h_2d = _ok_2d(x_source[1], "x_source.h", expected_k)
+        h_2d = _ok_2d(x_source[1], "x_source.h", expected_k, dtypes=(*SUPPORTED_DTYPES, torch.float8_e4m3fn))
         w, rstd = x_source[2], x_source[3]
         if (
             h_2d is None
@@ -809,13 +818,15 @@ def _launch_dx(
     *,
     accumulate: bool,
     scalings: Sequence[float] | None = None,
+    large_m_override: bool | None = None,
 ) -> torch.Tensor:
     m, k = dx_out.shape
     if m == 0 or k == 0:
         return dx_out
     ranks = tuple(w.shape[0] for w in w_a_list)
+    large_m = (m >= _DX_LARGE_M_THRESHOLD) if large_m_override is None else large_m_override
     bm, bk, _, shape_args, drop_args, kw = _common_launch_meta(
-        m, k, ranks, dx_out.dtype, p, seeds, row_offset, is_dx=True
+        m, k, ranks, dx_out.dtype, p, seeds, row_offset, is_dx=True, large_m=large_m
     )
     scales = _resolve_branch_scales(len(ranks), p, scalings, "fused_dropout_lora_a_dx")
     ptrs = (dx_out, *_pad3(d_ha_list), *_pad3(w_a_list))
@@ -1090,6 +1101,11 @@ def warm_lora_dropout_linear(
             X_SRC_SIGMOID_MUL: ((X_SRC_SIGMOID_MUL, x, torch.zeros((2, k), device=dev, dtype=dtype)),),
         }
         if dev.type == "cuda":
+            x_fp8 = torch.zeros((2, k), device=dev, dtype=torch.float8_e4m3fn)
+            x_sources[X_SRC_CENTERED_RMSNORM] = (
+                *x_sources[X_SRC_CENTERED_RMSNORM],
+                *((X_SRC_CENTERED_RMSNORM, x_fp8, torch.zeros((k,), device=dev, dtype=nd), rstd) for nd in norm_dtypes),
+            )
             x_sources[X_SRC_PACKED_SILU_MUL_FP8] = (
                 (
                     X_SRC_PACKED_SILU_MUL_FP8,
@@ -1116,7 +1132,8 @@ def warm_lora_dropout_linear(
                                     x_source=x_src,
                                     split_m_override=split,
                                 )
-                    _launch_dx(dx, dha_tuple, w_tuple, p, seeds, 0, accumulate=True)
+                    for large_m in (False, True) if n_b >= 2 else (False,):
+                        _launch_dx(dx, dha_tuple, w_tuple, p, seeds, 0, accumulate=True, large_m_override=large_m)
                 if r % 16 != 0:
                     _reduce_split_buffers(
                         tuple(torch.zeros((2, 3, r), device=dev, dtype=torch.float32) for _ in range(n_b)), dtype

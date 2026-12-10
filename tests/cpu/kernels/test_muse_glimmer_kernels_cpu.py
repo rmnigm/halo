@@ -188,11 +188,12 @@ def test_fp8_saved_gate_up_and_prequant_validation():
         with _env.env_pinned("HALO_FROZEN_FP8_BASE", "0"):
             assert not _mk._can_save_fp8_norm_hat(x, w_fr, 16)
 
+    qkvg_dims = (32, 16, 16, 32)
     qkvg = torch.zeros(1, 4, 96, dtype=torch.bfloat16)
     cos, sin = torch.ones(1, 4, 16, dtype=torch.bfloat16), torch.zeros(1, 4, 16, dtype=torch.bfloat16)
     assert not _mk.can_fuse_qkvg_norm_rope_inplace(qkvg, cos, sin, head_dim=16, qk_scale_factor=3.87)
     with pytest.raises(ValueError, match="contiguous CUDA BF16/FP16"):
-        _mk.qkvg_norm_rope_inplace(qkvg, cos, sin, 1e-5, 3.87, num_q_heads=2, num_kv_heads=1, head_dim=16)
+        _mk.qkvg_split_norm_rope_inplace(qkvg, cos, sin, 1e-5, 3.87, qkvg_dims=qkvg_dims, head_dim=16)
     with patch.object(_mk, "_can_run_triton", return_value=True):
         assert _mk.can_fuse_qkvg_norm_rope_inplace(qkvg, cos, sin, head_dim=16, qk_scale_factor=3.87)
         assert _mk.can_fuse_qkvg_norm_rope_inplace(qkvg, None, None, head_dim=16, qk_scale_factor=3.87)
@@ -204,7 +205,20 @@ def test_fp8_saved_gate_up_and_prequant_validation():
             qkvg, cos.clone().requires_grad_(True), sin, head_dim=16, qk_scale_factor=3.87
         )
         with pytest.raises(ValueError, match="incompatible"):
-            _mk.qkvg_norm_rope_inplace(qkvg, cos, sin, 1e-5, 3.87, num_q_heads=4, num_kv_heads=4, head_dim=16)
+            _mk.qkvg_split_norm_rope_inplace(qkvg, cos, sin, 1e-5, 3.87, qkvg_dims=(32, 32, 16, 32), head_dim=16)
+
+    fw16 = _fl.FrozenFP8Weight.from_tensor(torch.zeros(16, 16, dtype=torch.bfloat16))
+    x_big = torch.zeros(2048, 16, dtype=torch.bfloat16, requires_grad=True)
+    assert not _mk.can_fuse_norm_nvfp4_bwd(x_big, w_fr, fw16)
+    with (
+        patch.object(torch.Tensor, "is_cuda", True),
+        patch.object(_mk, "supports_frozen_nvfp4_device", return_value=True),
+        patch.object(_mk, "fp8_weight_uses_nvfp4_bwd", return_value=True),
+    ):
+        assert _mk.can_fuse_norm_nvfp4_bwd(x_big, w_fr, fw16)
+        assert not _mk.can_fuse_norm_nvfp4_bwd(x_big[:2047], w_fr, fw16)
+        assert not _mk.can_fuse_norm_nvfp4_bwd(x_big, w_tr, fw16)
+        assert not _mk.can_fuse_norm_nvfp4_bwd(x_big, w_fr, fw16, w_tr)
 
 
 @pytest.mark.parametrize("case", ["flag_off", "cpu", "owner_hook", "projection_hook", "trainable", "fp8_off"])
@@ -674,13 +688,16 @@ def test_decoder_attention_patches_bshd_kwargs_and_env_helpers():
         dims = (q_dim, k_dim, k_dim, q_dim)
         x_bf = x.bfloat16()
         qkvg_bf = torch.zeros(1, 4, sum(dims), dtype=torch.bfloat16)
+        q_bf = torch.zeros(1, 4, cfg.num_attention_heads, cfg.head_dim, dtype=torch.bfloat16)
+        kv_bf = torch.zeros(1, 4, cfg.num_key_value_heads, cfg.head_dim, dtype=torch.bfloat16)
+        g_bf = torch.zeros(1, 4, q_dim, dtype=torch.bfloat16)
         attn.config._attn_implementation = "flash_attention_2"
         with (
             patch.object(torch.Tensor, "is_cuda", True),
             patch.object(_mg, "resolve_packable_projections", return_value=(object(), dims, (False,) * 4)),
             patch.object(_mg, "forward_packed_projections", return_value=qkvg_bf),
             patch.object(_mg, "can_fuse_qkvg_norm_rope_inplace", return_value=True),
-            patch.object(_mg, "qkvg_norm_rope_inplace", return_value=qkvg_bf) as qkvg_ip,
+            patch.object(_mg, "qkvg_split_norm_rope_inplace", return_value=(q_bf, kv_bf, kv_bf, g_bf)) as qkvg_ip,
             patch.object(
                 _mg,
                 "_run_bshd_flash_attention",
@@ -691,7 +708,7 @@ def test_decoder_attention_patches_bshd_kwargs_and_env_helpers():
             patch.object(_mg, "run_packed_projection", return_value=x_bf),
         ):
             out_attn, _ = attn(x_bf, position_embeddings=(cos.bfloat16(), sin.bfloat16()), attention_mask=None)
-        assert out_attn is x_bf and qkvg_ip.call_count == 1 and qkvg_ip.call_args.kwargs["inplace_grad"] is True
+        assert out_attn is x_bf and qkvg_ip.call_count == 1 and qkvg_ip.call_args.kwargs["qkvg_dims"] == dims
     finally:
         acls.forward = orig_a
 

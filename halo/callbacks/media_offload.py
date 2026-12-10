@@ -17,17 +17,8 @@ from halo.runtime.ranks import is_global_main_process
 logger = logging.getLogger(__name__)
 
 
-def _is_plain_cuda_tensor(tensor: torch.Tensor) -> bool:
-    return tensor.is_cuda and type(tensor.data) is torch.Tensor
-
-
-def _is_offloadable_media_module(module: nn.Module) -> bool:
-    params = list(module.parameters())
-    return (
-        bool(params)
-        and all(type(p) is nn.Parameter and not p.requires_grad and _is_plain_cuda_tensor(p) for p in params)
-        and all(type(b.data) is torch.Tensor for b in module.buffers())
-    )
+def _is_plain_cuda_tensor(t: torch.Tensor) -> bool:
+    return t.is_cuda and type(t.data) is torch.Tensor
 
 
 def _empty_cuda_cache() -> None:
@@ -39,77 +30,73 @@ def _find_cuda_input_device(obj: object) -> torch.device | None:
     return next((leaf.device for leaf in tree_leaves(obj) if isinstance(leaf, torch.Tensor) and leaf.is_cuda), None)
 
 
-def _install_restore_hook(module: nn.Module, on_restored: list[bool]) -> RemovableHandle:
-    """One-shot pre-hook returning an offloaded submodule to the first CUDA input's device if invoked."""
+def _is_offloadable(module: nn.Module) -> bool:
+    params = list(module.parameters())
+    return (
+        bool(params)
+        and all(type(p) is nn.Parameter and not p.requires_grad and _is_plain_cuda_tensor(p) for p in params)
+        and all(type(b.data) is torch.Tensor for b in module.buffers())
+    )
+
+
+def _install_restore_hook(module: nn.Module, restored: list[bool]) -> RemovableHandle:
     handle_box: list[RemovableHandle] = []
 
-    def _restore_on_forward(target: nn.Module, hook_args: tuple, hook_kwargs: dict) -> None:
-        device = _find_cuda_input_device((hook_args, hook_kwargs))
-        if device is None:
+    def _restore(target: nn.Module, hook_args: tuple, hook_kwargs: dict) -> None:
+        if (dev := _find_cuda_input_device((hook_args, hook_kwargs))) is None:
             return
-        target.to(device)
-        on_restored[0] = True
+        target.to(dev)
+        restored[0] = True
         for h in handle_box:
             h.remove()
         handle_box.clear()
 
-    handle = module.register_forward_pre_hook(_restore_on_forward, with_kwargs=True)
+    handle = module.register_forward_pre_hook(_restore, with_kwargs=True)
     handle_box.append(handle)
     return handle
 
 
 def _module_cuda_bytes(module: nn.Module) -> int:
     seen: set[int] = set()
-    total = 0
-    for tensor in (*module.parameters(), *module.buffers()):
-        if _is_plain_cuda_tensor(tensor) and (ptr := tensor.data_ptr()) not in seen:
-            seen.add(ptr)
-            total += tensor.numel() * tensor.element_size()
-    return total
+    return sum(
+        t.numel() * t.element_size()
+        for t in (*module.parameters(), *module.buffers())
+        if _is_plain_cuda_tensor(t) and (ptr := t.data_ptr()) not in seen and not seen.add(ptr)
+    )
 
 
 class UnusedMediaOffloadCallback(TrainerCallback):
-    """Move frozen unused media towers and projectors to CPU at train begin, restore lazily on call, and restore
-    any still-offloaded modules at train end."""
+    """Move frozen unused media towers and projectors to CPU at train begin and restore lazily or at train end."""
 
     def __init__(self) -> None:
         self.offloaded_modules: list[str] = []
-        self._handles: list[RemovableHandle] = []
-        self._offloaded_records: list[tuple[nn.Module, torch.device, RemovableHandle, list[bool]]] = []
+        self._records: list[tuple[nn.Module, torch.device, RemovableHandle, list[bool]]] = []
 
     def on_train_begin(self, args, state, control, model=None, **kwargs):
         base = base_transformers_model(model) if model is not None else None
         if not isinstance(base, nn.Module):
             return
-        freed_bytes, newly_offloaded = 0, []
+        freed, newly = 0, []
         for name in media_module_names(base):
-            if name in self.offloaded_modules:
+            if name in self.offloaded_modules or not _is_offloadable(sub := base.get_submodule(name)):
                 continue
-            submodule = base.get_submodule(name)
-            if not _is_offloadable_media_module(submodule):
-                continue
-            orig_device = next(submodule.parameters()).device
-            freed_bytes += _module_cuda_bytes(submodule)
-            submodule.to("cpu")
-            restored_flag = [False]
-            handle = _install_restore_hook(submodule, restored_flag)
-            self._handles.append(handle)
-            self._offloaded_records.append((submodule, orig_device, handle, restored_flag))
+            orig_dev = next(sub.parameters()).device
+            freed += _module_cuda_bytes(sub)
+            sub.to("cpu")
+            restored = [False]
+            self._records.append((sub, orig_dev, _install_restore_hook(sub, restored), restored))
             self.offloaded_modules.append(name)
-            newly_offloaded.append(name)
-        if newly_offloaded:
+            newly.append(name)
+        if newly:
             _empty_cuda_cache()
             if is_global_main_process():
-                logger.info(
-                    f"Offloaded unused frozen media modules {newly_offloaded} to CPU (freed {freed_bytes / 2**30:.2f} GiB)"
-                )
+                logger.info(f"Offloaded unused frozen media modules {newly} to CPU (freed {freed / 2**30:.2f} GiB)")
 
     def on_train_end(self, args, state, control, model=None, **kwargs):
-        for submodule, orig_device, handle, restored_flag in self._offloaded_records:
+        for sub, orig_dev, handle, restored in self._records:
             handle.remove()
-            if not restored_flag[0]:
-                submodule.to(orig_device)
-                restored_flag[0] = True
-        self._offloaded_records.clear()
-        self._handles.clear()
+            if not restored[0]:
+                sub.to(orig_dev)
+                restored[0] = True
+        self._records.clear()
         self.offloaded_modules.clear()

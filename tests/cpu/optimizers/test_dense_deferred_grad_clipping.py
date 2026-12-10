@@ -1,6 +1,6 @@
 #!/usr/bin/env python
-"""1-GPU dense deferred grad-scale clipping: wiring, exact norm/scale/step parity with Accelerate, fallback for
-non-deferring optimizers, non-finite step skipping, and cached clip parameter guards."""
+"""1-GPU dense deferred grad-scale clipping: wiring, exact parity with Accelerate, non-deferring fallback,
+non-finite step skipping, and cached clip parameter guards."""
 
 from types import SimpleNamespace
 
@@ -21,8 +21,7 @@ from halo.trainers.sft import DistributedSFTTrainer
 from tests.common.offline_grpo import OFFLINE_VOCAB, make_offline_tokenizer
 from tests.common.parallelism import make_parallelism_config
 
-MAX_NORM = 0.5
-BF16, FP32 = torch.bfloat16, torch.float32
+MAX_NORM, BF16, FP32 = 0.5, torch.bfloat16, torch.float32
 _close = torch.testing.assert_close
 
 
@@ -64,7 +63,7 @@ def _assign_grads(model: nn.Module, scale: float, seed: int, dtype: torch.dtype)
         param.grad = (torch.randn(param.shape, generator=gen) * scale).to(dtype)
 
 
-def _assert_optimizers_equal(opt_a: torch.optim.Optimizer, opt_b: torch.optim.Optimizer) -> None:
+def _assert_opts_equal(opt_a: torch.optim.Optimizer, opt_b: torch.optim.Optimizer) -> None:
     for g_a, g_b in zip(opt_a.param_groups, opt_b.param_groups, strict=True):
         for p_a, p_b in zip(g_a["params"], g_b["params"], strict=True):
             assert torch.equal(p_a.detach(), p_b.detach())
@@ -73,7 +72,111 @@ def _assert_optimizers_equal(opt_a: torch.optim.Optimizer, opt_b: torch.optim.Op
                     assert torch.equal(opt_a.state[p_a][key], opt_b.state[p_b][key])
 
 
-def _tiny_qwen(vocab: int = 64, **kw) -> Qwen3ForCausalLM:
+@pytest.mark.parametrize("grad_scale", [3.0, 0.05], ids=["clipped", "unclipped"])
+def test_dense_deferred_clip_fp32_parity(cpu_accelerator, grad_scale):
+    m_h, m_a = _make_model(FP32, 11), _make_model(FP32, 11)
+    opt_h, opt_a = AdamWBF16(m_h.named_parameters(), lr=1e-2), AdamWBF16(m_a.named_parameters(), lr=1e-2)
+    host = _DenseHost(m_h, opt_h)
+    assert "clip_grad_norm_" in getattr(host.accelerator.clip_grad_norm_, "__qualname__", "")
+    for step in range(3):
+        _assign_grads(m_h, grad_scale, 100 + step, FP32)
+        _assign_grads(m_a, grad_scale, 100 + step, FP32)
+        before = [p.grad.clone() for p in m_h.parameters()]
+        nh = host.accelerator.clip_grad_norm_(m_h.parameters(), MAX_NORM)
+        na = cpu_accelerator.clip_grad_norm_(m_a.parameters(), MAX_NORM)
+        _close(nh, na, rtol=1e-6, atol=0)
+        _close(opt_h._grad_scale, clip_coefficient(MAX_NORM, na).reshape(()), rtol=1e-6, atol=0)
+        assert all(torch.equal(p.grad, b) for p, b in zip(m_h.parameters(), before, strict=True))
+        opt_h.step()
+        opt_a.step()
+        assert opt_h._grad_scale is None
+        _assert_opts_equal(opt_h, opt_a)
+
+
+def test_dense_deferred_clip_bf16_fallback_and_guards(cpu_accelerator):
+    m_h, m_a = _make_model(BF16, 7), _make_model(BF16, 7)
+    opt_h, opt_a = AdamWBF16(m_h.named_parameters(), lr=1e-2), AdamWBF16(m_a.named_parameters(), lr=1e-2)
+    host = _DenseHost(m_h, opt_h)
+    _assign_grads(m_h, 0.02, 42, BF16)
+    _assign_grads(m_a, 0.02, 42, BF16)
+    nh = host.accelerator.clip_grad_norm_(m_h.parameters(), MAX_NORM)
+    na = cpu_accelerator.clip_grad_norm_(m_a.parameters(), MAX_NORM)
+    assert float(nh) <= MAX_NORM and torch.equal(opt_h._grad_scale, torch.tensor(1.0))
+    _close(nh, na.float(), rtol=1e-2, atol=0)
+    opt_h.step()
+    opt_a.step()
+    _assert_opts_equal(opt_h, opt_a)
+
+    m_ref = _make_model(BF16, 7)
+    opt_ref = AdamWBF16(m_ref.named_parameters(), lr=1e-2)
+    for ph, pr in zip(m_h.parameters(), m_ref.parameters(), strict=True):
+        pr.data.copy_(ph.data)
+        for k in ("exp_avg", "exp_avg_sq", "step"):
+            v = opt_h.state[ph][k]
+            opt_ref.state[pr][k] = v.clone() if isinstance(v, torch.Tensor) else v
+    for m in (m_h, m_ref, m_a):
+        _assign_grads(m, 4.0, 99, BF16)
+    nh = host.accelerator.clip_grad_norm_(m_h.parameters(), MAX_NORM)
+    ref_g = [p.grad for p in m_ref.parameters()]
+    n_ref = local_grad_norm_sq(ref_g, device=torch.device("cpu")).sqrt()
+    assert torch.equal(nh, n_ref) and torch.equal(opt_h._grad_scale, clip_coefficient(MAX_NORM, n_ref).reshape(()))
+    assert opt_h._grad_scale.bfloat16().float() != opt_h._grad_scale
+    scale_shards_to_max_norm_(ref_g, MAX_NORM, n_ref)
+    opt_h.step()
+    opt_ref.step()
+    _assert_opts_equal(opt_h, opt_ref)
+    _close(nh, cpu_accelerator.clip_grad_norm_(m_a.parameters(), MAX_NORM).float(), rtol=1e-2, atol=0)
+
+    # Disabled thresholds, fp16 scaler, non-L2 error, and cached clip params invalidation.
+    ms = _make_model(FP32)
+    os_ = AdamWBF16(ms.named_parameters(), lr=1e-2)
+    hs = _DenseHost(ms, os_, scaler=object())
+    _assign_grads(ms, 3.0, 13, FP32)
+    before = [p.grad.clone() for p in ms.parameters()]
+    for disabled in (0.0, -1.0, float("inf")):
+        assert float(hs.accelerator.clip_grad_norm_(ms.parameters(), disabled)) > 0.0 and os_._grad_scale is None
+        assert all(torch.equal(p.grad, b) for p, b in zip(ms.parameters(), before, strict=True))
+    assert hs.unscale_calls == 3
+    with pytest.raises(ValueError, match="norm_type=2 only"):
+        hs.accelerator.clip_grad_norm_(ms.parameters(), MAX_NORM, norm_type=1)
+
+    mc = nn.Sequential(nn.Linear(4, 4), nn.Linear(4, 4))
+    hc = _DenseHost(mc, AdamWBF16(mc.named_parameters(), lr=1e-2))
+    assert len(hc._cached_clip_params(mc)) == 4
+    mc[0].weight.requires_grad_(False)
+    assert len(hc._cached_clip_params(mc)) == 3
+    mc[0].weight.requires_grad_(True)
+    new_w = nn.Parameter(torch.randn_like(mc[0].weight))
+    mc[0].weight = new_w
+    assert hc._cached_clip_params(mc)[0] is new_w
+    hc._fsdp_wrapped = True
+    other_w = nn.Parameter(torch.randn_like(mc[0].weight))
+    mc[0].weight = other_w
+    assert hc._cached_clip_params(mc)[0] is other_w
+
+
+@pytest.mark.parametrize("optimizer_cls", (torch.optim.AdamW, torch.optim.SGD))
+def test_dense_clip_falls_back_to_inplace_for_non_deferring_optimizers(cpu_accelerator, optimizer_cls):
+    m_h, m_a = _make_model(FP32, 5), _make_model(FP32, 5)
+    opt_h, opt_a = optimizer_cls(m_h.parameters(), lr=1e-2), optimizer_cls(m_a.parameters(), lr=1e-2)
+    host = _DenseHost(m_h, opt_h)
+    _assign_grads(m_h, 3.0, 55, FP32)
+    _assign_grads(m_a, 3.0, 55, FP32)
+    _close(
+        host.accelerator.clip_grad_norm_(m_h.parameters(), MAX_NORM),
+        cpu_accelerator.clip_grad_norm_(m_a.parameters(), MAX_NORM),
+        rtol=1e-6,
+        atol=0,
+    )
+    assert all(torch.equal(ph.grad, pa.grad) for ph, pa in zip(m_h.parameters(), m_a.parameters(), strict=True))
+    opt_h.step()
+    opt_a.step()
+    _assert_opts_equal(opt_h, opt_a)
+
+
+def test_sft_trainer_1gpu_dense_defers_clip_and_skips_nonfinite_steps(tmp_path):
+    torch.manual_seed(0)
+    vocab = len(OFFLINE_VOCAB)
     cfg = Qwen3Config(
         hidden_size=32,
         intermediate_size=64,
@@ -82,133 +185,34 @@ def _tiny_qwen(vocab: int = 64, **kw) -> Qwen3ForCausalLM:
         num_key_value_heads=2,
         head_dim=8,
         vocab_size=vocab,
-        **kw,
+        pad_token_id=0,
+        eos_token_id=1,
     )
-    return Qwen3ForCausalLM(cfg)
-
-
-def test_single_gpu_dense_mode_wires_deferred_clip_on_accelerator():
-    model = _make_model(BF16)
-    host = _DenseHost(model, AdamWBF16(model.named_parameters(), lr=1e-2))
-    assert host.accelerator.clip_grad_norm_ is not None
-    assert "clip_grad_norm_" in getattr(host.accelerator.clip_grad_norm_, "__qualname__", "")
-
-
-@pytest.mark.parametrize("grad_scale", [3.0, 0.05], ids=["clipped", "unclipped"])
-def test_dense_deferred_clip_matches_accelerate_bit_for_bit_on_fp32(cpu_accelerator, grad_scale):
-    m_halo, m_acc = _make_model(FP32, seed=11), _make_model(FP32, seed=11)
-    opt_halo, opt_acc = AdamWBF16(m_halo.named_parameters(), lr=1e-2), AdamWBF16(m_acc.named_parameters(), lr=1e-2)
-    host = _DenseHost(m_halo, opt_halo)
-    for step in range(3):
-        _assign_grads(m_halo, grad_scale, seed=100 + step, dtype=FP32)
-        _assign_grads(m_acc, grad_scale, seed=100 + step, dtype=FP32)
-        before = [p.grad.clone() for p in m_halo.parameters()]
-        norm_h = host.accelerator.clip_grad_norm_(m_halo.parameters(), MAX_NORM)
-        norm_a = cpu_accelerator.clip_grad_norm_(m_acc.parameters(), MAX_NORM)
-        _close(norm_h, norm_a, rtol=1e-6, atol=0)
-        _close(opt_halo._grad_scale, clip_coefficient(MAX_NORM, norm_a).reshape(()), rtol=1e-6, atol=0)
-        assert all(torch.equal(p.grad, b) for p, b in zip(m_halo.parameters(), before, strict=True))
-        opt_halo.step()
-        opt_acc.step()
-        assert opt_halo._grad_scale is None
-        _assert_optimizers_equal(opt_halo, opt_acc)
-
-
-def test_dense_deferred_clip_bf16_parity_unclipped_with_accelerate_and_clipped_with_fp32_norm(cpu_accelerator):
-    m_halo, m_acc = _make_model(BF16, seed=7), _make_model(BF16, seed=7)
-    opt_halo, opt_acc = AdamWBF16(m_halo.named_parameters(), lr=1e-2), AdamWBF16(m_acc.named_parameters(), lr=1e-2)
-    host = _DenseHost(m_halo, opt_halo)
-
-    # 1. Unclipped bf16 matches Accelerate bit-for-bit.
-    _assign_grads(m_halo, 0.02, seed=42, dtype=BF16)
-    _assign_grads(m_acc, 0.02, seed=42, dtype=BF16)
-    norm_h = host.accelerator.clip_grad_norm_(m_halo.parameters(), MAX_NORM)
-    norm_a = cpu_accelerator.clip_grad_norm_(m_acc.parameters(), MAX_NORM)
-    assert float(norm_h) <= MAX_NORM and torch.equal(opt_halo._grad_scale, torch.tensor(1.0))
-    _close(norm_h, norm_a.float(), rtol=1e-2, atol=0)
-    opt_halo.step()
-    opt_acc.step()
-    _assert_optimizers_equal(opt_halo, opt_acc)
-
-    # 2. Clipped bf16 matches fp32-norm in-place clip + AdamWBF16.step() bit-for-bit.
-    m_ref = _make_model(BF16, seed=7)
-    opt_ref = AdamWBF16(m_ref.named_parameters(), lr=1e-2)
-    for ph, pr in zip(m_halo.parameters(), m_ref.parameters(), strict=True):
-        pr.data.copy_(ph.data)
-        for k in ("exp_avg", "exp_avg_sq", "step"):
-            v = opt_halo.state[ph][k]
-            opt_ref.state[pr][k] = v.clone() if isinstance(v, torch.Tensor) else v
-    for m in (m_halo, m_ref, m_acc):
-        _assign_grads(m, 4.0, seed=99, dtype=BF16)
-    norm_h = host.accelerator.clip_grad_norm_(m_halo.parameters(), MAX_NORM)
-    ref_grads = [p.grad for p in m_ref.parameters()]
-    norm_ref = local_grad_norm_sq(ref_grads, device=torch.device("cpu")).sqrt()
-    assert torch.equal(norm_h, norm_ref)
-    assert torch.equal(opt_halo._grad_scale, clip_coefficient(MAX_NORM, norm_ref).reshape(()))
-    assert opt_halo._grad_scale.bfloat16().float() != opt_halo._grad_scale
-    scale_shards_to_max_norm_(ref_grads, MAX_NORM, norm_ref)
-    opt_halo.step()
-    opt_ref.step()
-    _assert_optimizers_equal(opt_halo, opt_ref)
-    _close(norm_h, cpu_accelerator.clip_grad_norm_(m_acc.parameters(), MAX_NORM).float(), rtol=1e-2, atol=0)
-
-
-@pytest.mark.parametrize("optimizer_cls", (torch.optim.AdamW, torch.optim.SGD))
-def test_dense_clip_falls_back_to_inplace_for_non_deferring_optimizers(cpu_accelerator, optimizer_cls):
-    m_halo, m_acc = _make_model(FP32, seed=5), _make_model(FP32, seed=5)
-    opt_halo, opt_acc = optimizer_cls(m_halo.parameters(), lr=1e-2), optimizer_cls(m_acc.parameters(), lr=1e-2)
-    host = _DenseHost(m_halo, opt_halo)
-    _assign_grads(m_halo, 3.0, seed=55, dtype=FP32)
-    _assign_grads(m_acc, 3.0, seed=55, dtype=FP32)
-    nh = host.accelerator.clip_grad_norm_(m_halo.parameters(), MAX_NORM)
-    na = cpu_accelerator.clip_grad_norm_(m_acc.parameters(), MAX_NORM)
-    _close(nh, na, rtol=1e-6, atol=0)
-    assert all(torch.equal(ph.grad, pa.grad) for ph, pa in zip(m_halo.parameters(), m_acc.parameters(), strict=True))
-    opt_halo.step()
-    opt_acc.step()
-    _assert_optimizers_equal(opt_halo, opt_acc)
-
-
-def test_dense_clip_respects_disabled_threshold_non_l2_and_fp16_scaler():
-    model = _make_model(FP32)
-    opt = AdamWBF16(model.named_parameters(), lr=1e-2)
-    host = _DenseHost(model, opt, scaler=object())
-    _assign_grads(model, 3.0, seed=13, dtype=FP32)
-    before = [p.grad.clone() for p in model.parameters()]
-    for disabled in (0.0, -1.0, float("inf")):
-        assert float(host.accelerator.clip_grad_norm_(model.parameters(), disabled)) > 0.0 and opt._grad_scale is None
-        assert all(torch.equal(p.grad, b) for p, b in zip(model.parameters(), before, strict=True))
-    assert host.unscale_calls == 3
-    with pytest.raises(ValueError, match="norm_type=2 only"):
-        host.accelerator.clip_grad_norm_(model.parameters(), MAX_NORM, norm_type=1)
-
-
-def test_sft_trainer_1gpu_dense_defers_clip_and_skips_nonfinite_steps(tmp_path):
-    torch.manual_seed(0)
-    vocab = len(OFFLINE_VOCAB)
-    model = _tiny_qwen(vocab=vocab, pad_token_id=0, eos_token_id=1)
+    model = Qwen3ForCausalLM(cfg)
     rows = [[3 + (i + j) % (vocab - 3) for j in range(16)] for i in range(16)]
-    kw = {
-        "output_dir": str(tmp_path),
-        "use_cpu": True,
-        "bf16": False,
-        "max_length": 16,
-        "per_device_train_batch_size": 2,
-    }
-    kw.update(
-        max_steps=4, max_grad_norm=0.25, logging_steps=1, logging_nan_inf_filter=False, gradient_checkpointing=False
+    sft_args = SFTConfig(
+        output_dir=str(tmp_path),
+        use_cpu=True,
+        bf16=False,
+        max_length=16,
+        per_device_train_batch_size=2,
+        max_steps=4,
+        max_grad_norm=0.25,
+        logging_steps=1,
+        logging_nan_inf_filter=False,
+        gradient_checkpointing=False,
+        use_liger_kernel=False,
+        dataloader_num_workers=0,
+        save_strategy="no",
+        report_to="none",
+        disable_tqdm=True,
     )
-    kw.update(
-        use_liger_kernel=False, dataloader_num_workers=0, save_strategy="no", report_to="none", disable_tqdm=True
-    )
-    par = make_parallelism_config(world_size=1, gpus_per_node=1)
-    ds = Dataset.from_dict({"input_ids": rows})
     trainer = DistributedSFTTrainer(
         model=model,
-        args=SFTConfig(**kw),
-        train_dataset=ds,
+        args=sft_args,
+        train_dataset=Dataset.from_dict({"input_ids": rows}),
         processing_class=make_offline_tokenizer(),
-        parallelism_config=par,
+        parallelism_config=make_parallelism_config(world_size=1, gpus_per_node=1),
         bf16_optimizer=True,
     )
     assert getattr(trainer.accelerator.clip_grad_norm_, "__func__", None) is not Accelerator.clip_grad_norm_
@@ -239,27 +243,6 @@ def test_sft_trainer_1gpu_dense_defers_clip_and_skips_nonfinite_steps(tmp_path):
     assert inner_opt._grad_scale is None and trainer._nonfinite_steps_skipped == 1 and poisoned
     assert all(torch.isfinite(p).all() for p in trainer.model.parameters())
     assert [int(inner_opt.state[p]["step"]) for p in trainer.model.parameters() if p in inner_opt.state][0] == 3
-
-
-def test_cached_clip_params_tracks_requires_grad_param_swap_and_fsdp():
-    model = nn.Sequential(nn.Linear(4, 4), nn.Linear(4, 4))
-    host = _DenseHost(model, AdamWBF16(model.named_parameters(), lr=1e-2))
-    assert len(host._cached_clip_params(model)) == 4
-    model[0].weight.requires_grad_(False)
-    assert len(host._cached_clip_params(model)) == 3
-    model[0].weight.requires_grad_(True)
-    assert len(host._cached_clip_params(model)) == 4
-
-    # Replacing the first parameter invalidates the cache without external hooks.
-    new_w = nn.Parameter(torch.randn_like(model[0].weight))
-    model[0].weight = new_w
-    assert host._cached_clip_params(model)[0] is new_w
-
-    # FSDP-wrapped runs bypass caching completely.
-    host._fsdp_wrapped = True
-    other_w = nn.Parameter(torch.randn_like(model[0].weight))
-    model[0].weight = other_w
-    assert host._cached_clip_params(model)[0] is other_w
 
 
 if __name__ == "__main__":

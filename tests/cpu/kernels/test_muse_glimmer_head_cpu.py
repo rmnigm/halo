@@ -28,18 +28,13 @@ BF16, FP16, FP32 = torch.bfloat16, torch.float16, torch.float32
 _close = torch.testing.assert_close
 
 
-def _liger_geom(bt: int, h: int, v: int, c: int) -> tuple[int, int]:
-    chunk = min(triton.next_power_of_2(triton.cdiv(bt, triton.cdiv(v, c * h))), bt)
-    return chunk, triton.cdiv(bt, chunk)
-
-
 def _hl(h, w, labels, *, mult=0.25, softcap=5.0, **kw):
     return _mgh.fused_muse_head_loss(h, w, labels, output_multiplier=mult, softcap=softcap, **kw)
 
 
 def _fake_liger_flce(recorded: list[dict]):
     def _impl(x, w, target, **kw):
-        recorded.append({"input_shape": tuple(x.shape), "target_shape": tuple(target.shape), **kw})
+        recorded.append({"input_shape": tuple(x.shape), **kw})
         logits = F.linear(x.float(), w.float(), kw.get("bias"))
         if (sc := kw.get("softcap")) is not None:
             logits = sc * torch.tanh(logits / sc)
@@ -49,9 +44,8 @@ def _fake_liger_flce(recorded: list[dict]):
         n_valid = int(valid.sum().item())
         if n_valid == 0:
             loss = (x.sum() * 0.0).float() + ((w.sum() * 0.0).float() if w.requires_grad else 0.0)
-        preds = logits.detach().argmax(dim=-1)
         acc = (
-            (((preds == target) & valid).float().sum() / n_valid) + (loss * 0.0)
+            (((logits.detach().argmax(dim=-1) == target) & valid).float().sum() / n_valid) + (loss * 0.0)
             if kw.get("return_token_accuracy")
             else None
         )
@@ -60,31 +54,32 @@ def _fake_liger_flce(recorded: list[dict]):
     return _impl
 
 
-def _make_head_batch(seed: int, seq: int, hidden: int, vocab: int, dtype: torch.dtype, mult: float = 0.25, softcap: float = 5.0):
+def _make_batch(seed: int, seq: int, hidden: int, vocab: int, dt: torch.dtype, mult=0.25, softcap=5.0):
     torch.manual_seed(seed)
-    h = torch.randn(1, seq, hidden, dtype=dtype) * (1.5 if dtype == BF16 else 1.0)
-    w, labels = torch.randn(vocab, hidden, dtype=dtype) * 0.4, torch.randint(0, vocab, (1, seq), dtype=torch.long)
+    h = torch.randn(1, seq, hidden, dtype=dt) * (1.5 if dt == BF16 else 1.0)
+    w, labels = torch.randn(vocab, hidden, dtype=dt) * 0.4, torch.randint(0, vocab, (1, seq), dtype=torch.long)
     with torch.no_grad():
         top = ((h[:, :-1, :].float() * mult) @ w.float().T).argmax(dim=-1)
     pos = torch.arange(seq - 1)
     labels[:, 1:] = torch.where(pos % 3 == 0, top, labels[:, 1:])
     labels[:, 1:] = torch.where(pos % 2 == 0, torch.full_like(labels[:, 1:], LABEL_IGNORE_INDEX), labels[:, 1:])
-    shift_t = labels[:, 1:].reshape(-1)
-    valid = shift_t != LABEL_IGNORE_INDEX
+    st = labels[:, 1:].reshape(-1)
+    valid = st != LABEL_IGNORE_INDEX
     n_valid = int(valid.sum().item())
-    ref_h = h.float().clone().requires_grad_(True)
-    rl = softcap * torch.tanh(F.linear(ref_h[:, :-1, :] * mult, w.float()) / softcap)
-    ref_loss = F.cross_entropy(rl.reshape(-1, vocab), shift_t, ignore_index=LABEL_IGNORE_INDEX, reduction="sum") / float(n_valid)
-    ref_loss.backward()
-    ref_acc = ((rl.detach().reshape(-1, vocab).argmax(dim=-1) == shift_t) & valid).sum().float() / float(n_valid)
-    return h, w, labels, n_valid, ref_h, ref_loss, ref_acc
+    rh = h.float().clone().requires_grad_(True)
+    rl = softcap * torch.tanh(F.linear(rh[:, :-1, :] * mult, w.float()) / softcap)
+    r_loss = F.cross_entropy(rl.reshape(-1, vocab), st, ignore_index=LABEL_IGNORE_INDEX, reduction="sum") / n_valid
+    r_loss.backward()
+    r_acc = ((rl.detach().reshape(-1, vocab).argmax(dim=-1) == st) & valid).sum().float() / n_valid
+    return h, w, labels, n_valid, rh, r_loss, r_acc
 
 
 @pytest.mark.parametrize("elem_size,exp_chunk", [(2, 2048), (4, 1024)], ids=["bf16", "fp32"])
 def test_resolve_chunk_sizes_bound_logits(elem_size, exp_chunk):
     for bt in (1, 1024, 2048, 4096, 8192, 16384, 32768):
         c = _mgh._resolve_chunk_mem_const(bt, _H, _V, elem_size)
-        chunk, n_chunks = _liger_geom(bt, _H, _V, c)
+        chunk = min(triton.next_power_of_2(triton.cdiv(bt, triton.cdiv(_V, c * _H))), bt)
+        n_chunks = triton.cdiv(bt, chunk)
         assert isinstance(c, int) and c >= 1
         if bt <= exp_chunk:
             assert n_chunks == 1 and chunk == bt
@@ -97,29 +92,29 @@ def test_resolve_chunk_sizes_bound_logits(elem_size, exp_chunk):
         assert _mgh._resolve_quantized_chunk_size(bt, _V, 2, needs_quantized_bwd=need_fp8) == exp
 
 
-def test_sparse_compaction_matches_reference_and_respects_gates():
+def test_sparse_compaction_matches_reference_and_gates():
     assert _mgh._SPARSE_COMPACTION_MIN_TOKENS == 2048
-    base_h, base_w, labels, n_valid, ref_h, ref_loss, ref_acc = _make_head_batch(7, 2064, 32, 64, FP32)
+    bh, bw, labels, n_valid, rh, r_loss, r_acc = _make_batch(7, 2064, 32, 64, FP32)
     rec: list[dict] = []
-    h, w = base_h.clone().requires_grad_(True), base_w.clone().requires_grad_(False)
+    h, w = bh.clone().requires_grad_(True), bw.clone().requires_grad_(False)
     with patch.object(_mgh, "liger_fused_linear_cross_entropy", _fake_liger_flce(rec)):
         loss, acc = _hl(h, w, labels, num_items_in_batch=n_valid, sparse_compaction=True)
     loss.backward()
     assert rec[0]["input_shape"] == (n_valid, 32) and rec[0]["return_token_accuracy"]
-    assert not acc.requires_grad and acc.dtype == FP32 and torch.count_nonzero(h.grad[:, -1, :]) == 0 and w.grad is None
-    _close(loss, ref_loss, atol=1e-5, rtol=1e-5)
-    _close(acc, ref_acc, atol=1e-6, rtol=1e-6)
-    _close(h.grad, ref_h.grad, atol=1e-5, rtol=1e-5)
+    assert (
+        not acc.requires_grad and acc.dtype == FP32 and torch.count_nonzero(h.grad[:, -1, :]) == 0 and w.grad is None
+    )
+    _close(loss, r_loss, atol=1e-5, rtol=1e-5)
+    _close(acc, r_acc, atol=1e-6, rtol=1e-6)
+    _close(h.grad, rh.grad, atol=1e-5, rtol=1e-5)
 
-    # Below threshold (including 1024) or trainable weight disables compaction.
     rec_s, rec_tw = [], []
     with patch.object(_mgh, "liger_fused_linear_cross_entropy", _fake_liger_flce(rec_s)):
-        _hl(base_h[:, :1024, :].clone().requires_grad_(True), w, labels[:, :1024], sparse_compaction=True)
+        _hl(bh[:, :1024, :].clone().requires_grad_(True), w, labels[:, :1024], sparse_compaction=True)
     assert rec_s[0]["input_shape"] == (1023, 32)
-    h_tw, w_tw = base_h.clone().requires_grad_(True), base_w.clone().requires_grad_(True)
+    h_tw, w_tw = bh.clone().requires_grad_(True), bw.clone().requires_grad_(True)
     with patch.object(_mgh, "liger_fused_linear_cross_entropy", _fake_liger_flce(rec_tw)):
-        loss_tw, _ = _hl(h_tw, w_tw, labels, sparse_compaction=True)
-    loss_tw.backward()
+        _hl(h_tw, w_tw, labels, sparse_compaction=True)[0].backward()
     assert rec_tw[0]["input_shape"] == (2063, 32) and w_tw.grad is not None and w_tw.grad.norm() > 0
 
 
@@ -154,12 +149,12 @@ def test_empty_targets_hook_and_kwarg_fallbacks():
                 assert not _mghf._can_fuse_lm_head(head)
             finally:
                 handle.remove()
-        legacy_head = nn.Linear(16, 32, bias=False, dtype=BF16)
+        legacy = nn.Linear(16, 32, bias=False, dtype=BF16)
         with warnings.catch_warnings():
             warnings.simplefilter("ignore", FutureWarning)
-            lh = legacy_head.register_backward_hook(lambda *_a: None)
+            lh = legacy.register_backward_hook(lambda *_a: None)
         try:
-            assert not _mghf._can_fuse_lm_head(legacy_head)
+            assert not _mghf._can_fuse_lm_head(legacy)
         finally:
             lh.remove()
 
@@ -178,32 +173,49 @@ def test_empty_targets_hook_and_kwarg_fallbacks():
             patch.object(model.model, "forward", return_value=SimpleNamespace(last_hidden_state=stub_h)),
             patch.object(_mghf, "_can_fuse_lm_head", return_value=True),
             patch.object(torch.Tensor, "is_cuda", True),
-            patch.object(_mghf, "fused_muse_head_loss", side_effect=lambda *a, **kw: (called_fused.append(kw), (torch.tensor(0.0, requires_grad=True), torch.tensor(1.0)))[1]),
+            patch.object(
+                _mghf,
+                "fused_muse_head_loss",
+                side_effect=lambda *a, **kw: (
+                    called_fused.append(kw),
+                    (torch.tensor(0.0, requires_grad=True), torch.tensor(1.0)),
+                )[1],
+            ),
         ):
             model(input_ids=ids, labels=ids, ignore_index=-100, label_smoothing=0.0)
             model(input_ids=ids, labels=ids, ignore_index=0)
             model(input_ids=ids, labels=ids, label_smoothing=0.1)
-            assert len(called_fused) == 1 and called_orig[0]["ignore_index"] == 0 and called_orig[1]["label_smoothing"] == 0.1
+            assert (
+                len(called_fused) == 1
+                and called_orig[0]["ignore_index"] == 0
+                and called_orig[1]["label_smoothing"] == 0.1
+            )
     finally:
         cls.forward = orig_fwd
 
 
 def test_frozen_fp8_head_parity_lifecycle_and_fp16_scaler():
-    base_h, base_w, labels, _, ref_h, ref_loss, ref_acc = _make_head_batch(17, 140, 32, 64, BF16)
-    fp8_w, empty_w = FrozenFP8Weight.from_tensor(base_w), torch.empty((0,), dtype=BF16)
+    bh, bw, labels, _, rh, r_loss, r_acc = _make_batch(17, 140, 32, 64, BF16)
+    fp8_w, empty_w = FrozenFP8Weight.from_tensor(bw), torch.empty((0,), dtype=BF16)
     with patch.object(_mgh, "_resolve_quantized_chunk_size", return_value=16):
-        h = base_h.clone().requires_grad_(True)
+        h = bh.clone().requires_grad_(True)
         loss, acc = _hl(h, empty_w, labels, sparse_compaction=True, quantized_weight=fp8_w)
         loss.backward()
-    assert abs(loss.item() - ref_loss.item()) <= 5e-2 * max(abs(ref_loss.item()), 1.0)
-    assert abs(acc.item() - ref_acc.item()) <= 5e-2 and torch.count_nonzero(h.grad[:, -1, :]) == 0
-    assert ((h.grad[:, :-1, :].float() - ref_h.grad[:, :-1, :]).norm() / ref_h.grad[:, :-1, :].norm()).item() < 0.08
+    assert abs(loss.item() - r_loss.item()) <= 5e-2 * max(abs(r_loss.item()), 1.0)
+    assert abs(acc.item() - r_acc.item()) <= 5e-2 and torch.count_nonzero(h.grad[:, -1, :]) == 0
+    assert ((h.grad[:, :-1, :].float() - rh.grad[:, :-1, :]).norm() / rh.grad[:, :-1, :].norm()).item() < 0.08
 
-    # Lifecycle & tied-embedding exclusion.
     model = tiny_family_model(TINY_DENSE_FAMILIES["muse_glimmer"]).bfloat16().train()
-    orig_w, x = model.lm_head.weight.detach().clone(), torch.randn(1, 4, model.config.text_config.hidden_size, dtype=BF16)
+    orig_w, x = (
+        model.lm_head.weight.detach().clone(),
+        torch.randn(1, 4, model.config.text_config.hidden_size, dtype=BF16),
+    )
     orig_res = _pl.resolve_packable_projections
-    with patch.object(_mghf, "resolve_packable_projections", side_effect=lambda o, a, p, i, **kw: orig_res(o, a, p, i, require_cuda=False, use_fp8=True)):
+    with patch.object(
+        _mghf,
+        "resolve_packable_projections",
+        side_effect=lambda o, a, p, i, **kw: orig_res(o, a, p, i, require_cuda=False, use_fp8=True),
+    ):
         assert _mghf._resolve_quantized_lm_head(model, model.lm_head, x) is None
         model.lm_head.weight.requires_grad_(False)
         fp8_base = _mghf._resolve_quantized_lm_head(model, model.lm_head, x)
@@ -216,11 +228,13 @@ def test_frozen_fp8_head_parity_lifecycle_and_fp16_scaler():
         model.set_input_embeddings(ModulesToSaveWrapper(model.get_input_embeddings(), adapter_name="default"))
         assert _mghf._resolve_quantized_lm_head(model, model.lm_head, x) is None
 
-    # FP16 GradScaler overflow guard on ignored tokens.
     h16 = (torch.randn(1, 16, 32, dtype=FP16) * 0.5).requires_grad_(True)
     lbl16 = torch.randint(0, 64, (1, 16), dtype=torch.long)
     lbl16[:, 1::2] = LABEL_IGNORE_INDEX
-    l16, _ = _hl(h16, torch.empty((0,), dtype=FP16), lbl16, num_items_in_batch=1, sparse_compaction=False, quantized_weight=FrozenFP8Weight.from_tensor(torch.randn(64, 32, dtype=FP16) * 0.1))
+    qw16 = FrozenFP8Weight.from_tensor(torch.randn(64, 32, dtype=FP16) * 0.1)
+    l16, _ = _hl(
+        h16, torch.empty((0,), dtype=FP16), lbl16, num_items_in_batch=1, sparse_compaction=False, quantized_weight=qw16
+    )
     (l16 * 65536.0).backward()
     assert torch.isfinite(h16.grad).all() and torch.count_nonzero(h16.grad[:, -1, :]) == 0 and h16.grad.abs().max() > 0
 

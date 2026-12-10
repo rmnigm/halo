@@ -12,17 +12,19 @@ from transformers import TrainerCallback
 from halo.callbacks import media_offload
 from halo.callbacks.factory import build_run_callbacks
 from halo.callbacks.media_offload import UnusedMediaOffloadCallback
+from halo.env import env_pinned
 from tests.common.parallelism import make_parallelism_config
 
 _NO_PAR = make_parallelism_config(world_size=1, gpus_per_node=1)
-_A_KW = {"enable_efficiency_metrics": False, "enable_moe_metrics": False, "enable_torch_profiler": False}
-_A_KW.update(
+_ARGS = SimpleNamespace(
+    enable_efficiency_metrics=False,
+    enable_moe_metrics=False,
+    enable_torch_profiler=False,
     gradient_checkpointing_plan="off",
     router_balancing_rate=1e-3,
     num_full_model_params=None,
     report_mfu_diagnostics=False,
 )
-_ARGS = SimpleNamespace(**_A_KW)
 
 
 class _GenerateStandIn(TrainerCallback):
@@ -59,52 +61,45 @@ def _patch_offload(monkeypatch, model: _CompositeModel):
 
     monkeypatch.setattr(media_offload, "_is_plain_cuda_tensor", lambda t: type(t.data) is torch.Tensor)
     monkeypatch.setattr(media_offload, "_empty_cuda_cache", lambda: clears.append(1))
+    monkeypatch.setattr(media_offload, "_find_cuda_input_device", lambda _o: torch.device("cpu"))
     monkeypatch.setattr(nn.Module, "to", tracking_to)
     return moved, clears
 
 
-def test_offload_moves_only_frozen_plain_media_modules_and_restores_once(monkeypatch):
+def test_offload_guards_lazy_restore_and_train_end(monkeypatch):
     model = _CompositeModel(trainable_projector=True)
     moved, clears = _patch_offload(monkeypatch, model)
     cb = UnusedMediaOffloadCallback()
     cb.on_train_begin(None, None, None, model=model)
-    assert cb.offloaded_modules == ["vision_tower"] and moved == [("vision_tower", "cpu")] and len(clears) == 1
     cb.on_train_begin(None, None, None, model=model)
-    assert moved == [("vision_tower", "cpu")] and len(clears) == 1
+    assert cb.offloaded_modules == ["vision_tower"] and moved == [("vision_tower", "cpu")] and len(clears) == 1
 
-    monkeypatch.setattr(media_offload, "_find_cuda_input_device", lambda _o: torch.device("cpu"))
     x = torch.randn(2, 4)
     model.vision_tower(x)
-    assert moved == [("vision_tower", "cpu"), ("vision_tower", "cpu")]
     model.vision_tower(x)
-    assert len(moved) == 2
+    assert moved == [("vision_tower", "cpu"), ("vision_tower", "cpu")]
 
-    # Tensor subclasses (like FSDP2 DTensor) are skipped.
-    m_sub = _CompositeModel(trainable_projector=False)
+    m_sub = _CompositeModel()
     m_sub.vision_tower.weight = nn.Parameter(_SubTensor(torch.zeros(4, 4)), requires_grad=False)
     cb_sub = UnusedMediaOffloadCallback()
     cb_sub.on_train_begin(None, None, None, model=m_sub)
     assert cb_sub.offloaded_modules == ["vision_projection"]
 
-
-def test_offload_restores_remaining_modules_and_removes_hooks_on_train_end(monkeypatch):
-    model = _CompositeModel(trainable_projector=False)
-    moved, _ = _patch_offload(monkeypatch, model)
-    cb = UnusedMediaOffloadCallback()
-    cb.on_train_begin(None, None, None, model=model)
-    assert cb.offloaded_modules == ["vision_tower", "vision_projection"]
-    assert len(model.vision_tower._forward_pre_hooks) == len(model.vision_projection._forward_pre_hooks) == 1
-
-    monkeypatch.setattr(media_offload, "_find_cuda_input_device", lambda _o: torch.device("cpu"))
-    model.vision_tower(torch.randn(2, 4))
-    assert not model.vision_tower._forward_pre_hooks and len(model.vision_projection._forward_pre_hooks) == 1
-    before_end = len(moved)
-    cb.on_train_end(None, None, None, model=model)
-    assert moved[before_end:] == [("vision_projection", "cpu")]
-    assert not model.vision_projection._forward_pre_hooks and cb.offloaded_modules == []
-    snap = list(moved)
-    cb.on_train_end(None, None, None, model=model)
-    assert moved == snap
+    m2 = _CompositeModel()
+    moved2, _ = _patch_offload(monkeypatch, m2)
+    cb2 = UnusedMediaOffloadCallback()
+    cb2.on_train_begin(None, None, None, model=m2)
+    assert cb2.offloaded_modules == ["vision_tower", "vision_projection"]
+    assert len(m2.vision_tower._forward_pre_hooks) == len(m2.vision_projection._forward_pre_hooks) == 1
+    m2.vision_tower(x)
+    assert not m2.vision_tower._forward_pre_hooks and len(m2.vision_projection._forward_pre_hooks) == 1
+    before_end = len(moved2)
+    cb2.on_train_end(None, None, None, model=m2)
+    assert moved2[before_end:] == [("vision_projection", "cpu")] and not m2.vision_projection._forward_pre_hooks
+    assert cb2.offloaded_modules == []
+    snap = list(moved2)
+    cb2.on_train_end(None, None, None, model=m2)
+    assert moved2 == snap
 
 
 def test_factory_installs_media_offload_only_on_text_only_vlm_runs(monkeypatch):
@@ -116,15 +111,15 @@ def test_factory_installs_media_offload_only_on_text_only_vlm_runs(monkeypatch):
     cfg = SimpleNamespace(logging_steps=1, gradient_accumulation_steps=1, gradient_checkpointing=False)
 
     def has_offload(m, **kw):
-        cbs = build_run_callbacks(_ARGS, cfg, m, _NO_PAR, balancing_mode="none", **kw)
-        return any(isinstance(cb, UnusedMediaOffloadCallback) for cb in cbs)
+        return any(
+            isinstance(cb, UnusedMediaOffloadCallback)
+            for cb in build_run_callbacks(_ARGS, cfg, m, _NO_PAR, balancing_mode="none", **kw)
+        )
 
     monkeypatch.delenv("HALO_OFFLOAD_UNUSED_VISION", raising=False)
     assert has_offload(model, multimodal_rows=False, trainer_cls=plain)
-    monkeypatch.setenv("HALO_OFFLOAD_UNUSED_VISION", "0")
-    assert not has_offload(model, multimodal_rows=False, trainer_cls=plain)
-    monkeypatch.delenv("HALO_OFFLOAD_UNUSED_VISION")
-
+    with env_pinned("HALO_OFFLOAD_UNUSED_VISION", "0"):
+        assert not has_offload(model, multimodal_rows=False, trainer_cls=plain)
     blocked = (
         {},
         {"multimodal_rows": None},

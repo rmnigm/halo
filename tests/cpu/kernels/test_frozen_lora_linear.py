@@ -59,7 +59,9 @@ def _build_peft(hidden=64, inter=128, dtype=BF16, lora_dropout=0.0, lora_bias=Fa
     for p in base.parameters():
         p.requires_grad_(False)
     pat = pattern or r"(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))"
-    pm = get_peft_model(base, LoraConfig(r=8, lora_alpha=16, lora_dropout=lora_dropout, lora_bias=lora_bias, target_modules=pat)).train()
+    pm = get_peft_model(
+        base, LoraConfig(r=8, lora_alpha=16, lora_dropout=lora_dropout, lora_bias=lora_bias, target_modules=pat)
+    ).train()
     with torch.no_grad():
         for n, p in pm.named_parameters():
             if "lora_B" in n:
@@ -68,7 +70,11 @@ def _build_peft(hidden=64, inter=128, dtype=BF16, lora_dropout=0.0, lora_bias=Fa
 
 
 def _base_weight_bytes(module: nn.Module) -> int:
-    seen = {p.untyped_storage().data_ptr(): p.untyped_storage().nbytes() for n, p in module.named_parameters() if "lora_" not in n}
+    seen = {
+        p.untyped_storage().data_ptr(): p.untyped_storage().nbytes()
+        for n, p in module.named_parameters()
+        if "lora_" not in n
+    }
     fp8_b = 0
     for mod in module.modules():
         for attr in getattr(mod, "_halo_packed_cache_attrs", ()):
@@ -101,7 +107,11 @@ def test_fp8_primitives_env_and_sm120_nan_ptx():
     assert float(w_scale[7, 0]) == pytest.approx(fl.FP8_SCALE_EPS) and w_fp8[7].float().abs().max() == 0
     assert fro_rel_err(fl.dequantize_rowwise_fp8(w_fp8, w_scale, BF16), w) < 0.03
     w_col = fl.transpose_fp8_col_major(w_fp8)
-    assert w_col.shape == (48, 64) and w_col.stride() == (1, 48) and torch.equal(w_col.view(torch.uint8), w_fp8.view(torch.uint8))
+    assert (
+        w_col.shape == (48, 64)
+        and w_col.stride() == (1, 48)
+        and torch.equal(w_col.view(torch.uint8), w_fp8.view(torch.uint8))
+    )
 
     w0, w1 = torch.randn(32, 64, dtype=BF16), torch.randn(48, 64, dtype=BF16)
     fs, fc = fl.FrozenFP8Weight.from_slices((w0, w1)), fl.FrozenFP8Weight.from_tensor(torch.cat([w0, w1], dim=0))
@@ -116,9 +126,18 @@ def test_fp8_primitives_env_and_sm120_nan_ptx():
     for sp, blk in ((True, 256), (False, 2048)):
         for fn, sig, key in (
             (fl._quantize_rowwise_fp8_kernel, {**base, "x_ptr": "*bf16", "stride_x": "i32"}, "BLOCK_K"),
-            (fl._scale_and_quantize_rowwise_fp8_kernel, {**base, "dy_ptr": "*bf16", "w_scale_ptr": "*fp32", "stride_dy": "i32"}, "BLOCK_N"),
+            (
+                fl._scale_and_quantize_rowwise_fp8_kernel,
+                {**base, "dy_ptr": "*bf16", "w_scale_ptr": "*fp32", "stride_dy": "i32"},
+                "BLOCK_N",
+            ),
         ):
-            assert "max.NaN" in triton_compile(ASTSource(fn=fn, signature=sig, constexprs={key: blk, "SINGLE_PASS": sp}), target=target).asm["ptx"]
+            assert (
+                "max.NaN"
+                in triton_compile(
+                    ASTSource(fn=fn, signature=sig, constexprs={key: blk, "SINGLE_PASS": sp}), target=target
+                ).asm["ptx"]
+            )
 
 
 @pytest.mark.parametrize("dtype", [BF16, FP16], ids=["bf16", "fp16"])
@@ -127,18 +146,26 @@ def test_frozen_linear_autograd_parity_gradcheck_and_edges(dtype):
     xr = torch.randn(2, 12, 64, dtype=dtype, requires_grad=True)
     xf, w = xr.detach().clone().requires_grad_(True), torch.randn(128, 64, dtype=dtype) * 0.1
     fp8_w = fl.FrozenFP8Weight.from_tensor(w)
-    refs = tuple((torch.randn(s, dtype=dtype) * (0.1 if len(s) == 2 else 1.0)).requires_grad_(True) for s in ((2, 12, 8), (48, 8), (2, 12, 8), (80, 8)))
+    refs = tuple(
+        (torch.randn(s, dtype=dtype) * (0.1 if len(s) == 2 else 1.0)).requires_grad_(True)
+        for s in ((2, 12, 8), (48, 8), (2, 12, 8), (80, 8))
+    )
     fp8s = tuple(t.detach().clone().requires_grad_(True) for t in refs)
     specs, cot = ((0, 48, 2.0), (48, 80, 0.5)), torch.randn(2, 12, 128, dtype=dtype)
     fl.FrozenLinearWithLoRA.apply(xr, w, specs, *refs).backward(cot)
     out_fp8 = fl.FrozenLinearWithLoRA.apply(xf, fp8_w, specs, *fp8s)
     assert out_fp8._base is None
     out_fp8.backward(cot)
-    assert fro_rel_err(xf.grad, xr.grad) < 0.05 and all(torch.equal(f.grad, r.grad) for f, r in zip(fp8s, refs, strict=True))
+    assert fro_rel_err(xf.grad, xr.grad) < 0.05 and all(
+        torch.equal(f.grad, r.grad) for f, r in zip(fp8s, refs, strict=True)
+    )
 
     # 3D output of FrozenLinearWithFusedLoRA is also a non-view (safe for downstream in-place mark_dirty ops).
     x3 = torch.randn(2, 4, 64, dtype=dtype, requires_grad=True)
-    wab, wbb = torch.randn(8, 64, dtype=dtype, requires_grad=True), torch.randn(128, 8, dtype=dtype, requires_grad=True)
+    wab, wbb = (
+        torch.randn(8, 64, dtype=dtype, requires_grad=True),
+        torch.randn(128, 8, dtype=dtype, requires_grad=True),
+    )
     out3 = fl.FrozenLinearWithFusedLoRA.apply(x3, fp8_w, ((0, 128, 1.5),), 0.0, wab, wbb)
     assert out3._base is None and out3.shape == (2, 4, 128)
     # 1D + empty batch edges + dropout error on CPU.
@@ -146,7 +173,9 @@ def test_frozen_linear_autograd_parity_gradcheck_and_edges(dtype):
     fl.FrozenLinearWithFusedLoRA.apply(x1, fp8_w, ((0, 128, 1.5),), 0.0, wab, wbb).sum().backward()
     assert x1.grad.shape == (64,) and wab.grad.shape == (8, 64) and wbb.grad.shape == (128, 8)
     wab.grad = wbb.grad = None
-    fl.FrozenLinearWithFusedLoRA.apply(torch.empty(2, 0, 64, dtype=dtype, requires_grad=True), fp8_w, ((0, 128, 1.5),), 0.0, wab, wbb).sum().backward()
+    fl.FrozenLinearWithFusedLoRA.apply(
+        torch.empty(2, 0, 64, dtype=dtype, requires_grad=True), fp8_w, ((0, 128, 1.5),), 0.0, wab, wbb
+    ).sum().backward()
     assert torch.equal(wab.grad, torch.zeros_like(wab)) and torch.equal(wbb.grad, torch.zeros_like(wbb))
     with pytest.raises(ValueError, match="Fused LoRA dropout"):
         fl.FrozenLinearWithFusedLoRA.apply(x1.detach(), fp8_w, ((0, 128, 1.5),), 0.05, wab, wbb)
@@ -159,9 +188,14 @@ def test_fused_lora_fp64_gradcheck():
     wa0, wb0 = torch.randn(2, 8, dtype=FP64, requires_grad=True), torch.randn(6, 2, dtype=FP64, requires_grad=True)
     wa1, wb1 = torch.randn(3, 8, dtype=FP64, requires_grad=True), torch.randn(8, 3, dtype=FP64, requires_grad=True)
     specs = ((0, 6, 2.0), (6, 8, 0.5))
-    ref = torch.nn.functional.linear(x, wp) + torch.cat([2.0 * ((x @ wa0.t()) @ wb0.t()), 0.5 * ((x @ wa1.t()) @ wb1.t())], dim=-1)
+    ref = torch.nn.functional.linear(x, wp) + torch.cat(
+        [2.0 * ((x @ wa0.t()) @ wb0.t()), 0.5 * ((x @ wa1.t()) @ wb1.t())], dim=-1
+    )
     _close(fl.FrozenLinearWithFusedLoRA.apply(x, wp, specs, 0.0, wa0, wb0, wa1, wb1), ref, atol=1e-12, rtol=1e-12)
-    assert torch.autograd.gradcheck(lambda x_, a0_, b0_, a1_, b1_: fl.FrozenLinearWithFusedLoRA.apply(x_, wp, specs, 0.0, a0_, b0_, a1_, b1_), (x, wa0, wb0, wa1, wb1))
+    assert torch.autograd.gradcheck(
+        lambda x_, a0_, b0_, a1_, b1_: fl.FrozenLinearWithFusedLoRA.apply(x_, wp, specs, 0.0, a0_, b0_, a1_, b1_),
+        (x, wa0, wb0, wa1, wb1),
+    )
 
 
 @pytest.mark.parametrize("lora_dropout", [0.0, 0.05], ids=["p0", "p0.05"])
@@ -191,15 +225,33 @@ def test_packed_fp8_memory_savings_parity_and_four_branch_chunking(lora_dropout)
     assert _base_weight_bytes(pm) < 0.56 * bytes_before
 
     # 4-branch LoRA splits into 3 + 1 fused chunks.
-    attn = _build_peft(lora_dropout=lora_dropout, seed=86, pattern=r"self_attn\.(q_proj|k_proj|v_proj|gate_proj)").to(BF16).base_model.model.self_attn
+    attn = (
+        _build_peft(lora_dropout=lora_dropout, seed=86, pattern=r"self_attn\.(q_proj|k_proj|v_proj|gate_proj)")
+        .to(BF16)
+        .base_model.model.self_attn
+    )
     projs = (attn.q_proj, attn.k_proj, attn.v_proj, attn.gate_proj)
     x = torch.randn(2, 5, 64, dtype=BF16, requires_grad=True)
     overflow, fused_b, orig_fa = [], [], pl.FrozenLinearWithFusedLoRA.apply
     with (
         patch.object(pl, "supports_fused_lora_dropout_linear", return_value=True),
-        patch.object(pl, "fused_dropout_lora_a_group", side_effect=lambda x2, ws, **kw: (overflow.append(len(ws)), tuple(torch.nn.functional.linear(x2, w) for w in ws))[1]),
+        patch.object(
+            pl,
+            "fused_dropout_lora_a_group",
+            side_effect=lambda x2, ws, **kw: (
+                overflow.append(len(ws)),
+                tuple(torch.nn.functional.linear(x2, w) for w in ws),
+            )[1],
+        ),
         patch.object(pl.FrozenLinearWithLoRA, "apply", side_effect=AssertionError("must not fall back")),
-        patch.object(pl.FrozenLinearWithFusedLoRA, "apply", side_effect=lambda xi, pw, sp, p, *w: (fused_b.append(len(sp)), orig_fa(xi, pw, sp, 0.0 if p > 0.0 else p, *w))[1]),
+        patch.object(
+            pl.FrozenLinearWithFusedLoRA,
+            "apply",
+            side_effect=lambda xi, pw, sp, p, *w: (
+                fused_b.append(len(sp)),
+                orig_fa(xi, pw, sp, 0.0 if p > 0.0 else p, *w),
+            )[1],
+        ),
     ):
         _run(attn, _A_QK, projs, x, False).float().square().mean().backward()
     assert fused_b == [3] and overflow == ([1] if lora_dropout > 0.0 else [])
@@ -230,7 +282,9 @@ def test_fp8_lifecycle_and_eligibility_guards(tmp_path, monkeypatch):
     m6 = copy.deepcopy(pm).base_model.model.mlp
     m6.gate_proj.base_layer.weight.requires_grad_(True)
     assert _res(m6, _A_GU, (m6.gate_proj, m6.up_proj), x) is None and m6.gate_proj.base_layer.weight.shape == (128, 64)
-    assert all(t.numel() > 0 for t in dict(saveable_items(pm)).values()) and pl.restore_all_packed_base_weights(pm) == 0
+    assert (
+        all(t.numel() > 0 for t in dict(saveable_items(pm)).values()) and pl.restore_all_packed_base_weights(pm) == 0
+    )
     assert _run(blk.mlp, _A_GU, mlp_p, x) is not None
     assert all(p.numel() > 0 for p in dict(_dense_params(pm, {})).values())
 
@@ -240,7 +294,9 @@ def test_fp8_lifecycle_and_eligibility_guards(tmp_path, monkeypatch):
         with torch.inference_mode():
             assert _run(b_inf.mlp, _A_GU, (b_inf.mlp.gate_proj, b_inf.mlp.up_proj), x, use_fp8) is not None
         xt = torch.randn(2, 5, 64, dtype=BF16, requires_grad=True)
-        _run(b_inf.mlp, _A_GU, (b_inf.mlp.gate_proj, b_inf.mlp.up_proj), xt, use_fp8).float().square().mean().backward()
+        _run(
+            b_inf.mlp, _A_GU, (b_inf.mlp.gate_proj, b_inf.mlp.up_proj), xt, use_fp8
+        ).float().square().mean().backward()
         assert xt.grad is not None and xt.grad.norm() > 0
 
     fsdp_o = _build_peft(seed=41).base_model.model.mlp
@@ -260,12 +316,31 @@ def test_fp8_lifecycle_and_eligibility_guards(tmp_path, monkeypatch):
         patch.object(fsdp_mod, "module_calls", return_value={}),
         patch.object(fsdp_mod, "_warn_fp32_pins_cast_by_policy", return_value=None),
     ):
-        fsdp_mod.apply_fsdp2_per_layer(fm, dp_mesh=None, mp_policy=None, reshard_after_forward=True, ignored_params=fsdp_mod.IdentityParamSet(), layers_per_unit=1)
+        fsdp_mod.apply_fsdp2_per_layer(
+            fm,
+            dp_mesh=None,
+            mp_policy=None,
+            reshard_after_forward=True,
+            ignored_params=fsdp_mod.IdentityParamSet(),
+            layers_per_unit=1,
+        )
     assert getattr(fm.layers[0].mlp.gate_proj, pl.FSDP_WRAPPED_ATTR, False) and pl.is_fsdp_module(fm.layers[0].mlp)
 
     seen_dt: list[torch.dtype] = []
-    monkeypatch.setattr(torch, "_scaled_mm", lambda a, b, *, scale_a, scale_b, out_dtype, use_fast_accum: (seen_dt.append(out_dtype), torch.zeros((a.shape[0], b.shape[1]), dtype=out_dtype))[1])
-    a8, b8, sa, sb = torch.zeros((4, 16), dtype=torch.float8_e4m3fn), torch.zeros((16, 8), dtype=torch.float8_e4m3fn), torch.ones((4, 1)), torch.ones((1, 8))
+    monkeypatch.setattr(
+        torch,
+        "_scaled_mm",
+        lambda a, b, *, scale_a, scale_b, out_dtype, use_fast_accum: (
+            seen_dt.append(out_dtype),
+            torch.zeros((a.shape[0], b.shape[1]), dtype=out_dtype),
+        )[1],
+    )
+    a8, b8, sa, sb = (
+        torch.zeros((4, 16), dtype=torch.float8_e4m3fn),
+        torch.zeros((16, 8), dtype=torch.float8_e4m3fn),
+        torch.ones((4, 1)),
+        torch.ones((1, 8)),
+    )
     for cap, req_dt, mm_dt in (((9, 0), FP16, FP16), ((12, 0), FP16, BF16), ((9, 0), BF16, BF16)):
         monkeypatch.setattr(fl, "_cap", lambda _d, c=cap: c)
         assert fl.scaled_mm_rowwise(a8, b8, sa, sb, req_dt).dtype == req_dt and seen_dt[-1] == mm_dt
@@ -292,13 +367,22 @@ def test_warmup_bwd_cache_and_scaled_mm_epilogue(monkeypatch):
     b2, wcols = _TinyBlock(64, 128, 128, 64).to(BF16), []
     _mark_cuda(b2)
     monkeypatch.setattr(fl, "supports_frozen_fp8_device", lambda _d: True)
-    monkeypatch.setattr(fl, "quantize_rowwise_fp8", lambda x, **_kw: (wcols.append(int(x.shape[1])), (torch.empty_like(x, dtype=torch.float8_e4m3fn), torch.ones((x.shape[0], 1))))[1])
+    monkeypatch.setattr(
+        fl,
+        "quantize_rowwise_fp8",
+        lambda x, **_kw: (
+            wcols.append(int(x.shape[1])),
+            (torch.empty_like(x, dtype=torch.float8_e4m3fn), torch.ones((x.shape[0], 1))),
+        )[1],
+    )
     monkeypatch.setattr(fl, "scale_and_quantize_rowwise_fp8", lambda dy, _w: (dy, torch.ones((dy.shape[0], 1))))
     monkeypatch.setattr(fl, "dequantize_rowwise_fp8", lambda w, _s, dt: w.to(dt))
     monkeypatch.setattr(fl, "transpose_fp8_col_major", lambda w: w)
     with patch.object(torch.cuda, "is_available", return_value=True), env_mod.env_pinned("HALO_FROZEN_FP8_BASE", "1"):
         fl.warm_frozen_fp8_kernels(b2)
-    assert {(256, True), (512, True), (fl._LOOP_BLOCK_COLS, False)} <= {fl._row_quant_launch_config(c)[:2] for c in wcols}
+    assert {(256, True), (512, True), (fl._LOOP_BLOCK_COLS, False)} <= {
+        fl._row_quant_launch_config(c)[:2] for c in wcols
+    }
     monkeypatch.undo()
 
     w, dy = torch.randn(256, 128, dtype=BF16) * 0.2, torch.randn(16, 256, dtype=BF16)
@@ -319,7 +403,10 @@ def test_warmup_bwd_cache_and_scaled_mm_epilogue(monkeypatch):
     a, b = torch.randn(16, 12, dtype=BF16), torch.randn(12, 8, dtype=BF16)
     for sc in (0.0, 1.0, 2.5):
         _close(fl.scaled_mm_2d(a, b, sc), (a @ b) * sc, atol=1e-2, rtol=1e-2)
-    assert torch.equal(fl.scaled_mm_2d(torch.empty(4, 0, dtype=BF16), torch.empty(0, 6, dtype=BF16), 2.0), torch.zeros(4, 6, dtype=BF16))
+    assert torch.equal(
+        fl.scaled_mm_2d(torch.empty(4, 0, dtype=BF16), torch.empty(0, 6, dtype=BF16), 2.0),
+        torch.zeros(4, 6, dtype=BF16),
+    )
 
     # _prepare_dha_wb switches to col-major only on CUDA for non-pow2 M > 8192 and K >= 4096.
     wb_big = torch.empty((4096, 8), dtype=BF16)

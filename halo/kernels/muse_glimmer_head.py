@@ -23,9 +23,8 @@ from halo.kernels.frozen_lora_linear import (
 from halo.kernels.frozen_nvfp4_linear import nvfp4_mm_prequant, quantize_bwd_from_fp8, quantize_nvfp4_swizzled
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 
-# Compact masked rows only once the head GEMM is large enough to outweigh nonzero() host-sync overhead.
+# Compact masked rows only once the head GEMM outweighs nonzero() host-sync overhead.
 _SPARSE_COMPACTION_MIN_TOKENS = 2048
-# Transient logits cap (~789 MiB for chunk_size=2048 bf16 at V=202,048), preventing 16x lm_head reread thrashing.
 _TARGET_LOGITS_BYTES = 800 * 1024 * 1024
 
 
@@ -44,11 +43,9 @@ def _resolve_chunk_mem_const(
     if num_tokens <= 0 or hidden_size <= 0 or vocab_size <= 0 or element_size <= 0:
         return 1
     min_inc = math.ceil(num_tokens / _floor_pow2(target_logits_bytes // (vocab_size * element_size)))
-    return (
-        max(1, math.ceil(vocab_size / hidden_size))
-        if min_inc <= 1
-        else max(1, (vocab_size - 1) // (hidden_size * (min_inc - 1)))
-    )
+    if min_inc <= 1:
+        return max(1, math.ceil(vocab_size / hidden_size))
+    return max(1, (vocab_size - 1) // (hidden_size * (min_inc - 1)))
 
 
 def _resolve_quantized_chunk_size(
@@ -63,10 +60,8 @@ def _resolve_quantized_chunk_size(
         return max(num_tokens, 1)
     if num_tokens <= _floor_pow2(target_logits_bytes // (vocab_size * element_size)):
         return num_tokens
-    return min(
-        num_tokens,
-        max(_floor_pow2(target_logits_bytes // (vocab_size * (element_size + int(needs_quantized_bwd)))), 1),
-    )
+    denom = vocab_size * (element_size + int(needs_quantized_bwd))
+    return min(num_tokens, max(_floor_pow2(target_logits_bytes // denom), 1))
 
 
 def _eager_ce_chunk(
@@ -97,48 +92,42 @@ class _FrozenQuantizedMuseHeadLoss(torch.autograd.Function):
         ctx,
         x: torch.Tensor,
         targets: torch.Tensor,
-        quantized_weight: FrozenFP8Weight,
+        qw: FrozenFP8Weight,
         softcap: float | None,
         ignore_index: int,
         label_smoothing: float,
     ) -> tuple[torch.Tensor, torch.Tensor]:
         x_2d, targets_1d = x.contiguous(), targets.contiguous()
-        num_tokens, vocab, device, dtype = x_2d.shape[0], quantized_weight.out_features, x_2d.device, x_2d.dtype
+        n_tok, vocab, dev, dt = x_2d.shape[0], qw.out_features, x_2d.device, x_2d.dtype
         needs_dx = ctx.needs_input_grad[0]
-        chunk_size = _resolve_quantized_chunk_size(
-            num_tokens, vocab, x_2d.element_size(), needs_quantized_bwd=needs_dx
-        )
+        chunk_size = _resolve_quantized_chunk_size(n_tok, vocab, x_2d.element_size(), needs_quantized_bwd=needs_dx)
 
-        loss_1d = torch.zeros(num_tokens, dtype=torch.float32, device=device)
-        token_accuracy_1d = torch.zeros(num_tokens, dtype=torch.float32, device=device)
-        grad_input = torch.empty_like(x_2d) if needs_dx else None
+        loss_1d = torch.zeros(n_tok, dtype=torch.float32, device=dev)
+        acc_1d = torch.zeros(n_tok, dtype=torch.float32, device=dev)
+        grad_in = torch.empty_like(x_2d) if needs_dx else None
         w_bwd: torch.Tensor | None = None
-        w_nvfp4: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = quantized_weight.w_nvfp4_bwd_cache
-        use_nvfp4_bwd = w_nvfp4 is not None or (
-            quantized_weight.w_col_cache is None and quantized_weight.uses_nvfp4_bwd_cache
-        )
-        use_triton_ce = x_2d.is_cuda
-        block_size = min(MAX_FUSED_SIZE, triton.next_power_of_2(max(vocab, 1))) if use_triton_ce else 0
-        num_warps = 32 if not is_hip() else 16
+        w_nvfp4 = qw.w_nvfp4_bwd_cache
+        use_nvfp4 = w_nvfp4 is not None or (qw.w_col_cache is None and qw.uses_nvfp4_bwd_cache)
+        use_triton = x_2d.is_cuda
+        block_sz = min(MAX_FUSED_SIZE, triton.next_power_of_2(max(vocab, 1))) if use_triton else 0
+        num_warps = 16 if is_hip() else 32
 
-        for start_idx in range(0, num_tokens, chunk_size):
-            end_idx = min(start_idx + chunk_size, num_tokens)
-            logits_chunk = fp8_rowwise_forward(x_2d[start_idx:end_idx], quantized_weight)
-
-            target_chunk = targets_1d[start_idx:end_idx]
-            loss_slice, acc_slice = loss_1d[start_idx:end_idx], token_accuracy_1d[start_idx:end_idx]
-            if use_triton_ce:
-                liger_cross_entropy_kernel[(end_idx - start_idx,)](
-                    X_ptr=logits_chunk,
-                    X_stride=logits_chunk.stride(-2),
-                    Y_ptr=target_chunk,
-                    Y_stride=target_chunk.stride(-1),
+        for start in range(0, n_tok, chunk_size):
+            end = min(start + chunk_size, n_tok)
+            logits = fp8_rowwise_forward(x_2d[start:end], qw)
+            t_ch, l_sl, a_sl = targets_1d[start:end], loss_1d[start:end], acc_1d[start:end]
+            if use_triton:
+                liger_cross_entropy_kernel[(end - start,)](
+                    X_ptr=logits,
+                    X_stride=logits.stride(-2),
+                    Y_ptr=t_ch,
+                    Y_stride=t_ch.stride(-1),
                     weight_ptr=None,
-                    loss_ptr=loss_slice,
+                    loss_ptr=l_sl,
                     z_loss_ptr=None,
-                    loss_stride=loss_slice.stride(-1),
-                    token_accuracy_ptr=acc_slice,
-                    token_accuracy_stride=acc_slice.stride(-1),
+                    loss_stride=l_sl.stride(-1),
+                    token_accuracy_ptr=a_sl,
+                    token_accuracy_stride=a_sl.stride(-1),
                     predicted_tokens_ptr=None,
                     predicted_tokens_stride=0,
                     n_cols=vocab,
@@ -156,77 +145,65 @@ class _FrozenQuantizedMuseHeadLoss(torch.autograd.Function):
                     HAS_WEIGHT=False,
                     HAS_SOFTCAPPING=softcap is not None,
                     HAS_GRADIENTS=needs_dx,
-                    BLOCK_SIZE=block_size,
+                    BLOCK_SIZE=block_sz,
                     num_warps=num_warps,
                 )
-                d_logits: torch.Tensor | None = logits_chunk
+                d_logits: torch.Tensor | None = logits
             else:
                 d_logits = _eager_ce_chunk(
-                    logits_chunk,
-                    target_chunk,
-                    loss_slice,
-                    acc_slice,
+                    logits,
+                    t_ch,
+                    l_sl,
+                    a_sl,
                     softcap=softcap,
                     ignore_index=ignore_index,
                     label_smoothing=label_smoothing,
                     needs_grad=needs_dx,
                 )
-            del logits_chunk
+            del logits
 
             if needs_dx:
-                assert grad_input is not None and d_logits is not None
-                if use_nvfp4_bwd:
+                assert grad_in is not None and d_logits is not None
+                if use_nvfp4:
                     q_dy, s_dy, g_dy = quantize_nvfp4_swizzled(d_logits)
                     del d_logits
                     if w_nvfp4 is None:
                         w_nvfp4 = quantize_bwd_from_fp8(
-                            quantized_weight.w_fp8,
-                            quantized_weight.w_scale,
-                            out_dtype=quantized_weight.orig_dtype,
-                            global_scale=quantized_weight.nvfp4_bwd_global_scale,
+                            qw.w_fp8, qw.w_scale, out_dtype=qw.orig_dtype, global_scale=qw.nvfp4_bwd_global_scale
                         )
-                    grad_input[start_idx:end_idx].copy_(nvfp4_mm_prequant(q_dy, s_dy, g_dy, *w_nvfp4, dtype))
+                    grad_in[start:end].copy_(nvfp4_mm_prequant(q_dy, s_dy, g_dy, *w_nvfp4, dt))
                     del q_dy, s_dy, g_dy
                 else:
-                    dy_fp8, scale_dy = scale_and_quantize_rowwise_fp8(d_logits, quantized_weight.w_scale_norm)
+                    dy_fp8, s_dy = scale_and_quantize_rowwise_fp8(d_logits, qw.w_scale_norm)
                     del d_logits
-                    # Lazily transpose once after freeing d_logits so single-chunk peak stays below BF16.
                     if w_bwd is None:
-                        w_bwd = (
-                            quantized_weight.w_col_cache
-                            if quantized_weight.w_col_cache is not None
-                            else transpose_fp8_col_major(quantized_weight.w_fp8)
-                        )
-                    dx_chunk = (
-                        scaled_mm_rowwise(dy_fp8, w_bwd, scale_dy, quantized_weight.s_median_1xK, dtype)
+                        w_bwd = qw.w_col_cache if qw.w_col_cache is not None else transpose_fp8_col_major(qw.w_fp8)
+                    dx_ch = (
+                        scaled_mm_rowwise(dy_fp8, w_bwd, s_dy, qw.s_median_1xK, dt)
                         if dy_fp8.is_cuda
-                        else ((dy_fp8.float() @ w_bwd.float()) * scale_dy * quantized_weight.s_median_1xK).to(dtype)
+                        else ((dy_fp8.float() @ w_bwd.float()) * s_dy * qw.s_median_1xK).to(dt)
                     )
-                    del dy_fp8, scale_dy
-                    grad_input[start_idx:end_idx].copy_(dx_chunk)
-                    del dx_chunk
+                    del dy_fp8, s_dy
+                    grad_in[start:end].copy_(dx_ch)
+                    del dx_ch
             else:
                 del d_logits
 
         del w_bwd, w_nvfp4
-        valid_count = (targets_1d != ignore_index).sum()
-        token_accuracy = torch.where(
-            valid_count > 0,
-            token_accuracy_1d.sum() / valid_count.clamp(min=1).float(),
-            token_accuracy_1d.new_zeros(()),
-        )
-        ctx.mark_non_differentiable(token_accuracy)
+        valid = (targets_1d != ignore_index).sum()
+        acc = torch.where(valid > 0, acc_1d.sum() / valid.clamp(min=1).float(), acc_1d.new_zeros(()))
+        ctx.mark_non_differentiable(acc)
         if needs_dx:
-            ctx.save_for_backward(grad_input)
-        return loss_1d.sum(), token_accuracy
+            ctx.save_for_backward(grad_in)
+        return loss_1d.sum(), acc
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_output: torch.Tensor, _grad_accuracy: torch.Tensor | None):
         if not ctx.needs_input_grad[0]:
             return None, None, None, None, None, None
-        (grad_input,) = ctx.saved_tensors
-        return (grad_input.float() * grad_output.float()).to(dtype=grad_input.dtype), None, None, None, None, None
+        (grad_in,) = ctx.saved_tensors
+        return (grad_in.float() * grad_output.float()).to(dtype=grad_in.dtype), None, None, None, None, None
 
 
 def fused_muse_head_loss(
@@ -241,54 +218,41 @@ def fused_muse_head_loss(
     sparse_compaction: bool = True,
     quantized_weight: FrozenFP8Weight | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
-    """Chunked fp32 cross-entropy loss and next-token accuracy for a bias-free softcapped head with
-    ``output_multiplier`` folded onto ``hidden_states``. Matches ``ForCausalLMLoss`` normalization with or without
-    ``num_items_in_batch``."""
-    weight_requires_grad = False if quantized_weight is not None else weight.requires_grad
-    weight_dtype = quantized_weight.orig_dtype if quantized_weight is not None else weight.dtype
+    """Chunked fp32 cross-entropy loss and next-token accuracy for a bias-free softcapped head."""
+    w_req_grad = False if quantized_weight is not None else weight.requires_grad
+    w_dt = quantized_weight.orig_dtype if quantized_weight is not None else weight.dtype
 
     if shift_labels is None:
         if labels is None:
             raise ValueError("fused_muse_head_loss requires either labels or shift_labels.")
-        shift_hidden = hidden_states[:, :-1, :].reshape(-1, hidden_states.shape[-1])
-        shift_targets = labels[:, 1:].reshape(-1)
+        sh_h, sh_t = hidden_states[:, :-1, :].reshape(-1, hidden_states.shape[-1]), labels[:, 1:].reshape(-1)
     else:
-        shift_hidden = hidden_states.reshape(-1, hidden_states.shape[-1])
-        shift_targets = shift_labels.reshape(-1)
+        sh_h, sh_t = hidden_states.reshape(-1, hidden_states.shape[-1]), shift_labels.reshape(-1)
 
-    if shift_targets.numel() == 0:
-        zero_loss = (shift_hidden.sum() * 0.0).float() + (
-            (weight.sum() * 0.0).float() if weight_requires_grad else 0.0
-        )
-        return zero_loss, shift_hidden.new_zeros((), dtype=torch.float32)
+    if sh_t.numel() == 0:
+        z = (sh_h.sum() * 0.0).float() + ((weight.sum() * 0.0).float() if w_req_grad else 0.0)
+        return z, sh_h.new_zeros((), dtype=torch.float32)
 
-    active_hidden, active_targets = shift_hidden, shift_targets
-    if sparse_compaction and not weight_requires_grad and shift_targets.numel() >= _SPARSE_COMPACTION_MIN_TOKENS:
-        valid_idx = (shift_targets != LABEL_IGNORE_INDEX).nonzero(as_tuple=False).squeeze(-1)
+    act_h, act_t = sh_h, sh_t
+    if sparse_compaction and not w_req_grad and sh_t.numel() >= _SPARSE_COMPACTION_MIN_TOKENS:
+        valid_idx = (sh_t != LABEL_IGNORE_INDEX).nonzero(as_tuple=False).squeeze(-1)
         if valid_idx.numel() == 0:
-            return (shift_hidden.sum() * 0.0).float(), shift_hidden.new_zeros((), dtype=torch.float32)
-        if valid_idx.numel() < shift_targets.numel():
-            active_hidden, active_targets = (
-                shift_hidden.index_select(0, valid_idx),
-                shift_targets.index_select(0, valid_idx),
-            )
+            return (sh_h.sum() * 0.0).float(), sh_h.new_zeros((), dtype=torch.float32)
+        if valid_idx.numel() < sh_t.numel():
+            act_h, act_t = sh_h.index_select(0, valid_idx), sh_t.index_select(0, valid_idx)
 
-    scaled_hidden = (
-        active_hidden * output_multiplier
-        if output_multiplier is not None and output_multiplier != 1.0
-        else active_hidden
-    )
-    if scaled_hidden.dtype != weight_dtype:
-        scaled_hidden = scaled_hidden.to(weight_dtype)
+    scaled_h = act_h * output_multiplier if output_multiplier not in (None, 1.0) else act_h
+    if scaled_h.dtype != w_dt:
+        scaled_h = scaled_h.to(w_dt)
 
-    targets = active_targets.to(dtype=torch.long).contiguous()
+    targets = act_t.to(dtype=torch.long).contiguous()
     if quantized_weight is not None:
         loss_sum, raw_acc = _FrozenQuantizedMuseHeadLoss.apply(
-            scaled_hidden.contiguous(), targets, quantized_weight, softcap, LABEL_IGNORE_INDEX, 0.0
+            scaled_h.contiguous(), targets, quantized_weight, softcap, LABEL_IGNORE_INDEX, 0.0
         )
     else:
-        result = liger_fused_linear_cross_entropy(
-            scaled_hidden.contiguous(),
+        res = liger_fused_linear_cross_entropy(
+            scaled_h.contiguous(),
             weight,
             targets,
             bias=None,
@@ -298,10 +262,10 @@ def fused_muse_head_loss(
             accum_dtype=torch.float32,
             return_token_accuracy=True,
             chunk_mem_const=_resolve_chunk_mem_const(
-                scaled_hidden.shape[0], scaled_hidden.shape[1], weight.shape[0], scaled_hidden.element_size()
+                scaled_h.shape[0], scaled_h.shape[1], weight.shape[0], scaled_h.element_size()
             ),
         )
-        loss_sum, raw_acc = result.loss, result.token_accuracy
+        loss_sum, raw_acc = res.loss, res.token_accuracy
 
     if num_items_in_batch is not None:
         denom = (
@@ -313,5 +277,4 @@ def fused_muse_head_loss(
     else:
         denom = (targets != LABEL_IGNORE_INDEX).sum().clamp(min=1).to(dtype=loss_sum.dtype)
 
-    # Liger divides by total_n_non_ignore without clamping, yielding NaN on an all-masked batch.
     return loss_sum / denom, torch.nan_to_num(raw_acc.detach(), nan=0.0).to(torch.float32)

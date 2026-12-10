@@ -117,8 +117,6 @@ def chunked_saveable_tensors(
     """COLLECTIVE: :func:`saveable_items` and the GptOss sinks, gathered in conversion-closed chunks, kept only where
     ``retain``. The plan is name-only, so every rank builds the same one, and the writer's RAM peaks at one layer plus
     its staged parts. ``fold`` derives each saved value (an out-of-place LoRA fold) inside its chunk's gather."""
-    if items is None:
-        restore_all_packed_base_weights(model)
     pairs = list(saveable_items(model, items))
     # The sinks FA2 dropped join the walk in their own layer's chunk, so every rank builds the same chunk sequence.
     present = {name for name, _tensor in pairs}

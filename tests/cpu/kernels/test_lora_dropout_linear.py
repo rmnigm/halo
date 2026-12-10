@@ -148,7 +148,15 @@ def _compile_kernel(target, kernel, dt, pty, nb, has_drop, flag, *, xt=0, i64=Fa
         x_transform=xt,
         large_m=large_m,
     )
-    ce = {"NUM_BRANCHES": nb, "HAS_DROPOUT": has_drop, "EVEN_R": True, "USE_I64_OFFSET": i64, "BM": bm, "BK": bk, "BLOCK_R": br}
+    ce = {
+        "NUM_BRANCHES": nb,
+        "HAS_DROPOUT": has_drop,
+        "EVEN_R": True,
+        "USE_I64_OFFSET": i64,
+        "BM": bm,
+        "BK": bk,
+        "BLOCK_R": br,
+    }
     if kernel is kernels._lora_dropout_fwd_kernel:
         ce["HAS_SPLIT_K"], out_ty = flag, ("*fp32" if flag else pty)
     elif kernel is kernels._lora_dropout_dwa_kernel:
@@ -163,23 +171,50 @@ def _compile_kernel(target, kernel, dt, pty, nb, has_drop, flag, *, xt=0, i64=Fa
             is_out = out_ty and (p.name.startswith("h") or p.name.startswith("dwa"))
             sig[p.name] = "*fp32" if (p.name == "src2_ptr" and xt == 1) else (out_ty if is_out else pty)
             if xt == kernels.X_SRC_PACKED_SILU_MUL_FP8:
-                sig[p.name] = "*fp8e4nv" if p.name in ("x_ptr", "src2_ptr") else ("*fp32" if p.name == "src1_ptr" else sig[p.name])
+                sig[p.name] = (
+                    "*fp8e4nv"
+                    if p.name in ("x_ptr", "src2_ptr")
+                    else ("*fp32" if p.name == "src1_ptr" else sig[p.name])
+                )
         else:
             sig[p.name] = p.annotation_type or "i32"
-    attrs = {(kernel.arg_names.index(name),): [["tt.divisibility", 16]] for name in sig if aligned and (name.endswith("_ptr") or name.startswith("stride_") or name == "K")}
-    compiled = triton.compile(ASTSource(fn=kernel, signature=sig, constexprs=ce, attrs=attrs), target=target, options={"num_warps": warps, "num_stages": stages})
+    attrs = {
+        (kernel.arg_names.index(name),): [["tt.divisibility", 16]]
+        for name in sig
+        if aligned and (name.endswith("_ptr") or name.startswith("stride_") or name == "K")
+    }
+    compiled = triton.compile(
+        ASTSource(fn=kernel, signature=sig, constexprs=ce, attrs=attrs),
+        target=target,
+        options={"num_warps": warps, "num_stages": stages},
+    )
     assert f'ttg.target = "cuda:{target.arch}"' in compiled.asm["ttgir"] and compiled.metadata.shared <= 98304
     return compiled
 
 
 @pytest.mark.parametrize("target", _TARGETS, ids=lambda t: f"sm_{t.arch}")
 def test_kernels_compile_for_supported_architectures(target):
-    for dt, pty, variants in ((BF16, "*bf16", ((1, False, False), (2, True, True), (3, True, True))), (FP16, "*fp16", ((3, True, True),)), (FP32, "*fp32", ((3, True, True),))):
+    for dt, pty, variants in (
+        (BF16, "*bf16", ((1, False, False), (2, True, True), (3, True, True))),
+        (FP16, "*fp16", ((3, True, True),)),
+        (FP32, "*fp32", ((3, True, True),)),
+    ):
         for nb, drop, flag in variants:
-            for k in (kernels._lora_dropout_fwd_kernel, kernels._lora_dropout_dwa_kernel, kernels._lora_dropout_dx_kernel):
+            for k in (
+                kernels._lora_dropout_fwd_kernel,
+                kernels._lora_dropout_dwa_kernel,
+                kernels._lora_dropout_dx_kernel,
+            ):
                 _compile_kernel(target, k, dt, pty, nb, drop, flag)
-    for xt in (kernels.X_SRC_CENTERED_RMSNORM, kernels.X_SRC_PACKED_SILU_MUL, kernels.X_SRC_SIGMOID_MUL, kernels.X_SRC_PACKED_SILU_MUL_FP8):
-        _compile_kernel(target, kernels._lora_dropout_dwa_kernel, BF16, "*bf16", 3 if xt == 1 else 1, True, True, xt=xt)
+    for xt in (
+        kernels.X_SRC_CENTERED_RMSNORM,
+        kernels.X_SRC_PACKED_SILU_MUL,
+        kernels.X_SRC_SIGMOID_MUL,
+        kernels.X_SRC_PACKED_SILU_MUL_FP8,
+    ):
+        _compile_kernel(
+            target, kernels._lora_dropout_dwa_kernel, BF16, "*bf16", 3 if xt == 1 else 1, True, True, xt=xt
+        )
     _compile_kernel(target, kernels._lora_dropout_fwd_kernel, BF16, "*bf16", 1, True, False, i64=True)
     _compile_kernel(target, kernels._lora_dropout_dx_kernel, BF16, "*bf16", 3, True, True, large_m=True)
 
@@ -201,15 +236,34 @@ def test_kernels_compile_for_supported_architectures(target):
 )
 def test_sm120_aligned_kernels_vectorize_without_spills(tmp_path, kernel, x_transform, large_m, num_branches):
     compiled = _compile_kernel(
-        GPUTarget("cuda", 120, 32), kernel, BF16, "*bf16", num_branches, True, True, xt=x_transform, aligned=True, large_m=large_m
+        GPUTarget("cuda", 120, 32),
+        kernel,
+        BF16,
+        "*bf16",
+        num_branches,
+        True,
+        True,
+        xt=x_transform,
+        aligned=True,
+        large_m=large_m,
     )
     ptx = compiled.asm["ptx"]
-    assert re.search(r"ld\.global(?:\.[a-z]+)*\.v4\.", ptx) or re.search(r"cp\.async\.(?:ca|cg)\.shared\.global\s+\[[^]]+\],\s*\[[^]]+\],\s*(?:16|0x10)[,;]", ptx)
+    assert re.search(r"ld\.global(?:\.[a-z]+)*\.v4\.", ptx) or re.search(
+        r"cp\.async\.(?:ca|cg)\.shared\.global\s+\[[^]]+\],\s*\[[^]]+\],\s*(?:16|0x10)[,;]", ptx
+    )
     assert re.search(r"st\.global(?:\.[a-z]+)*\.v4\.", ptx)
     ptx_path = tmp_path / "kernel.ptx"
     ptx_path.write_text(ptx)
     res = subprocess.run(
-        [triton.knobs.nvidia.ptxas.path, "-v", "--regAllocOptLevel=2", "--gpu-name=sm_120a", str(ptx_path), "-o", str(tmp_path / "kernel.cubin")],
+        [
+            triton.knobs.nvidia.ptxas.path,
+            "-v",
+            "--regAllocOptLevel=2",
+            "--gpu-name=sm_120a",
+            str(ptx_path),
+            "-o",
+            str(tmp_path / "kernel.cubin"),
+        ],
         capture_output=True,
         text=True,
         check=True,

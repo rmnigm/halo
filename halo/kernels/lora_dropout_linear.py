@@ -75,7 +75,9 @@ def _use_i64_philox_offset(m: int, k: int, block_m: int, block_k: int, row_offse
     return max_row * ((k + 7) // 8) + triton.cdiv(k, block_k) * (block_k // 8) >= (1 << 31)
 
 
-def _validate_triton_tensor(tensor: torch.Tensor, label: str, *, dtypes: tuple[torch.dtype, ...] = SUPPORTED_DTYPES) -> None:
+def _validate_triton_tensor(
+    tensor: torch.Tensor, label: str, *, dtypes: tuple[torch.dtype, ...] = SUPPORTED_DTYPES
+) -> None:
     if not tensor.is_cuda and not _is_triton_interpret():
         raise ValueError(f"{label}: expected CUDA tensor (or TRITON_INTERPRET=1), got {tensor.device}")
     if not is_plain_tensor(tensor):
@@ -630,11 +632,15 @@ def _unpack_x_source(
             raise ValueError(msg)
         return None
 
+    def _plain(t: object, dtypes: tuple[torch.dtype, ...] = SUPPORTED_DTYPES) -> bool:
+        return isinstance(t, torch.Tensor) and is_plain_tensor(t) and t.device == device and t.dtype in dtypes
+
     def _ok_2d(
         t: object, name: str, cols: int | None = None, *, dtypes: tuple[torch.dtype, ...] = SUPPORTED_DTYPES
     ) -> torch.Tensor | None:
-        if not isinstance(t, torch.Tensor) or not is_plain_tensor(t) or t.device != device or t.dtype not in dtypes:
+        if not _plain(t, dtypes):
             return _fail(f"{name}: expected plain tensor on {device} in {dtypes}")
+        assert isinstance(t, torch.Tensor)
         if (strict or t.dtype == torch.float8_e4m3fn) and not t.is_cuda and not _is_triton_interpret():
             return _fail(f"{name}: expected CUDA tensor (or TRITON_INTERPRET=1)")
         v = try_view_2d_row_major(t) if not strict else (_ensure_row_major_2d(t, name) if t.ndim == 2 else None)
@@ -648,20 +654,14 @@ def _unpack_x_source(
     if kind == X_SRC_CENTERED_RMSNORM and len(x_source) == 4:
         h_2d = _ok_2d(x_source[1], "x_source.h", expected_k, dtypes=(*SUPPORTED_DTYPES, torch.float8_e4m3fn))
         w, rstd = x_source[2], x_source[3]
-        if (
-            h_2d is None
-            or not isinstance(w, torch.Tensor)
-            or not isinstance(rstd, torch.Tensor)
-            or not is_plain_tensor(w)
-            or not is_plain_tensor(rstd)
-            or w.device != device
-            or rstd.device != device
-            or w.dtype not in SUPPORTED_DTYPES
-            or rstd.dtype != torch.float32
-        ):
+        if h_2d is None or not _plain(w) or not _plain(rstd, (torch.float32,)):
             return _fail("X_SRC_CENTERED_RMSNORM: invalid w/rstd device or dtype")
         w_1d = w.contiguous() if strict else w
-        rstd_1d = rstd.reshape(-1).contiguous() if strict else (rstd.view(m) if rstd.is_contiguous() and rstd.numel() == m else None)
+        rstd_1d = (
+            rstd.reshape(-1).contiguous()
+            if strict
+            else (rstd.view(m) if rstd.is_contiguous() and rstd.numel() == m else None)
+        )
         if rstd_1d is None or not w_1d.is_contiguous() or w_1d.shape != (h_2d.shape[1],) or rstd_1d.shape != (m,):
             return _fail("X_SRC_CENTERED_RMSNORM: invalid w/rstd shape or contiguity")
         return X_SRC_CENTERED_RMSNORM, h_2d.shape[1], (h_2d, w_1d, rstd_1d)
@@ -671,20 +671,23 @@ def _unpack_x_source(
             return _fail("X_SRC_PACKED_SILU_MUL: invalid gate_up shape")
         return X_SRC_PACKED_SILU_MUL, gu_2d.shape[1] // 2, (gu_2d,)
     if kind == X_SRC_PACKED_SILU_MUL_FP8 and len(x_source) == 3:
-        gu, scales = x_source[1], x_source[2]
+        raw_gu, scales = x_source[1], x_source[2]
+        gu = (
+            _ok_2d(
+                raw_gu,
+                "x_source.gate_up_fp8",
+                None if expected_k is None else 2 * expected_k,
+                dtypes=(torch.float8_e4m3fn,),
+            )
+            if isinstance(raw_gu, torch.Tensor) and raw_gu.ndim == 2 and raw_gu.stride(1) == 1
+            else None
+        )
         if (
-            not isinstance(gu, torch.Tensor)
-            or not isinstance(scales, torch.Tensor)
-            or not is_plain_tensor(gu)
-            or not is_plain_tensor(scales)
-            or not (gu.is_cuda and scales.is_cuda and gu.device == device and scales.device == device)
-            or gu.dtype != torch.float8_e4m3fn
-            or gu.ndim != 2
-            or gu.shape[0] != m
+            gu is None
             or gu.shape[1] % 2 != 0
-            or (expected_k is not None and gu.shape[1] != 2 * expected_k)
-            or gu.stride(1) != 1
-            or scales.dtype != torch.float32
+            or not gu.is_cuda
+            or not _plain(scales, (torch.float32,))
+            or not scales.is_cuda
             or scales.shape != (m, 2)
             or not scales.is_contiguous()
         ):
@@ -702,7 +705,7 @@ def _unpack_x_source(
 def prepare_x_source_for_save(
     x_2d: torch.Tensor, x_source: tuple | None, use_triton: bool
 ) -> tuple[int, tuple[torch.Tensor, ...]]:
-    """Validate optional ``x_source`` for activation pruning; returns ``(X_SRC_IDENTITY, ())`` on any unsupported input."""
+    """Validate optional ``x_source`` for activation pruning; falls back to ``(X_SRC_IDENTITY, ())``."""
     m, k = x_2d.shape
     if x_source is None or not use_triton or m == 0 or k == 0:
         return X_SRC_IDENTITY, ()
@@ -723,18 +726,20 @@ def _resolve_dwa_x_source(
         return X_SRC_IDENTITY, x_2d.shape[1], x_2d, x_2d, x_2d, x_2d.stride(0), 0
     unpacked = _unpack_x_source(x_source, device, m, strict=True)
     assert unpacked is not None
-    kind, k, tensors = unpacked
+    kind, k, ts = unpacked
     if kind == X_SRC_CENTERED_RMSNORM:
-        h_2d, w_1d, rstd_1d = tensors
-        return kind, k, h_2d, w_1d, rstd_1d, h_2d.stride(0), 0
+        return kind, k, ts[0], ts[1], ts[2], ts[0].stride(0), 0
     if kind == X_SRC_PACKED_SILU_MUL:
-        (gu_2d,) = tensors
-        return kind, k, gu_2d, gu_2d, gu_2d, gu_2d.stride(0), 0
+        return kind, k, ts[0], ts[0], ts[0], ts[0].stride(0), 0
     if kind == X_SRC_PACKED_SILU_MUL_FP8:
-        gu_2d, scales = tensors
-        return kind, k, gu_2d, scales, gu_2d, gu_2d.stride(0), 0
-    a_2d, g_2d = tensors
-    return kind, k, a_2d, g_2d, a_2d, a_2d.stride(0), g_2d.stride(0)
+        return kind, k, ts[0], ts[1], ts[0], ts[0].stride(0), 0
+    return kind, k, ts[0], ts[1], ts[0], ts[0].stride(0), ts[1].stride(0)
+
+
+def _resolve_split_override(total: int, resolve_fn, override: int | None) -> tuple[int, int]:
+    if override is None:
+        return resolve_fn()
+    return (1, total) if override <= 1 else (override, max(1, triton.cdiv(total, override)))
 
 
 def _launch_fwd(
@@ -749,15 +754,11 @@ def _launch_fwd(
     m, k = x_2d.shape
     ranks = tuple(w.shape[0] for w in w_a_list)
     if m == 0 or k == 0:
-        return tuple(
-            (torch.empty if m == 0 else torch.zeros)((m, r), device=x_2d.device, dtype=x_2d.dtype) for r in ranks
-        )
+        fn = torch.empty if m == 0 else torch.zeros
+        return tuple(fn((m, r), device=x_2d.device, dtype=x_2d.dtype) for r in ranks)
     bm, bk, has_drop, shape_args, drop_args, kw = _common_launch_meta(m, k, ranks, x_2d.dtype, p, seeds, row_offset)
-    tot = triton.cdiv(k, bk)
-    split_k, k_tps = (
-        _resolve_fwd_split_k(m, k, bm, bk)
-        if split_k_override is None
-        else ((1, tot) if split_k_override <= 1 else (split_k_override, max(1, triton.cdiv(tot, split_k_override))))
+    split_k, k_tps = _resolve_split_override(
+        triton.cdiv(k, bk), lambda: _resolve_fwd_split_k(m, k, bm, bk), split_k_override
     )
     bufs = _alloc_split_bufs(split_k, tuple((m, r) for r in ranks), x_2d.device, x_2d.dtype)
     ptrs = (x_2d, *_pad3(w_a_list), *_pad3(bufs))
@@ -790,11 +791,8 @@ def _launch_dwa(
     bm, bk, _, shape_args, drop_args, kw = _common_launch_meta(
         m, k, ranks, dtype, p, seeds, row_offset, is_dwa=True, x_transform=xt
     )
-    tot = triton.cdiv(m, bm)
-    split_m, m_tps = (
-        _resolve_dwa_split_m(m, k, bm, bk)
-        if split_m_override is None
-        else ((1, tot) if split_m_override <= 1 else (split_m_override, max(1, triton.cdiv(tot, split_m_override))))
+    split_m, m_tps = _resolve_split_override(
+        triton.cdiv(m, bm), lambda: _resolve_dwa_split_m(m, k, bm, bk), split_m_override
     )
     scales = _resolve_branch_scales(len(ranks), p, scalings, "fused_dropout_lora_a_dwa")
     bufs = _alloc_split_bufs(split_m, tuple((r, k) for r in ranks), device, dtype)
@@ -918,7 +916,13 @@ def fused_dropout_lora_a_fwd(
     _validate_triton_tensor(x_2d, "fused_dropout_lora_a_fwd")
     x_2d = _ensure_row_major_2d(x_2d, "x_2d")
     checked_w = _validate_branch_list(
-        w_a_list, "w_a", "fused_dropout_lora_a_fwd", device=x_2d.device, dtype=x_2d.dtype, expected_dim=x_2d.shape[1], rank_axis=0
+        w_a_list,
+        "w_a",
+        "fused_dropout_lora_a_fwd",
+        device=x_2d.device,
+        dtype=x_2d.dtype,
+        expected_dim=x_2d.shape[1],
+        rank_axis=0,
     )
     return _launch_fwd(x_2d, checked_w, p_f, tuple(seeds), int(row_offset))
 
@@ -933,20 +937,14 @@ def fused_dropout_lora_a_dwa(
     scalings: Sequence[float] | None = None,
     x_source: tuple | None = None,
 ) -> tuple[torch.Tensor, ...]:
-    """Fused ``dW_A_i = scaling_i * (d_ha_i.T @ dropout(x_2d, p, seed_i))`` across 1..3 branches with exact Philox
-    replay and optional in-register ``x_source`` reconstruction."""
+    """Fused ``dW_A_i = scaling_i * (d_ha_i.T @ dropout(x_2d, p, seed_i))`` with optional ``x_source``."""
     p_f = _validate_call(p, len(d_ha_list), seeds, "fused_dropout_lora_a_dwa")
     if x_2d is not None:
         _validate_triton_tensor(x_2d, "fused_dropout_lora_a_dwa")
         x_2d = _ensure_row_major_2d(x_2d, "x_2d")
+    dev, dt, m = (x_2d.device, x_2d.dtype, x_2d.shape[0]) if x_2d is not None else (None, None, None)
     checked_dha = _validate_branch_list(
-        d_ha_list,
-        "d_ha",
-        "fused_dropout_lora_a_dwa",
-        device=x_2d.device if x_2d is not None else None,
-        dtype=x_2d.dtype if x_2d is not None else None,
-        expected_dim=x_2d.shape[0] if x_2d is not None else None,
-        rank_axis=1,
+        d_ha_list, "d_ha", "fused_dropout_lora_a_dwa", device=dev, dtype=dt, expected_dim=m, rank_axis=1
     )
     return _launch_dwa(x_2d, checked_dha, p_f, tuple(seeds), int(row_offset), scalings=scalings, x_source=x_source)
 
@@ -968,9 +966,16 @@ def _run_dx(dx_base, d_ha_list, w_a_list, p: float, seeds, row_offset: int, scal
     checked_w = _validate_branch_list(w_a_list, "w_a", label, device=dev, dtype=dt, expected_dim=k, rank_axis=0)
     for idx, (d_ha, w_a) in enumerate(zip(checked_dha, checked_w, strict=True)):
         if d_ha.shape[1] != w_a.shape[0]:
-            raise ValueError(f"{label}: branch {idx} rank mismatch d_ha={tuple(d_ha.shape)}, w_a={tuple(w_a.shape)}")
+            raise ValueError(f"{label}: branch {idx} rank mismatch {tuple(d_ha.shape)} vs {tuple(w_a.shape)}")
     return _launch_dx(
-        dx_out, checked_dha, checked_w, p_f, tuple(seeds), int(row_offset), accumulate=dx_base is not None, scalings=scalings
+        dx_out,
+        checked_dha,
+        checked_w,
+        p_f,
+        tuple(seeds),
+        int(row_offset),
+        accumulate=dx_base is not None,
+        scalings=scalings,
     )
 
 
@@ -1017,14 +1022,22 @@ class _FusedDropoutLoraAGroup(torch.autograd.Function):
         p, seeds, ro = ctx.p, ctx.seeds, ctx.row_offset
         dx = None
         if ctx.needs_input_grad[0]:
-            active = [(g, w, s) for g, w, s in zip(grad_h_list, saved_w, seeds, strict=True) if g is not None and w is not None]
+            active = [
+                (g, w, s)
+                for g, w, s in zip(grad_h_list, saved_w, seeds, strict=True)
+                if g is not None and w is not None
+            ]
             if active:
                 gs, ws, ss = zip(*active, strict=True)
                 dx = fused_dropout_lora_a_dx(gs, ws, p, ss, row_offset=ro)
             else:
                 dx = torch.zeros(ctx.x_meta[0], device=ctx.x_meta[1], dtype=ctx.x_meta[2])
         dwa: list[torch.Tensor | None] = [None] * len(seeds)
-        act = [(i, g, s) for i, (g, s) in enumerate(zip(grad_h_list, seeds, strict=True)) if ctx.needs_input_grad[4 + i] and g is not None]
+        act = [
+            (i, g, s)
+            for i, (g, s) in enumerate(zip(grad_h_list, seeds, strict=True))
+            if ctx.needs_input_grad[4 + i] and g is not None
+        ]
         if act:
             assert x_2d is not None
             idxs, gs, ss = zip(*act, strict=True)
@@ -1102,10 +1115,10 @@ def warm_lora_dropout_linear(
         }
         if dev.type == "cuda":
             x_fp8 = torch.zeros((2, k), device=dev, dtype=torch.float8_e4m3fn)
-            x_sources[X_SRC_CENTERED_RMSNORM] = (
-                *x_sources[X_SRC_CENTERED_RMSNORM],
-                *((X_SRC_CENTERED_RMSNORM, x_fp8, torch.zeros((k,), device=dev, dtype=nd), rstd) for nd in norm_dtypes),
+            rms_fp8 = tuple(
+                (X_SRC_CENTERED_RMSNORM, x_fp8, torch.zeros((k,), device=dev, dtype=nd), rstd) for nd in norm_dtypes
             )
+            x_sources[X_SRC_CENTERED_RMSNORM] = (*x_sources[X_SRC_CENTERED_RMSNORM], *rms_fp8)
             x_sources[X_SRC_PACKED_SILU_MUL_FP8] = (
                 (
                     X_SRC_PACKED_SILU_MUL_FP8,
@@ -1167,7 +1180,12 @@ def warm_lora_dropout_kernels(model: nn.Module) -> None:
         ):
             if isinstance(nm, nn.Module) and _ok_cuda(w := getattr(nm, "weight", None)):
                 norm_dtypes.add(w.dtype)
-        if type(module) is nn.Linear and module.bias is None and id(module) not in lora_child_ids and _ok_cuda(module.weight):
+        if (
+            type(module) is nn.Linear
+            and module.bias is None
+            and id(module) not in lora_child_ids
+            and _ok_cuda(module.weight)
+        ):
             if base_dev is None or (base_dt == torch.float32 and module.weight.dtype != torch.float32):
                 base_dev, base_dt = module.weight.device, module.weight.dtype
             base_unaligned_k |= module.in_features > 0 and module.in_features % 16 != 0

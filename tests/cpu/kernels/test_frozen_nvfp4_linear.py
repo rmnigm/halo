@@ -44,22 +44,21 @@ def _canonical_blocked(scales: torch.Tensor) -> torch.Tensor:
 
 
 def _oracle_quantize(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    values = x.float().reshape(x.shape[0], -1, 16)
-    global_scale = (values.abs().amax() / 2688.0).clamp(min=torch.finfo(torch.float32).tiny)
-    scales = (values.abs().amax(dim=-1) / 6.0 / global_scale).clamp(max=448.0).to(torch.float8_e4m3fn)
-    divisor = scales.float().unsqueeze(-1) * global_scale
-    normalized = torch.where(divisor == 0, 0.0, values / torch.where(divisor == 0, 1.0, divisor))
-    priority = torch.tensor((0, 2, 4, 6, 1, 3, 5, 7))
-    nearest = (normalized.abs().unsqueeze(-1) - torch.tensor(_LEVELS)[priority]).abs().argmin(dim=-1)
-    codes = (priority[nearest].to(torch.uint8) | (torch.signbit(normalized).to(torch.uint8) << 3)).reshape_as(x)
-    return codes[:, ::2] | (codes[:, 1::2] << 4), scales, global_scale
+    vals = x.float().reshape(x.shape[0], -1, 16)
+    gs = (vals.abs().amax() / 2688.0).clamp(min=torch.finfo(torch.float32).tiny)
+    sc = (vals.abs().amax(dim=-1) / 6.0 / gs).clamp(max=448.0).to(torch.float8_e4m3fn)
+    div = sc.float().unsqueeze(-1) * gs
+    norm = torch.where(div == 0, 0.0, vals / torch.where(div == 0, 1.0, div))
+    prio = torch.tensor((0, 2, 4, 6, 1, 3, 5, 7))
+    near = (norm.abs().unsqueeze(-1) - torch.tensor(_LEVELS)[prio]).abs().argmin(dim=-1)
+    codes = (prio[near].to(torch.uint8) | (torch.signbit(norm).to(torch.uint8) << 3)).reshape_as(x)
+    return codes[:, ::2] | (codes[:, 1::2] << 4), sc, gs
 
 
 @pytest.mark.parametrize("rows,blocks", [(1, 1), (33, 5), (127, 7), (128, 8), (257, 13)])
 def test_swizzle_matches_canonical_blocked_layout(rows, blocks):
     raw = (torch.arange(rows * blocks).reshape(rows, blocks) % 127).to(torch.uint8)
-    scales = raw.view(torch.float8_e4m3fn)
-    actual = swizzle_nvfp4_scales(scales)
+    actual = swizzle_nvfp4_scales(raw.view(torch.float8_e4m3fn))
     assert actual.dtype == torch.float8_e4m3fn and actual.is_contiguous() and actual.ndim == 1
     assert torch.equal(actual.view(torch.uint8), _canonical_blocked(raw))
     assert torch.equal(unswizzle_nvfp4_scales(actual, rows, blocks).view(torch.uint8), raw)
@@ -67,27 +66,28 @@ def test_swizzle_matches_canonical_blocked_layout(rows, blocks):
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
 @pytest.mark.parametrize("rows,cols", [(1, 16), (127, 80), (129, 128)])
-def test_quantization_oracle_midpoints_strided_empty_and_validation(dtype, rows, cols):
+def test_quantization_oracle(dtype, rows, cols):
     x = torch.randn(rows, cols, generator=torch.Generator().manual_seed(109), dtype=dtype)
     x[0, :16] = 0
     q, scales, gs = quantize_nvfp4_swizzled(x)
-    ref_q, ref_scales, ref_gs = _oracle_quantize(x)
+    rq, rsc, rgs = _oracle_quantize(x)
     assert q.shape == (rows, cols // 2) and q.dtype == torch.float4_e2m1fn_x2
-    assert torch.equal(q.view(torch.uint8), ref_q) and torch.equal(gs, ref_gs)
-    assert torch.equal(scales.view(torch.uint8), _canonical_blocked(ref_scales.view(torch.uint8)))
+    assert torch.equal(q.view(torch.uint8), rq) and torch.equal(gs, rgs)
+    assert torch.equal(scales.view(torch.uint8), _canonical_blocked(rsc.view(torch.uint8)))
     assert torch.count_nonzero(q.view(torch.uint8)[0, :8]) == 0
 
 
-def test_midpoints_edges_nonfinite_and_validation():
+def test_midpoints_edges_nonfinite_validation_and_guards(monkeypatch):
     x = torch.zeros((1, 32), dtype=torch.bfloat16)
-    x[0, :16] = torch.tensor((0.0, -0.0, 0.25, -0.25, 0.75, -0.75, 1.25, -1.25, 1.75, -1.75, 2.5, -2.5, 3.5, -3.5, 5.0, 6.0))
+    x[0, :16] = torch.tensor(
+        (0.0, -0.0, 0.25, -0.25, 0.75, -0.75, 1.25, -1.25, 1.75, -1.75, 2.5, -2.5, 3.5, -3.5, 5.0, 6.0)
+    )
     x[0, 16] = 2688.0
     q, scales, gs = quantize_nvfp4_swizzled(x)
-    expected = torch.tensor((0, 8, 0, 8, 2, 10, 2, 10, 4, 12, 4, 12, 6, 14, 6, 7), dtype=torch.uint8)
-    assert torch.equal(q.view(torch.uint8)[0, :8], expected[::2] | (expected[1::2] << 4))
+    exp = torch.tensor((0, 8, 0, 8, 2, 10, 2, 10, 4, 12, 4, 12, 6, 14, 6, 7), dtype=torch.uint8)
+    assert torch.equal(q.view(torch.uint8)[0, :8], exp[::2] | (exp[1::2] << 4))
     assert gs == 1 and unswizzle_nvfp4_scales(scales, 1, 2).float()[0, 0] == 1
 
-    # Strided, empty, non-finite, and invalid shapes/dtypes.
     s = torch.randn(7, 256, generator=torch.Generator().manual_seed(113), dtype=torch.bfloat16)[:, ::2]
     for a, e in zip(quantize_nvfp4_swizzled(s), quantize_nvfp4_swizzled(s.contiguous()), strict=True):
         assert torch.equal(a.view(torch.uint8), e.view(torch.uint8)) if a.ndim else torch.equal(a, e)
@@ -97,82 +97,72 @@ def test_midpoints_edges_nonfinite_and_validation():
         nf = torch.ones(3, 128, dtype=torch.bfloat16)
         nf[1, 19] = val
         assert not torch.isfinite(quantize_nvfp4_swizzled(nf)[2])
-    for bad_shape in ((128,), (2, 0), (2, 15)):
+    for bad in ((128,), (2, 0), (2, 15)):
         with pytest.raises(ValueError, match="2D matrix with positive K divisible by 16"):
-            quantize_nvfp4_swizzled(torch.zeros(bad_shape, dtype=torch.bfloat16))
+            quantize_nvfp4_swizzled(torch.zeros(bad, dtype=torch.bfloat16))
     with pytest.raises(ValueError, match="bfloat16, float16 or float32"):
         quantize_nvfp4_swizzled(torch.zeros(3, 128, dtype=torch.float64))
 
-
-@pytest.mark.parametrize("capability,expected", [((9, 0), False), ((10, 0), True), ((10, 3), True), ((12, 0), True)])
-def test_device_support_guards(monkeypatch, capability, expected):
     assert not supports_frozen_nvfp4_device(torch.device("cpu"))
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
-    monkeypatch.setattr(nvfp4, "_device_capability", lambda _index: capability)
-    assert supports_frozen_nvfp4_device(torch.device("cuda")) is expected
+    for cap, ok in (((9, 0), False), ((10, 0), True), ((10, 3), True), ((12, 0), True)):
+        monkeypatch.setattr(nvfp4, "_device_capability", lambda _i, c=cap: c)
+        assert supports_frozen_nvfp4_device(torch.device("cuda")) is ok
     monkeypatch.delattr(F, "scaled_mm")
     assert not supports_frozen_nvfp4_device(torch.device("cuda:0"))
 
 
-@pytest.mark.parametrize("architecture", [100, 103, 120])
-def test_triton_kernels_compile_and_sm120_zero_spills(tmp_path, architecture):
-    target = GPUTarget("cuda", architecture, 32)
-    for divisor in (2688.0, 6.0):
+@pytest.mark.parametrize("arch", [100, 103, 120])
+def test_triton_kernels_compile_and_sm120_zero_spills(tmp_path, arch):
+    target, floor = GPUTarget("cuda", arch, 32), torch.finfo(torch.float32).tiny
+    for div in (2688.0, 6.0):
         triton_compile(
             ASTSource(
-                nvfp4._global_scale_kernel,
-                signature={"amax_ptr": "*fp32", "out_ptr": "*fp32"},
-                constexprs={"FLOOR": torch.finfo(torch.float32).tiny, "DIVISOR": divisor},
+                nvfp4._global_scale_kernel, {"amax_ptr": "*fp32", "out_ptr": "*fp32"}, {"FLOOR": floor, "DIVISOR": div}
             ),
             target=target,
             options={"num_warps": 1},
         )
+    q_sig = {
+        "x_ptr": "*bf16",
+        "amax_ptr": "*fp32",
+        "global_out_ptr": "*fp32",
+        "q_ptr": "*u8",
+        "scale_ptr": "*fp8e4nv",
+        **{k: "i32" for k in ("m", "k", "sx0", "sx1", "sq", "k_tiles")},
+    }
     quant = triton_compile(
-        ASTSource(
-            nvfp4._quantize_nvfp4_kernel,
-            signature={
-                "x_ptr": "*bf16",
-                "amax_ptr": "*fp32",
-                "global_out_ptr": "*fp32",
-                "q_ptr": "*u8",
-                "scale_ptr": "*fp8e4nv",
-                **{key: "i32" for key in ("m", "k", "sx0", "sx1", "sq", "k_tiles")},
-            },
-            constexprs={"BLOCKS": 128, "FLOOR": torch.finfo(torch.float32).tiny, "DIVISOR": 2688.0},
-        ),
+        ASTSource(nvfp4._quantize_nvfp4_kernel, q_sig, {"BLOCKS": 128, "FLOOR": floor, "DIVISOR": 2688.0}),
         target=target,
         options={"num_warps": 4, "enable_fp_fusion": False},
     )
-    assert "cvt.rn.satfinite.e2m1x2.f32" in quant.asm["ptx"] and "div.rn.f32" in quant.asm["ptx"]
-    bwd_fp8 = triton_compile(
-        ASTSource(
-            nvfp4._quantize_bwd_from_fp8_kernel,
-            signature={
-                "w_ptr": "*fp8e4nv",
-                "w_scale_ptr": "*fp32",
-                "global_ptr": "*fp32",
-                "q_ptr": "*u8",
-                "scale_ptr": "*fp8e4nv",
-                **{key: "i32" for key in ("n", "k", "sw0", "sq", "k_tiles")},
-            },
-            constexprs={"BK": nvfp4._BWD_FP8_BK, "BN": nvfp4._BWD_FP8_BN},
-        ),
+    b_sig = {
+        "w_ptr": "*fp8e4nv",
+        "w_scale_ptr": "*fp32",
+        "global_ptr": "*fp32",
+        "q_ptr": "*u8",
+        "scale_ptr": "*fp8e4nv",
+        **{k: "i32" for k in ("n", "k", "sw0", "sq", "k_tiles")},
+    }
+    bwd = triton_compile(
+        ASTSource(nvfp4._quantize_bwd_from_fp8_kernel, b_sig, {"BK": nvfp4._BWD_FP8_BK, "BN": nvfp4._BWD_FP8_BN}),
         target=target,
         options={"num_warps": nvfp4._BWD_FP8_NUM_WARPS, "enable_fp_fusion": False},
     )
-    assert "cvt.rn.satfinite.e2m1x2.f32" in bwd_fp8.asm["ptx"] and "div.rn.f32" in bwd_fp8.asm["ptx"]
-    if architecture == 120:
-        for name, asm in (("quant", quant.asm["ptx"]), ("bwd_fp8", bwd_fp8.asm["ptx"])):
-            ptx_path = tmp_path / f"{name}.ptx"
-            ptx_path.write_text(asm)
+    for name, c in (("quant", quant), ("bwd_fp8", bwd)):
+        ptx = c.asm["ptx"]
+        assert "cvt.rn.satfinite.e2m1x2.f32" in ptx and "div.rn.f32" in ptx
+        if arch == 120:
+            p = tmp_path / f"{name}.ptx"
+            p.write_text(ptx)
             res = subprocess.run(
                 [
                     triton.knobs.nvidia.ptxas.path,
                     "-v",
                     "--regAllocOptLevel=2",
                     "--gpu-name=sm_120a",
-                    str(ptx_path),
+                    str(p),
                     "-o",
                     str(tmp_path / f"{name}.cubin"),
                 ],
@@ -190,7 +180,9 @@ def test_quantize_bwd_from_fp8_streaming_and_prequant_mm(monkeypatch):
     dy = torch.randn(19, 256, generator=gen, dtype=torch.bfloat16)
     fw = FrozenFP8Weight.from_tensor(w)
     assert fw.nvfp4_bwd_global_scale is not None
-    torch.testing.assert_close(fw.nvfp4_bwd_global_scale, nvfp4_bwd_global_scale_from_fp8_scale(fw.w_scale), rtol=0, atol=0)
+    torch.testing.assert_close(
+        fw.nvfp4_bwd_global_scale, nvfp4_bwd_global_scale_from_fp8_scale(fw.w_scale), rtol=0, atol=0
+    )
 
     qb, sb, gb = quantize_bwd_from_fp8(fw.w_fp8, fw.w_scale, global_scale=fw.nvfp4_bwd_global_scale)
     assert sum(t.numel() * t.element_size() for t in (qb, sb, gb)) == nvfp4_quantized_nbytes(128, 256)
@@ -201,7 +193,6 @@ def test_quantize_bwd_from_fp8_streaming_and_prequant_mm(monkeypatch):
 
     monkeypatch.setattr(fl, "supports_frozen_nvfp4_device", lambda _d: True)
     with env_pinned("HALO_FROZEN_FP8_BWD_NVFP4", "1"):
-        # lm_head-like out_features % 64 == 0 (K_bwd = 202048) with in_features % 128 == 0 is eligible.
         assert fl.supports_frozen_fp8_bwd_nvfp4(torch.device("cpu"), 202_048, 6_656)
         assert not fl.supports_frozen_fp8_bwd_nvfp4(torch.device("cpu"), 202_048, 64)
         assert not fl.supports_frozen_fp8_bwd_nvfp4(torch.device("cpu"), 96, 128)

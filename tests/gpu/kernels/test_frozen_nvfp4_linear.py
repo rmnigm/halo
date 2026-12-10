@@ -22,54 +22,48 @@ from halo.kernels.frozen_nvfp4_linear import (
 from tests.common.harness import cuda_syncs_are_errors, gpu_test_main, record_check
 from tests.common.numerics import fro_rel_err
 
-_BF16_GEMM_REL_TOL = 0.16
-_KERNEL_FUNCTIONS = (
-    nvfp4._global_scale_kernel,
-    nvfp4._quantize_nvfp4_kernel,
-    nvfp4._quantize_bwd_from_fp8_kernel,
-)
+_KERNELS = (nvfp4._global_scale_kernel, nvfp4._quantize_nvfp4_kernel, nvfp4._quantize_bwd_from_fp8_kernel)
 
 
 def test_quantization_matches_cpu_bytes_and_midpoints():
     gen = torch.Generator().manual_seed(211)
-    for dtype in (torch.bfloat16, torch.float16):
+    for dt in (torch.bfloat16, torch.float16):
         for rows, cols in ((1, 16), (127, 80), (257, 6656)):
-            x = torch.randn(rows, 2 * cols, generator=gen, dtype=dtype)[:, ::2]
+            x = torch.randn(rows, 2 * cols, generator=gen, dtype=dt)[:, ::2]
             x[0, :16] = 0
-            for a, e in zip(
-                quantize_nvfp4_swizzled(x.to("cuda", memory_format=torch.preserve_format)),
-                quantize_nvfp4_swizzled(x),
-                strict=True,
-            ):
-                assert torch.equal(a.cpu().view(torch.uint8), e.view(torch.uint8)) if a.ndim else torch.equal(a.cpu(), e)
+            got = quantize_nvfp4_swizzled(x.to("cuda", memory_format=torch.preserve_format))
+            for a, e in zip(got, quantize_nvfp4_swizzled(x), strict=True):
+                assert (
+                    torch.equal(a.cpu().view(torch.uint8), e.view(torch.uint8)) if a.ndim else torch.equal(a.cpu(), e)
+                )
     m = torch.zeros((1, 32), dtype=torch.bfloat16, device="cuda")
     m[0, :16] = torch.tensor(
         (0.0, -0.0, 0.25, -0.25, 0.75, -0.75, 1.25, -1.25, 1.75, -1.75, 2.5, -2.5, 3.5, -3.5, 5.0, 6.0), device="cuda"
     )
     m[0, 16] = 2688.0
     q, _, gs = quantize_nvfp4_swizzled(m)
-    assert torch.equal(q.view(torch.uint8)[0, :8], torch.tensor((0x80, 0x80, 0xA2, 0xA2, 0xC4, 0xC4, 0xE6, 0x76), dtype=torch.uint8, device="cuda"))
-    assert gs == 1
+    exp = torch.tensor((0x80, 0x80, 0xA2, 0xA2, 0xC4, 0xC4, 0xE6, 0x76), dtype=torch.uint8, device="cuda")
+    assert torch.equal(q.view(torch.uint8)[0, :8], exp) and gs == 1
 
 
 def test_abs_amax_streaming_cached_and_zero_spills():
     gen = torch.Generator(device="cuda").manual_seed(241)
-    for dtype in (torch.bfloat16, torch.float16):
-        x = torch.randn(131, 512, device="cuda", generator=gen, dtype=dtype)
-        for view in (x, x[:, ::2]):
-            expected = view.abs().amax().float()
-            nvfp4_abs_amax(view)
+    for dt in (torch.bfloat16, torch.float16):
+        x = torch.randn(131, 512, device="cuda", generator=gen, dtype=dt)
+        for v in (x, x[:, ::2]):
+            exp = v.abs().amax().float()
+            nvfp4_abs_amax(v)
             with cuda_syncs_are_errors():
-                actual = nvfp4_abs_amax(view)
-            assert torch.equal(actual, expected)
-            for a, b in zip(quantize_nvfp4_swizzled(view), quantize_nvfp4_swizzled(view, amax=expected), strict=True):
+                actual = nvfp4_abs_amax(v)
+            assert torch.equal(actual, exp)
+            for a, b in zip(quantize_nvfp4_swizzled(v), quantize_nvfp4_swizzled(v, amax=exp), strict=True):
                 assert torch.equal(a.view(torch.uint8), b.view(torch.uint8)) if a.ndim else torch.equal(a, b)
-    for special in (0.0, float("inf"), -float("inf"), float("nan")):
-        t = torch.zeros((4, 32), device="cuda", dtype=torch.bfloat16) if special == 0.0 else torch.ones((4, 32), device="cuda", dtype=torch.bfloat16)
-        if special != 0.0:
-            t[2, 7] = special
+    for sp in (0.0, float("inf"), -float("inf"), float("nan")):
+        t = (torch.zeros if sp == 0.0 else torch.ones)((4, 32), device="cuda", dtype=torch.bfloat16)
+        if sp != 0.0:
+            t[2, 7] = sp
         got = nvfp4_abs_amax(t)
-        assert torch.isnan(got) if special != special else got.item() == abs(special)
+        assert torch.isnan(got) if sp != sp else got.item() == abs(sp)
 
     for n, k in ((48, 17), (128, 128), (192, 128), (1280, 128), (8704, 6656), (6656, 19968), (39936, 6656)):
         w = torch.randn(n, k, device="cuda", generator=gen, dtype=torch.bfloat16) * 0.1
@@ -80,7 +74,7 @@ def test_abs_amax_streaming_cached_and_zero_spills():
         qb, sb, gb = quantize_bwd_from_fp8(fp8.w_fp8, fp8.w_scale, global_scale=gs)
         assert torch.equal(gb, gs)
         if n <= 1280:
-            rq, rs, rg = quantize_bwd_from_fp8(fp8.w_fp8.cpu(), fp8.w_scale.cpu(), global_scale=gs.cpu())
+            rq, rs, _ = quantize_bwd_from_fp8(fp8.w_fp8.cpu(), fp8.w_scale.cpu(), global_scale=gs.cpu())
             assert torch.equal(qb.cpu().view(torch.uint8), rq.view(torch.uint8))
             assert torch.equal(sb.cpu().view(torch.uint8), rs.view(torch.uint8))
 
@@ -90,17 +84,16 @@ def test_abs_amax_streaming_cached_and_zero_spills():
         fp8_s = FrozenFP8Weight.from_tensor(w_s)
         dx_stream = fp8_rowwise_backward_dx(dy_s, fp8_s)
         with cuda_syncs_are_errors():
-            dx_stream_nosync = fp8_rowwise_backward_dx(dy_s, fp8_s)
-        assert torch.equal(dx_stream, dx_stream_nosync) and fp8_s.w_nvfp4_bwd_cache is None
-        added = fp8_s.cache_col_major()
-        assert added == nvfp4_quantized_nbytes(256, 512) and fp8_s.w_nvfp4_bwd_cache is not None
+            dx_nosync = fp8_rowwise_backward_dx(dy_s, fp8_s)
+        assert torch.equal(dx_stream, dx_nosync) and fp8_s.w_nvfp4_bwd_cache is None
+        assert fp8_s.cache_col_major() == nvfp4_quantized_nbytes(256, 512) and fp8_s.w_nvfp4_bwd_cache is not None
         with cuda_syncs_are_errors():
             dx_cached = fp8_rowwise_backward_dx(dy_s, fp8_s)
-        assert torch.equal(dx_stream, dx_cached) and fro_rel_err(dx_stream, dy_s @ w_s) < _BF16_GEMM_REL_TOL
-        w_bwd, scale_bwd, gs_bwd = fp8_s.w_nvfp4_bwd_cache
+        assert torch.equal(dx_stream, dx_cached) and fro_rel_err(dx_stream, dy_s @ w_s) < 0.16
+        wb, sb, gsb = fp8_s.w_nvfp4_bwd_cache
         q_dy, s_dy, g_dy = quantize_nvfp4_swizzled(dy_s)
-        assert torch.equal(nvfp4_mm_prequant(q_dy, s_dy, g_dy, w_bwd, scale_bwd, gs_bwd, dy_s.dtype), dx_cached)
-        assert torch.equal(nvfp4_mm(dy_s, w_bwd, scale_bwd, gs_bwd, amax=nvfp4_abs_amax(dy_s)), dx_cached)
+        assert torch.equal(nvfp4_mm_prequant(q_dy, s_dy, g_dy, wb, sb, gsb, dy_s.dtype), dx_cached)
+        assert torch.equal(nvfp4_mm(dy_s, wb, sb, gsb, amax=nvfp4_abs_amax(dy_s)), dx_cached)
         fp8_s.clear_col_major_cache()
         assert fp8_s.w_nvfp4_bwd_cache is None
 
@@ -123,30 +116,26 @@ def test_abs_amax_streaming_cached_and_zero_spills():
     assert compiled.n_spills == 0, f"quantize_bwd_from_fp8 spills={compiled.n_spills}"
 
 
-def _compiled_variants() -> int:
-    device = torch.cuda.current_device()
-    return sum(len(kernel.device_caches[device][0]) for kernel in _KERNEL_FUNCTIONS)
-
-
 def test_warmup_covers_runtime_shape_variants():
-    for kernel in _KERNEL_FUNCTIONS:
-        kernel.device_caches.clear()
+    dev = torch.cuda.current_device()
+    for k in _KERNELS:
+        k.device_caches.clear()
     model = nn.ModuleList(
-        nn.Linear(128, 128, bias=False, device="cuda", dtype=dtype) for dtype in (torch.bfloat16, torch.float16)
+        nn.Linear(128, 128, bias=False, device="cuda", dtype=dt) for dt in (torch.bfloat16, torch.float16)
     )
     with env_pinned("HALO_FROZEN_FP8_BASE", "1"), env_pinned("HALO_FROZEN_FP8_BWD_NVFP4", "1"):
         warm_frozen_nvfp4_kernels(model)
-    warmed = _compiled_variants()
+    warmed = sum(len(k.device_caches[dev][0]) for k in _KERNELS)
     assert warmed > 0
-    for dtype in (torch.bfloat16, torch.float16):
+    for dt in (torch.bfloat16, torch.float16):
         for m, k, n in ((1, 128, 256), (17, 256, 128), (129, 384, 512)):
-            w_bwd, s_bwd, gs_bwd = quantize_bwd_from_fp8(
+            wb, sb, gsb = quantize_bwd_from_fp8(
                 torch.zeros((n, k), device="cuda", dtype=torch.float8_e4m3fn),
                 torch.ones((n,), device="cuda", dtype=torch.float32),
-                out_dtype=dtype,
+                out_dtype=dt,
             )
-            nvfp4_mm(torch.ones(m, n, device="cuda", dtype=dtype), w_bwd, s_bwd, gs_bwd)
-    assert _compiled_variants() == warmed
+            nvfp4_mm(torch.ones(m, n, device="cuda", dtype=dt), wb, sb, gsb)
+    assert sum(len(k.device_caches[dev][0]) for k in _KERNELS) == warmed
 
 
 @gpu_test_main(exact_world_size=1, prefix="frozen_nvfp4_linear", partial_state=False)

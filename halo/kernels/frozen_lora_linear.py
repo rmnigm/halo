@@ -86,7 +86,9 @@ class _PrecomputedGradCache(Generic[_T]):
 
 
 _precomputed_grad_amax: _PrecomputedGradCache[torch.Tensor] = _PrecomputedGradCache()
-_precomputed_grad_nvfp4: _PrecomputedGradCache[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = _PrecomputedGradCache()
+_precomputed_grad_nvfp4: _PrecomputedGradCache[tuple[torch.Tensor, torch.Tensor, torch.Tensor]] = (
+    _PrecomputedGradCache()
+)
 
 
 def register_precomputed_grad_amax(tensor: torch.Tensor, amax: torch.Tensor) -> None:
@@ -110,29 +112,29 @@ def register_precomputed_grad_nvfp4(
     if not tensor.is_contiguous() or tensor.is_inference():
         return
     if tensor.ndim < 1 or tensor.shape[-1] == 0 or tensor.shape[-1] % 16:
-        raise ValueError("A precomputed NVFP4 gradient requires a non-empty last dimension divisible by 16.")
+        raise ValueError("Precomputed NVFP4 gradient requires non-empty last dim divisible by 16.")
     n_cols = tensor.shape[-1]
     n_rows = tensor.numel() // n_cols
-    expected_scales = ((n_rows + 127) // 128) * (((n_cols // 16) + 3) // 4) * 512
-    fp4_dtype = getattr(torch, "float4_e2m1fn_x2", None)
-    if (
-        q.ndim != 2
-        or not q.is_contiguous()
-        or q.device != tensor.device
-        or q.shape != (n_rows, n_cols // 2)
-        or (fp4_dtype is not None and q.dtype != fp4_dtype)
-        or scales.ndim != 1
-        or not scales.is_contiguous()
-        or scales.dtype != torch.float8_e4m3fn
-        or scales.device != tensor.device
-        or scales.numel() != expected_scales
-        or global_scale.ndim != 0
-        or global_scale.dtype != torch.float32
-        or global_scale.device != tensor.device
-    ):
-        raise ValueError(
-            "Precomputed NVFP4 gradient payload must match the gradient device, shape and SWIZZLE_32_4_4 layout."
-        )
+    exp_scales = ((n_rows + 127) // 128) * (((n_cols // 16) + 3) // 4) * 512
+    fp4_dt = getattr(torch, "float4_e2m1fn_x2", None)
+    dev = tensor.device
+    ok = (
+        q.ndim == 2
+        and q.is_contiguous()
+        and q.device == dev
+        and q.shape == (n_rows, n_cols // 2)
+        and (fp4_dt is None or q.dtype == fp4_dt)
+        and scales.ndim == 1
+        and scales.is_contiguous()
+        and scales.dtype == torch.float8_e4m3fn
+        and scales.device == dev
+        and scales.numel() == exp_scales
+        and global_scale.ndim == 0
+        and global_scale.dtype == torch.float32
+        and global_scale.device == dev
+    )
+    if not ok:
+        raise ValueError("Precomputed NVFP4 payload must match gradient device, shape and SWIZZLE_32_4_4 layout.")
     _precomputed_grad_nvfp4.register(tensor, (q.detach(), scales.detach(), global_scale.detach()))
 
 
@@ -241,7 +243,7 @@ def _scale_and_quantize_rowwise_fp8_kernel(
     )
 
 
-# Keep default divisibility-by-16 specialization so aligned FP8 shapes share one vectorized ld.global.v4/st.global.v4 binary.
+# Keep default divisibility-by-16 specialization for vectorized ld.global.v4/st.global.v4 loads and stores.
 @triton.jit
 def _transpose_fp8_kernel(
     in_ptr, out_ptr, n_rows, n_cols, stride_in, stride_out, BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr
@@ -305,7 +307,11 @@ def _run_rowwise_fp8_quant(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     x_2d = as_2d_row_major(x)
     n_rows, n_cols = x_2d.shape
-    fp8 = out_fp8 if out_fp8 is not None else torch.empty((n_rows, n_cols), device=x_2d.device, dtype=torch.float8_e4m3fn)
+    fp8 = (
+        out_fp8
+        if out_fp8 is not None
+        else torch.empty((n_rows, n_cols), device=x_2d.device, dtype=torch.float8_e4m3fn)
+    )
     scale = out_scale if out_scale is not None else torch.empty((n_rows, 1), device=x_2d.device, dtype=torch.float32)
     if n_rows == 0 or n_cols == 0:
         return fp8, scale
@@ -347,7 +353,7 @@ def scale_and_quantize_rowwise_fp8(dy: torch.Tensor, w_scale_norm: torch.Tensor)
 
 
 def transpose_fp8_col_major(w_fp8: torch.Tensor) -> torch.Tensor:
-    """Return a column-major ``[N, K]`` view (``stride == (1, N)``) of row-major ``w_fp8 [N, K]`` for ``_scaled_mm``."""
+    """Return a col-major ``[N, K]`` view (``stride == (1, N)``) of row-major ``w_fp8`` for ``_scaled_mm``."""
     n_rows, n_cols = w_fp8.shape
     if n_rows == 0 or n_cols == 0 or not w_fp8.is_cuda:
         return w_fp8.t().contiguous().t()
@@ -423,32 +429,28 @@ class FrozenFP8Weight:
 
     @property
     def nbytes(self) -> int:
-        total = sum(t.numel() * t.element_size() for t in (self.w_fp8, self.w_scale, self.w_scale_norm, self.s_median_1xK))
+        ts = [self.w_fp8, self.w_scale, self.w_scale_norm, self.s_median_1xK]
         if self.w_col_cache is not None:
-            total += self.w_col_cache.numel() * self.w_col_cache.element_size()
+            ts.append(self.w_col_cache)
         if self.w_nvfp4_bwd_cache is not None:
-            total += sum(t.numel() * t.element_size() for t in self.w_nvfp4_bwd_cache)
-        return total
+            ts.extend(self.w_nvfp4_bwd_cache)
+        return sum(t.numel() * t.element_size() for t in ts)
 
     def cache_col_major(self) -> int:
-        """Materialize and cache the backward weight once (NVFP4 on Blackwell when enabled, else col-major FP8);
-        returns extra bytes allocated."""
+        """Materialize and cache backward weight once (NVFP4 on Blackwell when enabled, else col-major FP8)."""
         if self.has_bwd_cache:
             return 0
         if self.uses_nvfp4_bwd_cache:
-            w_bwd, scale_bwd, gs_bwd = quantize_bwd_from_fp8(
+            w_bwd, s_bwd, gs_bwd = quantize_bwd_from_fp8(
                 self.w_fp8, self.w_scale, out_dtype=self.orig_dtype, global_scale=self.nvfp4_bwd_global_scale
             )
-            self.w_nvfp4_bwd_cache = (w_bwd, scale_bwd, gs_bwd.clone())
+            self.w_nvfp4_bwd_cache = (w_bwd, s_bwd, gs_bwd.clone())
             return sum(t.numel() * t.element_size() for t in self.w_nvfp4_bwd_cache)
         self.w_col_cache = transpose_fp8_col_major(self.w_fp8)
         return self.w_col_cache.numel() * self.w_col_cache.element_size()
 
     def clear_col_major_cache(self) -> None:
-        """Release any cached backward weight (FP8 col-major transpose or NVFP4 backward cache)."""
-        self.w_col_cache = None
-        self.w_nvfp4_bwd_cache = None
-        self.dgu_amax_ema = None
+        self.w_col_cache = self.w_nvfp4_bwd_cache = self.dgu_amax_ema = None
 
     @classmethod
     def from_quantized(cls, w_fp8: torch.Tensor, w_scale: torch.Tensor, *, orig_dtype: torch.dtype) -> FrozenFP8Weight:
@@ -474,7 +476,7 @@ class FrozenFP8Weight:
     @classmethod
     @torch.no_grad()
     def from_slices(cls, weights: Sequence[torch.Tensor]) -> FrozenFP8Weight:
-        """Quantize multiple ``[N_i, K]`` weights directly into one contiguous FP8 weight without a BF16 concat copy."""
+        """Quantize ``[N_i, K]`` weights directly into one contiguous FP8 weight without a BF16 concat copy."""
         if len(weights) == 1:
             return cls.from_tensor(weights[0])
         first = weights[0]
@@ -517,32 +519,31 @@ def _validate_prequant_fp8(
     if not isinstance(prequant_fp8, tuple) or len(prequant_fp8) != 2:
         raise ValueError("prequant_fp8 must be an (FP8 activation, FP32 row scale) tuple.")
     x_fp8, scale_x = prequant_fp8
-    if (
-        not isinstance(fp8_weight, FrozenFP8Weight)
-        or not x_2d.is_cuda
-        or x_2d.ndim != 2
-        or x_2d.dtype not in FP8_SUPPORTED_DTYPES
-        or not is_plain_tensor(x_2d)
-        or fp8_weight.device != x_2d.device
-        or x_2d.shape[1] != fp8_weight.in_features
-        or not isinstance(x_fp8, torch.Tensor)
-        or not isinstance(scale_x, torch.Tensor)
-        or not is_plain_tensor(x_fp8)
-        or not is_plain_tensor(scale_x)
-        or x_fp8.device != x_2d.device
-        or scale_x.device != x_2d.device
-        or x_fp8.dtype != torch.float8_e4m3fn
-        or scale_x.dtype != torch.float32
-        or x_fp8.shape != x_2d.shape
-        or scale_x.shape != (x_2d.shape[0], 1)
-        or x_fp8.stride(1) != 1
-        or x_fp8.stride(0) < x_2d.shape[1]
-        or not scale_x.is_contiguous()
-    ):
-        raise ValueError(
-            "prequant_fp8 requires a matching CUDA FrozenFP8Weight, row-major float8_e4m3fn [M, K] activation "
-            "and contiguous float32 [M, 1] scale on the input device."
-        )
+    dev = x_2d.device
+    ok = (
+        isinstance(fp8_weight, FrozenFP8Weight)
+        and x_2d.is_cuda
+        and x_2d.ndim == 2
+        and x_2d.dtype in FP8_SUPPORTED_DTYPES
+        and is_plain_tensor(x_2d)
+        and fp8_weight.device == dev
+        and x_2d.shape[1] == fp8_weight.in_features
+        and isinstance(x_fp8, torch.Tensor)
+        and isinstance(scale_x, torch.Tensor)
+        and is_plain_tensor(x_fp8)
+        and is_plain_tensor(scale_x)
+        and x_fp8.device == dev
+        and scale_x.device == dev
+        and x_fp8.dtype == torch.float8_e4m3fn
+        and scale_x.dtype == torch.float32
+        and x_fp8.shape == x_2d.shape
+        and scale_x.shape == (x_2d.shape[0], 1)
+        and x_fp8.stride(1) == 1
+        and x_fp8.stride(0) >= x_2d.shape[1]
+        and scale_x.is_contiguous()
+    )
+    if not ok:
+        raise ValueError("prequant_fp8 requires matching CUDA FrozenFP8Weight, row-major E4M3 [M, K] and fp32 [M, 1].")
 
 
 def fp8_rowwise_forward(
@@ -576,7 +577,10 @@ def fp8_rowwise_backward_dx(
     nvfp4_triplet = fp8_weight.w_nvfp4_bwd_cache
     if nvfp4_triplet is None and fp8_weight.w_col_cache is None and fp8_weight.uses_nvfp4_bwd_cache:
         nvfp4_triplet = quantize_bwd_from_fp8(
-            fp8_weight.w_fp8, fp8_weight.w_scale, out_dtype=fp8_weight.orig_dtype, global_scale=fp8_weight.nvfp4_bwd_global_scale
+            fp8_weight.w_fp8,
+            fp8_weight.w_scale,
+            out_dtype=fp8_weight.orig_dtype,
+            global_scale=fp8_weight.nvfp4_bwd_global_scale,
         )
     if nvfp4_triplet is not None:
         w_bwd, scale_bwd, global_scale_bwd = nvfp4_triplet
@@ -590,12 +594,9 @@ def fp8_rowwise_backward_dx(
     return ((dy_fp8.float() @ w_col.float()) * scale_dy * fp8_weight.s_median_1xK).to(grad_2d.dtype)
 
 
-def base_forward_2d(
-    x_2d: torch.Tensor,
-    base_w: torch.Tensor | FrozenFP8Weight,
-    prequant_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
+def _base_fwd_2d(
+    x_2d: torch.Tensor, base_w: torch.Tensor | FrozenFP8Weight, prequant_fp8: tuple[torch.Tensor, torch.Tensor] | None
 ) -> torch.Tensor:
-    """Compute the frozen base projection ``x_2d @ W^T`` for dense or FP8 weights."""
     if isinstance(base_w, FrozenFP8Weight):
         if x_2d.shape[0] == 0 and prequant_fp8 is None:
             return x_2d.new_empty((0, base_w.out_features))
@@ -605,21 +606,18 @@ def base_forward_2d(
     return F.linear(x_2d, base_w)
 
 
-def base_backward_dx_2d(
+def _base_bwd_dx_2d(
     grad_2d: torch.Tensor,
     base_w: torch.Tensor | FrozenFP8Weight,
     *,
     amax: torch.Tensor | None = None,
     prequant_nvfp4: tuple[torch.Tensor, torch.Tensor, torch.Tensor] | None = None,
 ) -> torch.Tensor:
-    """Compute the frozen base input gradient ``grad_2d @ W`` for dense or FP8 weights."""
     if isinstance(base_w, torch.Tensor):
         return torch.matmul(grad_2d, base_w)
-    return (
-        grad_2d.new_empty((0, base_w.in_features))
-        if grad_2d.shape[0] == 0
-        else fp8_rowwise_backward_dx(grad_2d, base_w, amax=amax, prequant_nvfp4=prequant_nvfp4)
-    )
+    if grad_2d.shape[0] == 0:
+        return grad_2d.new_empty((0, base_w.in_features))
+    return fp8_rowwise_backward_dx(grad_2d, base_w, amax=amax, prequant_nvfp4=prequant_nvfp4)
 
 
 def _save_if(saved: list[torch.Tensor], cond: bool, t: torch.Tensor) -> int | None:
@@ -681,7 +679,7 @@ class FrozenLinearWithLoRA(torch.autograd.Function):
         if len(lora_pairs) != 2 * len(lora_specs):
             raise ValueError(f"Expected {2 * len(lora_specs)} LoRA tensors, got {len(lora_pairs)}")
         x_shape = x.shape
-        out_2d = base_forward_2d(x.reshape(-1, x_shape[-1]), base_w, prequant_fp8=prequant_fp8)
+        out_2d = _base_fwd_2d(x.reshape(-1, x_shape[-1]), base_w, prequant_fp8)
         saved: list[torch.Tensor] = [base_w] if isinstance(base_w, torch.Tensor) else []
         save_meta, a_shapes = [], []
         for idx, (offset, length, scaling) in enumerate(lora_specs):
@@ -690,7 +688,13 @@ class FrozenLinearWithLoRA(torch.autograd.Function):
             a_2d = a_i.reshape(-1, a_i.shape[-1])
             _addmm_slice(out_2d, offset, length, scaling, a_2d, wb_i)
             save_meta.append(
-                (offset, length, scaling, _save_if(saved, a_i.requires_grad, wb_i), _save_if(saved, wb_i.requires_grad, a_2d))
+                (
+                    offset,
+                    length,
+                    scaling,
+                    _save_if(saved, a_i.requires_grad, wb_i),
+                    _save_if(saved, wb_i.requires_grad, a_2d),
+                )
             )
         ctx.save_for_backward(*saved)
         ctx.quantized_weight = None if isinstance(base_w, torch.Tensor) else base_w
@@ -719,7 +723,7 @@ class FrozenLinearWithLoRA(torch.autograd.Function):
                 dwb = scaled_mm_2d(g_slice.t(), saved[a_idx], scaling)
             lora_grads.extend((da, dwb))
         dx = (
-            base_backward_dx_2d(grad_2d, base_w, amax=amax, prequant_nvfp4=prequant_nvfp4).view(ctx.x_shape)
+            _base_bwd_dx_2d(grad_2d, base_w, amax=amax, prequant_nvfp4=prequant_nvfp4).view(ctx.x_shape)
             if ctx.needs_input_grad[0]
             else None
         )
@@ -748,7 +752,7 @@ class FrozenLinearWithFusedLoRA(torch.autograd.Function):
             raise ValueError(f"Expected {n_weights} LoRA weight tensors for {n_b} slices, got {len(lora_weights)}")
 
         x_shape, x_2d = x.shape, as_2d_row_major(x)
-        out_2d = base_forward_2d(x_2d, base_w, prequant_fp8=prequant_fp8)
+        out_2d = _base_fwd_2d(x_2d, base_w, prequant_fp8)
         saved: list[torch.Tensor] = [base_w] if isinstance(base_w, torch.Tensor) else []
         eff_p, x_idx = float(dropout_p), None
         x_src_kind, x_src_indices, save_meta, seeds, use_triton = X_SRC_IDENTITY, (), [], (), False
@@ -833,7 +837,7 @@ class FrozenLinearWithFusedLoRA(torch.autograd.Function):
                 dwb_i = scaled_mm_2d(g_slice.t(), saved[ha_idx], scaling)
                 lora_grads[2 * idx + 1] = dwb_i if dwb_i.dtype == wb_dtype else dwb_i.to(wb_dtype)
 
-        dx_base = base_backward_dx_2d(grad_2d, base_w, amax=amax, prequant_nvfp4=prequant_nvfp4) if need_dx else None
+        dx_base = _base_bwd_dx_2d(grad_2d, base_w, amax=amax, prequant_nvfp4=prequant_nvfp4) if need_dx else None
         if dx_base is not None and dx_items:
             dx_dhas, dx_was, dx_seeds, dx_scalings = zip(*dx_items, strict=True)
             if ctx.use_triton and (ctx.dropout_p > 0.0 or len(dx_dhas) > 1):

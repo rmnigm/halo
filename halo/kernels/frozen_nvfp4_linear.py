@@ -198,28 +198,23 @@ def _quantize_bwd_from_fp8_kernel(
     tl.store(scale_ptr + nvfp4_scale_offset(row, block, k_tiles), scale, row < tl.cdiv(k, 128) * 128)
 
 
-def nvfp4_global_scale(amax: torch.Tensor) -> torch.Tensor:
-    """Derive a 0-d FP32 NVFP4 global scale from a tensor ``amax`` without host sync."""
+def _scale_from_amax(amax: torch.Tensor, divisor: float) -> torch.Tensor:
     if amax.is_cuda:
         scale = torch.empty_like(amax)
-        _global_scale_kernel[(1,)](
-            amax, scale, FLOOR=NVFP4_GLOBAL_SCALE_FLOOR, DIVISOR=_GLOBAL_SCALE_DIVISOR, num_warps=1
-        )
+        _global_scale_kernel[(1,)](amax, scale, FLOOR=NVFP4_GLOBAL_SCALE_FLOOR, DIVISOR=divisor, num_warps=1)
         return scale
-    return (amax / _GLOBAL_SCALE_DIVISOR).clamp_min(NVFP4_GLOBAL_SCALE_FLOOR)
+    return (amax / divisor).clamp_min(NVFP4_GLOBAL_SCALE_FLOOR)
+
+
+def nvfp4_global_scale(amax: torch.Tensor) -> torch.Tensor:
+    """Derive a 0-d FP32 NVFP4 global scale from a tensor ``amax`` without host sync."""
+    return _scale_from_amax(amax, _GLOBAL_SCALE_DIVISOR)
 
 
 def nvfp4_bwd_global_scale_from_fp8_scale(w_scale: torch.Tensor) -> torch.Tensor:
-    """Derive an exact NVFP4 backward ``global_scale`` directly from row-wise FP8 ``w_scale`` with zero extra pass."""
-    amax_scale = (
-        w_scale.detach().abs().amax().float() if w_scale.numel() else w_scale.new_zeros((), dtype=torch.float32)
-    )
-    divisor = _GLOBAL_SCALE_DIVISOR / _FP8_E4M3_MAX
-    if amax_scale.is_cuda:
-        scale = torch.empty_like(amax_scale)
-        _global_scale_kernel[(1,)](amax_scale, scale, FLOOR=NVFP4_GLOBAL_SCALE_FLOOR, DIVISOR=divisor, num_warps=1)
-        return scale
-    return (amax_scale / divisor).clamp_min(NVFP4_GLOBAL_SCALE_FLOOR)
+    """Derive an exact NVFP4 backward ``global_scale`` directly from row-wise FP8 ``w_scale``."""
+    amax_s = w_scale.detach().abs().amax().float() if w_scale.numel() else w_scale.new_zeros((), dtype=torch.float32)
+    return _scale_from_amax(amax_s, _GLOBAL_SCALE_DIVISOR / _FP8_E4M3_MAX)
 
 
 def _quantize_eager(x: torch.Tensor, global_scale: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -261,6 +256,11 @@ def nvfp4_abs_amax(x_2d: torch.Tensor) -> torch.Tensor:
     return torch.linalg.vector_norm(x_2d.detach(), ord=float("inf"), dtype=torch.float32)
 
 
+def _require_nvfp4_cuda(device: torch.device) -> None:
+    if not supports_frozen_nvfp4_device(device):
+        raise ValueError("NVFP4 quantization requires CUDA SM100+ and PyTorch with float4_e2m1fn_x2/scaled_mm.")
+
+
 def quantize_nvfp4_swizzled(
     x_2d: torch.Tensor, *, amax: torch.Tensor | None = None
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
@@ -275,8 +275,7 @@ def quantize_nvfp4_swizzled(
     q, scales = _allocate_quantized(m, k, x_2d.device)
     amax_f32 = nvfp4_abs_amax(x_2d) if amax is None else amax.detach()
     if m > 0 and x_2d.is_cuda:
-        if not supports_frozen_nvfp4_device(x_2d.device):
-            raise ValueError("NVFP4 quantization requires CUDA SM100+ and PyTorch with float4_e2m1fn_x2/scaled_mm.")
+        _require_nvfp4_cuda(x_2d.device)
         global_scale = torch.empty((), device=x_2d.device, dtype=torch.float32)
         k_tiles = triton.cdiv(k // 16, 4)
         grid = (triton.cdiv(m, 128) * 128 // (_QUANT_BLOCKS // 4), k_tiles)
@@ -314,8 +313,7 @@ def quantize_bwd_from_fp8(
     out_dtype: torch.dtype = torch.bfloat16,
     global_scale: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """Quantize transposed row-wise FP8 weight ``(w_fp8 * w_scale).T`` ``[K, N]`` to NVFP4 in one CUDA pass (or eager
-    CPU fallback)."""
+    """Quantize transposed row-wise FP8 weight ``(w_fp8 * w_scale).T`` ``[K, N]`` to NVFP4 in one CUDA pass."""
     if w_fp8.ndim != 2 or w_fp8.shape[0] == 0 or w_fp8.shape[1] == 0 or w_fp8.shape[0] % 16:
         raise ValueError("quantize_bwd_from_fp8 requires a 2D weight with positive N divisible by 16 and K > 0.")
     n, k = w_fp8.shape
@@ -332,8 +330,7 @@ def quantize_bwd_from_fp8(
     s_1d = w_scale_1d.to(device=w_2d.device, dtype=torch.float32).contiguous()
     gs = nvfp4_bwd_global_scale_from_fp8_scale(s_1d) if global_scale is None else global_scale
     if w_2d.is_cuda:
-        if not supports_frozen_nvfp4_device(w_2d.device):
-            raise ValueError("NVFP4 quantization requires CUDA SM100+ and PyTorch with float4_e2m1fn_x2/scaled_mm.")
+        _require_nvfp4_cuda(w_2d.device)
         qb, sb = _allocate_quantized(k, n, w_2d.device)
         k_tiles = triton.cdiv(n // 16, 4)
         grid = (triton.cdiv(k, 128) * (128 // _BWD_FP8_BK), k_tiles)
@@ -354,8 +351,7 @@ def quantize_bwd_from_fp8(
             enable_fp_fusion=False,
         )
         return qb.view(torch.float4_e2m1fn_x2), sb, gs
-    deq_t = (w_2d.float() * s_1d.unsqueeze(1)).t()
-    codes, logical_scales = _quantize_eager(deq_t, gs)
+    codes, logical_scales = _quantize_eager((w_2d.float() * s_1d.unsqueeze(1)).t(), gs)
     return codes.view(torch.float4_e2m1fn_x2), swizzle_nvfp4_scales(logical_scales), gs
 
 

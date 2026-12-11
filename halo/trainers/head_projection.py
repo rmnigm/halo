@@ -17,6 +17,51 @@ from halo.models.head_transform import HeadTransform
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.runtime.dtensor import materialize_dtensor
 
+# bf16 Tensor Core GEMMs require N to be a multiple of 8 (CLAUDE.md: off-multiple-of-8 runs 4-9x slower).
+GEMM_ROW_ALIGN = 8
+
+
+def ceil8(n: int) -> int:
+    """Round ``n`` up to the next multiple of 8 for aligned bf16 Tensor Core GEMMs."""
+    return ((n + GEMM_ROW_ALIGN - 1) // GEMM_ROW_ALIGN) * GEMM_ROW_ALIGN
+
+
+def aligned_row_linear(
+    x: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    row_indices: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Linear projection onto ``row_indices`` (or all rows of ``weight`` when ``None``), padding the GEMM output width
+    to ``ceil8`` so bf16 Tensor Cores stay aligned while returning exact ``[M, U]`` outputs and gradients."""
+    num_rows = weight.size(0)
+    if row_indices is None:
+        if num_rows == 0:
+            return F.linear(x, weight, bias)
+        padded = ceil8(num_rows)
+        if padded == num_rows:
+            return F.linear(x, weight, bias)
+        pad = padded - num_rows
+        w_pad = F.pad(weight, (0, 0, 0, pad))
+        b_pad = None if bias is None else F.pad(bias, (0, pad))
+        return F.linear(x, w_pad, b_pad)[:, :num_rows]
+
+    u = row_indices.numel()
+    if u == 0:
+        empty_w = weight.new_empty((0, weight.size(1)))
+        empty_b = None if bias is None else bias.new_empty((0,))
+        zero_conn = weight.sum() * 0.0 + (0.0 if bias is None else bias.sum() * 0.0)
+        return F.linear(x, empty_w, empty_b) + zero_conn
+
+    sub_w = weight.index_select(0, row_indices)
+    sub_b = None if bias is None else bias.index_select(0, row_indices)
+    pad = ceil8(u) - u
+    if pad > 0:
+        sub_w = F.pad(sub_w, (0, 0, 0, pad))
+        sub_b = None if sub_b is None else F.pad(sub_b, (0, pad))
+        return F.linear(x, sub_w, sub_b)[:, :u]
+    return F.linear(x, sub_w, sub_b)
+
 
 @dataclass(frozen=True)
 class _HeadAdapter:
@@ -66,6 +111,16 @@ class HeadProjector:
         result_dtype = logits.dtype
         for adapter, x in zip(self.adapters, dropped, strict=True):
             delta = F.linear(F.linear(x, adapter.lora_a), adapter.lora_b, adapter.lora_b_bias)
+            logits = logits + delta * adapter.scaling
+        return self.transform.scale_logits(logits.to(result_dtype))
+
+    def project_rows(self, scaled: torch.Tensor, *dropped: torch.Tensor, row_indices: torch.Tensor) -> torch.Tensor:
+        """Logits ``[rows, len(row_indices)]`` at selected output rows of :attr:`weight`, avoiding a full ``[rows, V]``
+        allocation when ``len(row_indices) << V`` and aligning the GEMM width to a multiple of 8."""
+        logits = aligned_row_linear(scaled, self.weight, self.bias, row_indices)
+        result_dtype = logits.dtype
+        for adapter, x in zip(self.adapters, dropped, strict=True):
+            delta = aligned_row_linear(F.linear(x, adapter.lora_a), adapter.lora_b, adapter.lora_b_bias, row_indices)
             logits = logits + delta * adapter.scaling
         return self.transform.scale_logits(logits.to(result_dtype))
 

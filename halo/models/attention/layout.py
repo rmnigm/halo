@@ -29,7 +29,7 @@ SCORE_PASSES = 6.0
 INDEX_PASSES = 2.0
 
 
-class _AttentionKind(enum.StrEnum):
+class AttentionKind(enum.StrEnum):
     FULL = "full"
     WINDOW = "window"
     CHUNKED = "chunked"
@@ -40,23 +40,23 @@ class _AttentionKind(enum.StrEnum):
 
 # "hybrid" is full attention with a convolution branch. An entry outside this table raises rather than costing an
 # unknown mixer as full attention.
-LAYER_TYPE_KINDS: dict[str, _AttentionKind] = {
-    "full_attention": _AttentionKind.FULL,
-    "hybrid": _AttentionKind.FULL,
-    "sliding_attention": _AttentionKind.WINDOW,
-    "hybrid_sliding": _AttentionKind.WINDOW,
-    "chunked_attention": _AttentionKind.CHUNKED,
-    "indexed_attention": _AttentionKind.SPARSE,
-    "compressed_sparse_attention": _AttentionKind.COMPRESSED,
-    "heavily_compressed_attention": _AttentionKind.COMPRESSED,
-    LINEAR_ATTENTION_LAYER_TYPE: _AttentionKind.NONE,
-    "conv": _AttentionKind.NONE,
+LAYER_TYPE_KINDS: dict[str, AttentionKind] = {
+    "full_attention": AttentionKind.FULL,
+    "hybrid": AttentionKind.FULL,
+    "sliding_attention": AttentionKind.WINDOW,
+    "hybrid_sliding": AttentionKind.WINDOW,
+    "chunked_attention": AttentionKind.CHUNKED,
+    "indexed_attention": AttentionKind.SPARSE,
+    "compressed_sparse_attention": AttentionKind.COMPRESSED,
+    "heavily_compressed_attention": AttentionKind.COMPRESSED,
+    LINEAR_ATTENTION_LAYER_TYPE: AttentionKind.NONE,
+    "conv": AttentionKind.NONE,
     # Nemotron-H declares its feed-forward blocks as layers of their own.
-    "moe": _AttentionKind.NONE,
-    "mlp": _AttentionKind.NONE,
+    "moe": AttentionKind.NONE,
+    "mlp": AttentionKind.NONE,
 }
 
-_BOUNDED_KINDS = frozenset({_AttentionKind.WINDOW, _AttentionKind.CHUNKED, _AttentionKind.SPARSE})
+_BOUNDED_KINDS = frozenset({AttentionKind.WINDOW, AttentionKind.CHUNKED, AttentionKind.SPARSE})
 
 # The layer types that select their keys through a QK-only indexer bounded by ``index_topk``.
 _INDEXED_LAYER_TYPES = frozenset({"indexed_attention", "compressed_sparse_attention"})
@@ -80,7 +80,7 @@ class LayerAttention:
     """``keys`` bounds the attended keys, ``rate`` compresses the key stream, ``local_window`` adds a compressed
     layer's local band, and ``index_width`` / ``index_pool`` describe a QK-only indexer."""
 
-    kind: _AttentionKind
+    kind: AttentionKind
     width: float
     keys: int | None = None
     rate: int = 1
@@ -89,9 +89,9 @@ class LayerAttention:
     index_pool: int = 1
 
     def score_keys(self, lengths: torch.Tensor) -> torch.Tensor:
-        if self.kind == _AttentionKind.NONE:
+        if self.kind == AttentionKind.NONE:
             return torch.zeros_like(lengths)
-        if self.kind == _AttentionKind.FULL:
+        if self.kind == AttentionKind.FULL:
             return lengths
         if self.kind in _BOUNDED_KINDS:
             return lengths.clamp(max=self.keys)
@@ -145,17 +145,17 @@ class AttentionLayout:
         """The banner form, ``18×full + 18×window(128) @ width 8192``."""
         counts: dict[tuple[str, int | None, int], int] = {}
         for layer in self.layers:
-            key = (layer.kind, layer.keys if layer.kind != _AttentionKind.COMPRESSED else None, layer.rate)
+            key = (layer.kind, layer.keys if layer.kind != AttentionKind.COMPRESSED else None, layer.rate)
             counts[key] = counts.get(key, 0) + 1
         parts = []
         for (kind, keys, rate), count in counts.items():
-            label = "no-attention" if kind == _AttentionKind.NONE else str(kind)
+            label = "no-attention" if kind == AttentionKind.NONE else str(kind)
             if kind in _BOUNDED_KINDS:
                 label += f"({keys})"
-            elif kind == _AttentionKind.COMPRESSED:
+            elif kind == AttentionKind.COMPRESSED:
                 label += f"(/{rate})"
             parts.append(f"{count}×{label}")
-        widths = sorted({layer.width for layer in self.layers if layer.kind != _AttentionKind.NONE})
+        widths = sorted({layer.width for layer in self.layers if layer.kind != AttentionKind.NONE})
         if not widths:
             return " + ".join(parts)
         width = f"{widths[0]:.0f}" if len(widths) == 1 else f"{widths[0]:.0f}–{widths[-1]:.0f}"
@@ -235,17 +235,17 @@ def _layer_attention(decoder, layer_type: str, index: int) -> LayerAttention:
             f"{sorted(LAYER_TYPE_KINDS)}"
         )
     width = _score_width(decoder, index)
-    if kind is _AttentionKind.NONE:
+    if kind is AttentionKind.NONE:
         return LayerAttention(kind, 0.0)
-    if kind is _AttentionKind.FULL:
+    if kind is AttentionKind.FULL:
         return LayerAttention(kind, width)
-    if kind is _AttentionKind.WINDOW:
+    if kind is AttentionKind.WINDOW:
         return LayerAttention(kind, width, keys=_positive(decoder, index, "sliding_window", layer_type))
-    if kind is _AttentionKind.CHUNKED:
+    if kind is AttentionKind.CHUNKED:
         return LayerAttention(kind, width, keys=_positive(decoder, index, "attention_chunk_size", layer_type))
     indexed = layer_type in _INDEXED_LAYER_TYPES
     index_width, index_pool = _indexer(decoder, index) if indexed else (0.0, 1)
-    if kind is _AttentionKind.SPARSE:
+    if kind is AttentionKind.SPARSE:
         return LayerAttention(
             kind,
             width,
@@ -322,7 +322,7 @@ def has_latent_attention(cfg) -> bool:
 def has_sliding_window_layers(cfg) -> bool:
     """Does not raise on an entry outside :data:`LAYER_TYPE_KINDS`, which counts as not sliding."""
     declared = get_config_field(cfg, "layer_types") or (_uniform_layer_type(cfg),)
-    return any(LAYER_TYPE_KINDS.get(layer_type) is _AttentionKind.WINDOW for layer_type in declared)
+    return any(LAYER_TYPE_KINDS.get(layer_type) is AttentionKind.WINDOW for layer_type in declared)
 
 
 def declares_attention_heads(cfg) -> bool:
@@ -348,6 +348,7 @@ class AttentionCall(NamedTuple):
     window: int | None
     scaling: float | None
     softcap: float | None
+    is_causal: bool = True
 
 
 def _module_heads(module: torch.nn.Module) -> int:
@@ -373,8 +374,11 @@ def _query_tp_shard_size(module: torch.nn.Module) -> int:
     return 1
 
 
-def attention_call(module: torch.nn.Module) -> AttentionCall | None:
-    if not getattr(module, "is_causal", False) or not hasattr(module, "num_key_value_groups"):
+def attention_call(module: torch.nn.Module, *, include_non_causal: bool = False) -> AttentionCall | None:
+    is_causal = getattr(module, "is_causal", None)
+    if not hasattr(module, "num_key_value_groups"):
+        return None
+    if not is_causal and not (include_non_causal and is_causal is False):
         return None
     heads = _module_heads(module) // _query_tp_shard_size(module)
     head_dim = getattr(module, "qk_head_dim", None) or module.head_dim
@@ -386,43 +390,84 @@ def attention_call(module: torch.nn.Module) -> AttentionCall | None:
         window=_module_window(module),
         scaling=getattr(module, "scaling", None),
         softcap=getattr(module, "attn_logit_softcapping", None) or None,
+        is_causal=bool(is_causal),
     )
 
 
-def attention_calls(model: torch.nn.Module) -> set[AttentionCall]:
-    """Read per module, so a pipeline stage reports its own layers. A Ulysses wrapper makes the call of the module it
-    wraps over its rank's share of the heads, which FA4's backward keys on once it packs them."""
-    modules = list(model.modules())
-    cp_shards = {
+def _cp_shards_map(modules: list[torch.nn.Module]) -> dict[int, int]:
+    return {
         id(getattr(module, CP_ATTENTION_INNER_ATTR)): module.cp_size
         for module in modules
         if hasattr(module, CP_ATTENTION_INNER_ATTR) and hasattr(module, "cp_size")
     }
+
+
+def attention_calls(model: torch.nn.Module, *, include_non_causal: bool = False) -> set[AttentionCall]:
+    """Read per module, so a pipeline stage reports its own layers. A Ulysses wrapper makes the call of the module it
+    wraps over its rank's share of the heads, which FA4's backward keys on once it packs them."""
+    modules = list(model.modules())
+    cp_shards = _cp_shards_map(modules)
     calls = set()
     for module in modules:
-        call = attention_call(module)
+        call = attention_call(module, include_non_causal=include_non_causal)
         if call is not None:
             shards = cp_shards.get(id(module), 1)
             calls.add(call._replace(heads=call.heads // shards, kv_heads=call.kv_heads // shards))
     return calls
 
 
-def non_causal_attention_calls(model: torch.nn.Module, attn_implementation: str) -> set[tuple[int, int]]:
-    """``(heads, head_dim)`` of each module running ``attn_implementation`` with no causal mask, a vision tower's, which
-    :func:`attention_calls` leaves out as no decoder layer makes that call. A non-causal module with no ``head_dim`` is
-    no head-split call: Inkling 2's block residual (transformers 5.24) mixes block states under one query, and the
-    toolkit runs it as two matmuls."""
+def _non_causal_attention_call(module: torch.nn.Module) -> AttentionCall:
+    """Kernel geometry of a non-causal attention module (vision tower or bidirectional decoder)."""
+    tp_shards = _query_tp_shard_size(module)
+    if hasattr(module, "layer_idx") or isinstance(getattr(module, "num_heads", None), int):
+        raw_heads = _module_heads(module)
+    else:
+        raw_heads = getattr(module, "num_attention_heads", None) or module.config.num_attention_heads
+    heads = int(raw_heads) // tp_shards
+    groups = getattr(module, "num_key_value_groups", None)
+    if isinstance(groups, int) and groups > 0:
+        kv_heads = heads // groups
+    else:
+        raw_kv = getattr(module, "num_key_value_heads", None) or getattr(module.config, "num_key_value_heads", None)
+        kv_heads = int(raw_kv) // tp_shards if isinstance(raw_kv, int) and raw_kv > 0 else heads
+    head_dim = int(getattr(module, "qk_head_dim", None) or module.head_dim)
+    v_head_dim = int(getattr(module, "v_head_dim", None) or head_dim)
+    return AttentionCall(
+        heads=heads,
+        kv_heads=kv_heads,
+        head_dim=head_dim,
+        v_head_dim=v_head_dim,
+        window=_module_window(module),
+        scaling=getattr(module, "scaling", None),
+        softcap=getattr(module, "attn_logit_softcapping", None) or None,
+        is_causal=False,
+    )
+
+
+def non_causal_attention_specs(model: torch.nn.Module, attn_implementation: str) -> set[AttentionCall]:
+    """Kernel specs of each module running ``attn_implementation`` with ``is_causal=False`` (vision towers and
+    bidirectional decoders), preserving CP head sharding, sliding windows and softcaps."""
+    modules = list(model.modules())
+    cp_shards = _cp_shards_map(modules)
+    specs: set[AttentionCall] = set()
+    for module in modules:
+        if (
+            getattr(module, "is_causal", None) is False
+            and hasattr(module, "head_dim")
+            and getattr(getattr(module, "config", None), "_attn_implementation", None) == attn_implementation
+        ):
+            call = _non_causal_attention_call(module)
+            shards = cp_shards.get(id(module), 1)
+            specs.add(call._replace(heads=call.heads // shards, kv_heads=call.kv_heads // shards))
+    return specs
+
+
+def non_causal_attention_calls(model: torch.nn.Module, attn_implementation: str) -> set[tuple[int, int, int]]:
+    """``(heads, kv_heads, head_dim)`` of each module running ``attn_implementation`` with no causal mask, a vision
+    tower's or bidirectional decoder's, which :func:`attention_calls` leaves out. A non-causal module with no
+    ``head_dim`` is no head-split call: Inkling 2's block residual mixes block states under one query."""
     return {
-        (
-            getattr(module, "num_heads", None)
-            or getattr(module, "num_attention_heads", None)
-            or module.config.num_attention_heads,
-            module.head_dim,
-        )
-        for module in model.modules()
-        if getattr(module, "is_causal", None) is False
-        and hasattr(module, "head_dim")
-        and getattr(getattr(module, "config", None), "_attn_implementation", None) == attn_implementation
+        (call.heads, call.kv_heads, call.head_dim) for call in non_causal_attention_specs(model, attn_implementation)
     }
 
 
@@ -484,7 +529,7 @@ def compressed_layer_types(config) -> list[str]:
     """DeepSeek-V4's CSA/HCA, which pool KV over windows cut at fixed row indices."""
     declared = get_config_field(config, "layer_types") or ()
     return sorted(
-        {layer_type for layer_type in declared if LAYER_TYPE_KINDS.get(layer_type) is _AttentionKind.COMPRESSED}
+        {layer_type for layer_type in declared if LAYER_TYPE_KINDS.get(layer_type) is AttentionKind.COMPRESSED}
     )
 
 

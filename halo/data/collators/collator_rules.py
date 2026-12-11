@@ -4,6 +4,7 @@ FlashAttention's varlen kernel."""
 import logging
 
 from halo.data.turn_markers import reject_unusable_response_marker
+from halo.models.attention.sdpa_flex_sliding import SDPA_FLEX_SLIDING
 from halo.models.attention.selection import (
     VARLEN_ATTN_IMPLEMENTATIONS,
     declares_flash_attention,
@@ -76,10 +77,14 @@ def has_dense_kernel_row_refusal(model_config, *, padding_free: bool, packing: b
 
 def reject_dense_attention_rows(model_config, attn_impl: str | None, *, padding_free: bool, packing: bool) -> None:
     """Refuse the multi-document rows a dense ``attn_impl`` cannot serve; it is the loaded model's backend, or the one
-    a script resolves before the load."""
+    a script resolves before the load. ``sdpa_flex_sliding`` serves padding-free rows on a family whose masks follow
+    the restarting position_ids: FlexAttention block masks on the masked layers, per-document mem-efficient attention
+    on the wide-head ones."""
     if is_flash_attn_implementation(attn_impl) or not has_dense_kernel_row_refusal(
         model_config, padding_free=padding_free, packing=packing
     ):
+        return
+    if attn_impl == SDPA_FLEX_SLIDING and not has_dense_packing_leak(model_config):
         return
     if padding_free:
         raise ValueError(
@@ -87,7 +92,8 @@ def reject_dense_attention_rows(model_config, attn_impl: str | None, *, padding_
             f"attn_implementation={attn_impl!r}. Only {list(VARLEN_ATTN_IMPLEMENTATIONS)} consume "
             f"cu_seqlens, so the cu_seq_lens a flattened row exists to carry go unread — it buys "
             f"nothing here, while still paying a dense mask over the flattened batch's TOTAL "
-            f"token count. Use a model that resolves to flash attention, or set padding_free: false; "
+            f"token count. Use a model that resolves to flash attention (or {SDPA_FLEX_SLIDING!r} on a family "
+            f"whose masks follow position_ids), or set padding_free: false; "
             f"under SFT, packing: true keeps the same isolation and raises tokens per row on any kernel."
         )
     raise ValueError(

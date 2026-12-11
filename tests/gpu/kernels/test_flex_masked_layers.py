@@ -11,9 +11,16 @@ from torch.nn.attention import SDPBackend, sdpa_kernel
 from torch.nn.attention.flex_attention import flex_attention
 from transformers import Gemma4ForCausalLM, Gemma4TextConfig, Step3p7Config, Step3p7ForConditionalGeneration
 
+from halo.hardware import is_blackwell_gpu
 from halo.models.attention import sdpa_flex_sliding
 from halo.models.attention.backend_setup import patch_sdpa_for_wide_heads
-from halo.models.attention.sdpa_flex_sliding import register_flex_sliding_attention, warm_flex_sliding_kernels
+from halo.models.attention.bidirectional import apply_bidirectional_attention
+from halo.models.attention.sdpa_flex_sliding import (
+    build_packed_document_bounds,
+    build_packed_document_mask,
+    register_flex_sliding_attention,
+    warm_flex_sliding_kernels,
+)
 from tests.common.attention_stubs import causal_attention
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.models import TINY_GEMMA4_WIDE_HEAD_CONFIG, TINY_STEP3P7_CONFIG, TINY_STEP3P7_VISION_CONFIG
@@ -254,11 +261,11 @@ def test_gemma4_packed_globals_match_sdpa(batch: dict, varlen_calls: int):
     candidate = _gemma4(name).float()
     candidate.load_state_dict(reference.state_dict())
     calls = []
-    varlen = _counting(sdpa_flex_sliding._VarlenCausalAttention.apply, calls)
+    varlen = _counting(sdpa_flex_sliding._varlen_attention, calls)
     with (
         patch.object(sdpa_flex_sliding, "MATMUL_GLOBAL_BUDGET_BYTES", 0),
         patch.object(sdpa_flex_sliding, "_compiled_flex", flex_attention),
-        patch.object(sdpa_flex_sliding._VarlenCausalAttention, "apply", varlen),
+        patch.object(sdpa_flex_sliding, "_varlen_attention", varlen),
     ):
         loss, grads = _loss_and_grads(candidate, batch)
     ref_loss, ref_grads = _loss_and_grads(reference, batch)
@@ -267,6 +274,42 @@ def test_gemma4_packed_globals_match_sdpa(batch: dict, varlen_calls: int):
     assert grads.keys() == ref_grads.keys()
     for key in ref_grads:
         assert fro_rel_err(grads[key], ref_grads[key]) < 1e-3, key
+
+
+def test_gemma4_noncausal_packed_row_matches_documents_alone(lengths: list[int]):
+    """Under ``noncausal_full_attention`` (the decision recipe) a padding-free row's tokens get the hidden states their
+    documents get alone: the sliding layers on FlexAttention, the global layers past the matmul budget on whole-document
+    varlen attention, and both cross no document boundary."""
+    patch_sdpa_for_wide_heads()
+    name = register_flex_sliding_attention()
+    torch.manual_seed(0)
+    model = _gemma4(name).float().eval()
+    apply_bidirectional_attention(model, attention_mode="noncausal_full_attention")
+    batch = _packed(lengths, GEMMA4_VOCAB)
+    calls = []
+    with (
+        torch.no_grad(),
+        patch.object(sdpa_flex_sliding, "MATMUL_GLOBAL_BUDGET_BYTES", 0),
+        patch.object(sdpa_flex_sliding, "_compiled_flex", flex_attention),
+        patch.object(
+            sdpa_flex_sliding,
+            "_varlen_attention",
+            _counting(sdpa_flex_sliding._varlen_attention, calls),
+        ),
+    ):
+        packed = model.model(
+            input_ids=batch["input_ids"], position_ids=batch["position_ids"], use_cache=False
+        ).last_hidden_state[0]
+        alone = torch.cat(
+            [
+                model.model(
+                    input_ids=ids[None], attention_mask=torch.ones_like(ids)[None], use_cache=False
+                ).last_hidden_state[0]
+                for ids in batch["input_ids"][0].split(lengths)
+            ]
+        )
+    assert len(calls) == GEMMA4_GLOBAL_LAYERS, f"{len(calls)} whole-document varlen calls on the packed row"
+    assert fro_rel_err(packed, alone) < 1e-4
 
 
 def test_a_warmed_gemma4_past_the_budget_runs_without_compiling():
@@ -284,9 +327,9 @@ def test_a_warmed_gemma4_past_the_budget_runs_without_compiling():
         patch.object(torch._dynamo.config, "error_on_recompile", True),
         patch.object(sdpa_flex_sliding, "MATMUL_GLOBAL_BUDGET_BYTES", 0),
         patch.object(
-            sdpa_flex_sliding._VarlenCausalAttention,
-            "apply",
-            _counting(sdpa_flex_sliding._VarlenCausalAttention.apply, calls),
+            sdpa_flex_sliding,
+            "_varlen_attention",
+            _counting(sdpa_flex_sliding._varlen_attention, calls),
         ),
     ):
         for lengths in ([300, 150, 40], [129, 1, 64], [700, 5]):
@@ -304,7 +347,7 @@ def _rms_normed(*shape, generator) -> torch.Tensor:
     return (x * x.pow(2).mean(-1, keepdim=True).rsqrt()).bfloat16()
 
 
-def _per_document_reference(q, k, v, rows: list[list[int]], scale: float) -> torch.Tensor:
+def _per_document_reference(q, k, v, rows: list[list[int]], scale: float, *, causal: bool = True) -> torch.Tensor:
     """On the math kernel, the only one taking fp64, which the Gemma 4 checks' process-wide SDPA pin turns off."""
     group = q.shape[1] // k.shape[1]
     out = []
@@ -318,7 +361,7 @@ def _per_document_reference(q, k, v, rows: list[list[int]], scale: float) -> tor
                         q[row : row + 1, :, span],
                         k[row : row + 1, :, span].repeat_interleave(group, 1),
                         v[row : row + 1, :, span].repeat_interleave(group, 1),
-                        is_causal=True,
+                        is_causal=causal,
                         scale=scale,
                     )
                 )
@@ -327,13 +370,18 @@ def _per_document_reference(q, k, v, rows: list[list[int]], scale: float) -> tor
     return torch.cat(out).transpose(1, 2)
 
 
-def _packed_rows_mask(rows: list[list[int]]) -> torch.Tensor:
-    return torch.stack([_document_mask(lengths, None) for lengths in rows])[:, None]
+def _packed_rows_mask(rows: list[list[int]], *, causal: bool = True) -> torch.Tensor:
+    """Document-causal rows, or each token seeing its whole document (a non-causal global layer's packed row)."""
+    if causal:
+        return torch.stack([_document_mask(lengths, None) for lengths in rows])[:, None]
+    documents = [torch.cat([torch.full((n,), i) for i, n in enumerate(lengths)]).cuda() for lengths in rows]
+    return torch.stack([d[:, None] == d[None] for d in documents])[:, None]
 
 
-def test_gemma4_global_shapes_match_fp64_no_worse_than_sdpa():
+def test_gemma4_global_shapes_match_fp64_no_worse_than_sdpa(causal: bool):
     """Within 1.5x mem-efficient SDPA's error against fp64. Different splits, so the boundaries cross the batch. One KV
-    head with its 8 query heads (Gemma 4's ratio) keeps the reference small."""
+    head with its 8 query heads (Gemma 4's ratio) keeps the reference small. Whole documents are the packed rows of a
+    non-causal (bidirectional) global layer."""
     rows = [[1500, 900, 1200, 496], [4000, 96]]
     group, seq, dim, scale = 8, 4096, 512, 1.0
     generator = torch.Generator(device="cuda").manual_seed(0)
@@ -341,10 +389,10 @@ def test_gemma4_global_shapes_match_fp64_no_worse_than_sdpa():
     k = _rms_normed(2, 1, seq, dim, generator=generator).requires_grad_()
     v = _rms_normed(2, 1, seq, dim, generator=generator).requires_grad_()
     grad = torch.randn(2, seq, group, dim, device="cuda", generator=generator).bfloat16()
-    mask = _packed_rows_mask(rows)
+    mask = _packed_rows_mask(rows, causal=causal)
 
     q64, k64, v64 = (t.detach().double().requires_grad_() for t in (q, k, v))
-    expected = _per_document_reference(q64, k64, v64, rows, scale)
+    expected = _per_document_reference(q64, k64, v64, rows, scale, causal=causal)
     expected.backward(grad.double())
     expected_grads = (q64.grad, k64.grad, v64.grad)
 
@@ -352,9 +400,9 @@ def test_gemma4_global_shapes_match_fp64_no_worse_than_sdpa():
     with (
         patch.object(sdpa_flex_sliding, "MATMUL_GLOBAL_BUDGET_BYTES", 0),
         patch.object(
-            sdpa_flex_sliding._VarlenCausalAttention,
-            "apply",
-            _counting(sdpa_flex_sliding._VarlenCausalAttention.apply, calls),
+            sdpa_flex_sliding,
+            "_varlen_attention",
+            _counting(sdpa_flex_sliding._varlen_attention, calls),
         ),
     ):
         out, _ = sdpa_flex_sliding.flex_sliding_attention(
@@ -395,6 +443,261 @@ def test_gemma4_global_documents_are_isolated_bitwise():
     assert not torch.equal(moved[0, :first], out[0, :first]), "premise: the perturbed document changed"
     assert torch.equal(moved[0, first:], out[0, first:]), "another document of the row moved"
     assert torch.equal(moved[1], out[1]), "the other row moved"
+
+
+def test_gemma4_global_packed_mask_matches_fp64(causal: bool):
+    """Compact O(T) ``PackedDocumentMask`` + per-document ``_varlen_attention`` matches fp64 no worse than
+    mem-efficient SDPA on Gemma 4's ``d=512`` GQA shape."""
+    rows = [[1500, 900, 1200, 496], [4000, 96]]
+    group, seq, dim, scale = 8, 4096, 512, 1.0
+    generator = torch.Generator(device="cuda").manual_seed(7)
+    q = _rms_normed(2, group, seq, dim, generator=generator).requires_grad_()
+    k = _rms_normed(2, 1, seq, dim, generator=generator).requires_grad_()
+    v = _rms_normed(2, 1, seq, dim, generator=generator).requires_grad_()
+    grad = torch.randn(2, seq, group, dim, device="cuda", generator=generator).bfloat16()
+    dense_mask = _packed_rows_mask(rows, causal=causal)
+    pos_ids = torch.stack([torch.cat([torch.arange(n, device="cuda") for n in r]) for r in rows])
+    doc_start, doc_end = build_packed_document_bounds(pos_ids, batch_size=2, seq_len=seq, device=q.device)
+    packed_mask = build_packed_document_mask(doc_start, doc_end, causal=causal, sliding_window=None)
+
+    q64, k64, v64 = (t.detach().double().requires_grad_() for t in (q, k, v))
+    expected = _per_document_reference(q64, k64, v64, rows, scale, causal=causal)
+    expected.backward(grad.double())
+    expected_grads = (q64.grad, k64.grad, v64.grad)
+
+    out, _ = sdpa_flex_sliding.flex_sliding_attention(
+        causal_attention(group, 1, dim, scale), q, k, v, packed_mask, scaling=scale
+    )
+    out.backward(grad)
+    varlen = _errors(out, (q.grad, k.grad, v.grad), expected, expected_grads)
+
+    q2, k2, v2 = (t.detach().clone().requires_grad_() for t in (q, k, v))
+    with sdpa_kernel([SDPBackend.EFFICIENT_ATTENTION]):
+        ref = torch.nn.functional.scaled_dot_product_attention(
+            q2, k2.expand(-1, group, -1, -1), v2.expand(-1, group, -1, -1), attn_mask=dense_mask, scale=scale
+        ).transpose(1, 2)
+    ref.backward(grad)
+    sdpa = _errors(ref, (q2.grad, k2.grad, v2.grad), expected, expected_grads)
+    for label, got, floor in zip(("output", "dq", "dk", "dv"), varlen, sdpa, strict=True):
+        assert got <= 1.5 * floor + 1e-4, f"{label}: packed_mask {got:.2e} against SDPA's {floor:.2e}"
+
+
+def test_gemma4_sliding_fa2_varlen_parity_isolation_and_microbench():
+    """FA2 strided varlen SWA (``d=256, window=(W-1, 0)``) matches FP32 exact & FlexAttention to BF16 precision
+    (``out max_diff <= 0.005``), isolates packed documents bitwise, and outperforms FlexAttention on Blackwell."""
+    assert sdpa_flex_sliding._fa2_varlen_func() is not None, "expected flash_attn_varlen_func in GPU image"
+
+    # 1. Parity vs FP32 exact & FlexAttention (H=16, kv_H=2, D=256, window=1024)
+    lengths = [1500, 900, 1200, 496]
+    seq, heads, kv_heads, dim, window, scale = sum(lengths), 16, 2, 256, 1024, 1.0
+    cu = torch.tensor([0, *torch.tensor(lengths).cumsum(0).tolist()], dtype=torch.int32, device="cuda")
+    doc_start, doc_end = build_packed_document_bounds(None, batch_size=1, seq_len=seq, device=cu.device, cu_seqlens=cu)
+    packed_mask = build_packed_document_mask(
+        doc_start, doc_end, causal=True, sliding_window=window, cu_seqlens=cu, max_len=max(lengths)
+    )
+    mask_2d = _document_mask(lengths, window)
+    generator = torch.Generator(device="cuda").manual_seed(13)
+    q0 = _rms_normed(1, heads, seq, dim, generator=generator)
+    k0 = _rms_normed(1, kv_heads, seq, dim, generator=generator)
+    v0 = _rms_normed(1, kv_heads, seq, dim, generator=generator)
+    grad = torch.randn(1, seq, heads, dim, device="cuda", generator=generator).bfloat16()
+
+    # Exact FP32 per-document causal sliding reference (group=8).
+    group = heads // kv_heads
+    q32, k32, v32 = (t.detach().float().requires_grad_() for t in (q0, k0, v0))
+    ref_docs, start = [], 0
+    for n in lengths:
+        span = slice(start, start + n)
+        pos = torch.arange(n, device="cuda")
+        local_mask = (pos[None, :] <= pos[:, None]) & ((pos[:, None] - pos[None, :]) < window)
+        scores = (q32[:, :, span] @ k32[:, :, span].repeat_interleave(group, 1).transpose(-1, -2)) * scale
+        scores = scores.masked_fill(~local_mask[None, None], float("-inf"))
+        ref_docs.append(torch.softmax(scores, dim=-1) @ v32[:, :, span].repeat_interleave(group, 1))
+        start += n
+    expected = torch.cat(ref_docs, dim=2).transpose(1, 2)
+    expected.backward(grad.float())
+    expected_grads = (q32.grad, k32.grad, v32.grad)
+
+    module = causal_attention(heads, kv_heads, dim, scale, window)
+    q_fa, k_fa, v_fa = (t.detach().clone().requires_grad_() for t in (q0, k0, v0))
+    fa_calls: list[int] = []
+    with patch.object(
+        sdpa_flex_sliding,
+        "_fa2_sliding_attention",
+        _counting(sdpa_flex_sliding._fa2_sliding_attention, fa_calls),
+    ):
+        out_fa, _ = sdpa_flex_sliding.flex_sliding_attention(
+            module, q_fa, k_fa, v_fa, packed_mask, scaling=scale, sliding_window=window
+        )
+    assert fa_calls == [1], f"expected FA2 strided varlen SWA to serve call, got {len(fa_calls)}"
+    out_fa.backward(grad)
+    bf16_round_floor = (expected.bfloat16().float() - expected).abs().max().item()
+    out_max_diff = (out_fa.float() - expected).abs().max().item()
+    out_mean_diff = (out_fa.float() - expected).abs().mean().item()
+    assert out_max_diff <= bf16_round_floor + 0.005, (
+        f"FA2 SWA out max_diff {out_max_diff:.5f} > bf16_floor({bf16_round_floor:.5f}) + 0.005"
+    )
+    assert out_mean_diff <= 0.002, f"FA2 SWA out mean_diff {out_mean_diff:.5f} > 0.002"
+
+    q_fl, k_fl, v_fl = (t.detach().clone().requires_grad_() for t in (q0, k0, v0))
+    with patch.object(sdpa_flex_sliding, "_fa2_varlen_func", lambda: None):
+        out_fl, _ = sdpa_flex_sliding.flex_sliding_attention(
+            module, q_fl, k_fl, v_fl, mask_2d[None, None], scaling=scale, sliding_window=window
+        )
+    out_fl.backward(grad)
+    fa_errs = _errors(out_fa, (q_fa.grad, k_fa.grad, v_fa.grad), expected, expected_grads)
+    fl_errs = _errors(out_fl, (q_fl.grad, k_fl.grad, v_fl.grad), expected, expected_grads)
+    for label, got, floor in zip(("output", "dq", "dk", "dv"), fa_errs, fl_errs, strict=True):
+        assert got <= 1.5 * floor + 2e-3, f"FA2 SWA {label}: {got:.2e} vs FlexAttention {floor:.2e}"
+
+    # 1b. Bidirectional FA2 strided varlen SWA parity vs FP32 exact (window_size=(W-1, W-1)) & isolation.
+    bidir_mask = build_packed_document_mask(
+        doc_start, doc_end, causal=False, sliding_window=window, cu_seqlens=cu, max_len=max(lengths)
+    )
+    bidir_module = causal_attention(heads, kv_heads, dim, scale, window)
+    bidir_module.is_causal = False
+    bidir_ref_docs, b_start = [], 0
+    for n in lengths:
+        span = slice(b_start, b_start + n)
+        pos = torch.arange(n, device="cuda")
+        local_bidir = (pos[:, None] - pos[None, :]).abs() < window
+        scores = (
+            q32.detach()[:, :, span] @ k32.detach()[:, :, span].repeat_interleave(group, 1).transpose(-1, -2)
+        ) * scale
+        scores = scores.masked_fill(~local_bidir[None, None], float("-inf"))
+        bidir_ref_docs.append(torch.softmax(scores, dim=-1) @ v32.detach()[:, :, span].repeat_interleave(group, 1))
+        b_start += n
+    bidir_expected = torch.cat(bidir_ref_docs, dim=2).transpose(1, 2)
+    bidir_calls: list[int] = []
+    with (
+        torch.no_grad(),
+        patch.object(
+            sdpa_flex_sliding,
+            "_fa2_sliding_attention",
+            _counting(sdpa_flex_sliding._fa2_sliding_attention, bidir_calls),
+        ),
+    ):
+        bidir_out, _ = sdpa_flex_sliding.flex_sliding_attention(
+            bidir_module, q0, k0, v0, bidir_mask, scaling=scale, sliding_window=window, is_causal=False
+        )
+    assert bidir_calls == [1], f"expected FA2 strided varlen bidirectional SWA, got {len(bidir_calls)}"
+    bidir_bf16_floor = (bidir_expected.bfloat16().float() - bidir_expected).abs().max().item()
+    bidir_max_diff = (bidir_out.float() - bidir_expected).abs().max().item()
+    bidir_mean_diff = (bidir_out.float() - bidir_expected).abs().mean().item()
+    assert bidir_max_diff <= bidir_bf16_floor + 0.005, (
+        f"FA2 bidir SWA out max_diff {bidir_max_diff:.5f} > bf16_floor({bidir_bf16_floor:.5f}) + 0.005"
+    )
+    assert bidir_mean_diff <= 0.002, f"FA2 bidir SWA out mean_diff {bidir_mean_diff:.5f} > 0.002"
+    print(
+        f"[gemma4_swa_bidir_parity] causal_max={out_max_diff:.5f} (bf16_floor={bf16_round_floor:.5f}) "
+        f"bidir_max={bidir_max_diff:.5f} (bf16_floor={bidir_bf16_floor:.5f}, mean={bidir_mean_diff:.5f})",
+        flush=True,
+    )
+
+    # 2. Bitwise cross-document isolation on FA2 strided varlen SWA.
+    first = lengths[0]
+    q_iso, k_iso, v_iso = q0.detach().clone(), k0.detach().clone(), v0.detach().clone()
+    with torch.no_grad():
+        base_iso, _ = sdpa_flex_sliding.flex_sliding_attention(
+            module, q_iso, k_iso, v_iso, packed_mask, scaling=scale, sliding_window=window
+        )
+        q_iso[:, :, :first] += 1.5
+        k_iso[:, :, :first] -= 1.5
+        v_iso[:, :, :first] *= 2.0
+        moved_iso, _ = sdpa_flex_sliding.flex_sliding_attention(
+            module, q_iso, k_iso, v_iso, packed_mask, scaling=scale, sliding_window=window
+        )
+    assert not torch.equal(moved_iso[:, :first], base_iso[:, :first]), "premise: doc 0 must move"
+    assert torch.equal(moved_iso[:, first:], base_iso[:, first:]), "FA2 SWA leaked across document boundary"
+
+    # 3. Microbench on Gemma 4 26B-A4B Decision SFT SWA shape (T=28,288, 32 docs, H=16, kv_H=8, D=256, W=1024).
+    bench_lengths = [
+        3811,
+        2580,
+        2442,
+        2110,
+        1890,
+        1640,
+        1480,
+        1320,
+        1190,
+        1080,
+        990,
+        910,
+        840,
+        780,
+        720,
+        670,
+        635,
+        600,
+        570,
+        540,
+        510,
+        480,
+        450,
+        420,
+        390,
+        360,
+        330,
+        300,
+        270,
+        240,
+        200,
+        180,
+    ]
+    b_seq = sum(bench_lengths)
+    b_cu = torch.tensor([0, *torch.tensor(bench_lengths).cumsum(0).tolist()], dtype=torch.int32, device="cuda")
+    b_ds, b_de = build_packed_document_bounds(None, batch_size=1, seq_len=b_seq, device=b_cu.device, cu_seqlens=b_cu)
+    b_mask = build_packed_document_mask(
+        b_ds, b_de, causal=True, sliding_window=window, cu_seqlens=b_cu, max_len=max(bench_lengths)
+    )
+    b_mod = causal_attention(16, 8, dim, scale, window)
+    bq0 = _rms_normed(1, 16, b_seq, dim, generator=generator)
+    bk0 = _rms_normed(1, 8, b_seq, dim, generator=generator)
+    bv0 = _rms_normed(1, 8, b_seq, dim, generator=generator)
+    b_grad = torch.randn(1, b_seq, 16, dim, device="cuda", generator=generator).bfloat16()
+
+    def _time_ms(fn, *, warmup: int = 2, iters: int = 5) -> float:
+        for _ in range(warmup):
+            fn()
+        torch.cuda.synchronize()
+        start_ev = torch.cuda.Event(enable_timing=True)
+        end_ev = torch.cuda.Event(enable_timing=True)
+        start_ev.record()
+        for _ in range(iters):
+            fn()
+        end_ev.record()
+        torch.cuda.synchronize()
+        return start_ev.elapsed_time(end_ev) / iters
+
+    def _run_fa2():
+        q = bq0.detach().requires_grad_()
+        k = bk0.detach().requires_grad_()
+        v = bv0.detach().requires_grad_()
+        out, _ = sdpa_flex_sliding.flex_sliding_attention(b_mod, q, k, v, b_mask, scaling=scale, sliding_window=window)
+        out.backward(b_grad)
+        return out
+
+    def _run_flex():
+        q = bq0.detach().requires_grad_()
+        k = bk0.detach().requires_grad_()
+        v = bv0.detach().requires_grad_()
+        with patch.object(sdpa_flex_sliding, "_fa2_varlen_func", lambda: None):
+            out, _ = sdpa_flex_sliding.flex_sliding_attention(
+                b_mod, q, k, v, b_mask, scaling=scale, sliding_window=window
+            )
+        out.backward(b_grad)
+        return out
+
+    fa2_ms = _time_ms(_run_fa2)
+    flex_ms = _time_ms(_run_flex)
+    print(
+        f"[gemma4_swa_d256_bench] T={b_seq} docs={len(bench_lengths)} out_max_diff={out_max_diff:.5f} "
+        f"fa2={fa2_ms:.2f} ms/layer vs flex={flex_ms:.2f} ms/layer ({flex_ms / max(fa2_ms, 1e-6):.2f}x)",
+        flush=True,
+    )
+    if is_blackwell_gpu():
+        assert fa2_ms < flex_ms, f"expected FA2 varlen SWA ({fa2_ms:.2f} ms) < FlexAttention ({flex_ms:.2f} ms)"
 
 
 @gpu_test_main(exact_world_size=1, prefix="flex_masked_layers")
@@ -443,13 +746,30 @@ def run(ctx) -> dict:
         "a_warmed_gemma4_past_the_budget_runs_without_compiling",
         test_a_warmed_gemma4_past_the_budget_runs_without_compiling,
     )
-    record_check(
-        checks,
-        "gemma4_global_shapes_match_fp64_no_worse_than_sdpa",
-        test_gemma4_global_shapes_match_fp64_no_worse_than_sdpa,
-    )
+    for lengths in PACKINGS:
+        record_check(
+            checks,
+            f"gemma4_noncausal_packed_row_matches_documents_alone[{lengths}]",
+            lambda lengths=lengths: test_gemma4_noncausal_packed_row_matches_documents_alone(lengths),
+        )
+    for causal in (True, False):
+        record_check(
+            checks,
+            f"gemma4_global_shapes_match_fp64_no_worse_than_sdpa[{'causal' if causal else 'whole_document'}]",
+            lambda causal=causal: test_gemma4_global_shapes_match_fp64_no_worse_than_sdpa(causal),
+        )
+        record_check(
+            checks,
+            f"gemma4_global_packed_mask_matches_fp64[{'causal' if causal else 'whole_document'}]",
+            lambda causal=causal: test_gemma4_global_packed_mask_matches_fp64(causal),
+        )
     record_check(
         checks, "gemma4_global_documents_are_isolated_bitwise", test_gemma4_global_documents_are_isolated_bitwise
+    )
+    record_check(
+        checks,
+        "gemma4_sliding_fa2_varlen_parity_isolation_and_microbench",
+        test_gemma4_sliding_fa2_varlen_parity_isolation_and_microbench,
     )
     return {"checks": checks}
 

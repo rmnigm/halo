@@ -2409,6 +2409,7 @@ MANIFEST: dict[str, TestSpec] = {
         markers=("gpu", "core", "2gpu", "qwen3"),
         args_matrix=(
             "--method classification",
+            "--method decision",
             "--method distillation/self-distill",
             "--method distillation/teacher-distill",
             "--method embedding",

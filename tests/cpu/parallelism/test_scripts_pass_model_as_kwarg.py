@@ -22,6 +22,7 @@ TRAINERS = {
     "DistributedKTOTrainer",
     "DistributedRewardTrainer",
     "ClassificationTrainer",
+    "DecisionTrainer",
     "OfflineGRPOTrainer",
     "DistributedOnlineGRPOTrainer",
     "DistributedAsyncEnvironmentalGRPOTrainer",

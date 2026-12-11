@@ -108,6 +108,7 @@ them ([Reference model](../training-methods/grpo/offline.md#reference-model)).
 | `DistributedKTOTrainer` | `KTOTrainer` | No | Yes (`apo_zero_unpaired`, precompute-only) |
 | `DistributedRewardTrainer` | `RewardTrainer` | No | Yes |
 | `ClassificationTrainer` | `Trainer` | No | Yes |
+| `DecisionTrainer` | `Trainer` | No | No |
 | `DistributedOnlineGRPOTrainer` | `GRPOTrainer` | No | No |
 | `DistributedSDPGTrainer` | `DistributedOnlineGRPOTrainer` | No | No |
 | `DistributedAsyncEnvironmentalGRPOTrainer` | `GRPOTrainer` | No | No |
@@ -204,6 +205,7 @@ for an image run only.
 | Self-distillation (SDPG offline) | Yes | Privileged hint appended to the last user turn; teacher branch fails loud on overflow |
 | Reward | Yes, on score-headed families | `DataCollatorForVLMPreference` expands images into the shared prompt at collation. Refused before the load on a multimodal family with no sequence-classification head. See [Reward — VLMs](../training-methods/reward-modeling.md#vision-language) |
 | Classification | No | Same head roster as reward modeling, but the classification script has no vision data path; multimodal architectures still train on text |
+| Decision | No | Text states and questions; option-token `lm_head` slicing or linear `readout.safetensors` head |
 | GRPO (offline / online / async) | No | Text rollouts |
 | Embedding | No | Text towers only |
 

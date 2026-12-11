@@ -431,13 +431,15 @@ def _batch(*rows: torch.Tensor) -> torch.Tensor:
 def test_packed_documents_are_read_off_the_mask(rows):
     seq = sum(rows[0])
     mask = _batch(*(_documents(lengths) for lengths in rows))
-    cu_seqlens, max_len = sdpa_flex_sliding.causal_documents(mask)
+    documents = sdpa_flex_sliding.mask_documents(mask)
+    cu_seqlens, max_len = documents.cu_seqlens, documents.max_len
     lengths = [n for row in rows for n in row]
+    assert documents.causal
     assert cu_seqlens.dtype == torch.int32
     assert cu_seqlens.tolist() == [0, *torch.tensor(lengths).cumsum(0).tolist()]
     assert cu_seqlens[-1] == len(rows) * seq
     assert max_len == max(lengths)
-    assert sdpa_flex_sliding.causal_documents(mask)[0] is cu_seqlens  # cached on the mask
+    assert sdpa_flex_sliding.mask_documents(mask) is documents  # cached on the mask
 
 
 def _window(lengths: list[int], window: int) -> torch.Tensor:
@@ -469,16 +471,16 @@ def _hole(lengths: list[int], query: int, key: int) -> torch.Tensor:
     ids=["padded", "window", "bidirectional", "hole", "no-diagonal"],
 )
 def test_masks_that_are_not_document_causal_have_no_documents(mask):
-    assert sdpa_flex_sliding.causal_documents(mask[None, None]) is None
+    assert sdpa_flex_sliding.mask_documents(mask[None, None]) is None
 
 
 def test_one_row_off_document_causal_takes_the_batch_off():
     seq = 400
     good, bad = _documents([300, 100]), _documents([200, 100], pad=100)
-    assert sdpa_flex_sliding.causal_documents(_batch(good, good)) is not None
+    assert sdpa_flex_sliding.mask_documents(_batch(good, good)) is not None
     assert bad.shape == (seq, seq)
-    assert sdpa_flex_sliding.causal_documents(_batch(good, bad)) is None
-    assert sdpa_flex_sliding.causal_documents(_batch(bad, good)) is None
+    assert sdpa_flex_sliding.mask_documents(_batch(good, bad)) is None
+    assert sdpa_flex_sliding.mask_documents(_batch(bad, good)) is None
 
 
 def test_the_varlen_path_takes_only_wide_head_self_attention():

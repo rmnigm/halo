@@ -410,7 +410,7 @@ def test_every_tower_on_fa4_reports_its_heads_and_a_decoder_none(name):
         if hasattr(module, "config") and hasattr(module.config, "_attn_implementation"):
             module.config._attn_implementation = FA4
     towers = non_causal_attention_calls(model, FA4)
-    assert all(heads > 0 and head_dim > 0 for heads, head_dim in towers)
+    assert all(heads > 0 and kv_heads > 0 and head_dim > 0 for heads, kv_heads, head_dim in towers)
     assert not non_causal_attention_calls(model, "sdpa")
     # Inkling 2's block residual (transformers 5.24) is non-causal with no head_dim: a one-query mix, no tower call.
     expected = {
@@ -418,7 +418,33 @@ def test_every_tower_on_fa4_reports_its_heads_and_a_decoder_none(name):
         for module in model.modules()
         if getattr(module, "is_causal", None) is False and hasattr(module, "head_dim")
     }
-    assert {heads for heads, _ in towers} == expected
+    assert {heads for heads, _, _ in towers} == expected
+
+
+def test_bidirectional_gqa_decoder_reports_query_and_kv_heads_for_warmup(cute):
+    """A bidirectional GQA decoder reports its distinct ``(heads, kv_heads, head_dim)`` to non-causal FA4 warmup."""
+    config = LlamaConfig(
+        vocab_size=64,
+        hidden_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+    )
+    model = LlamaForCausalLM(config)
+    model = _on_fa4(model)
+    for module in model.modules():
+        if getattr(module, "is_causal", None) is True:
+            module.is_causal = False
+        if hasattr(module, "config") and hasattr(module.config, "_attn_implementation"):
+            module.config._attn_implementation = FA4
+
+    assert attention_calls(model) == set()
+    assert non_causal_attention_calls(model, FA4) == {(4, 2, 16)}
+
+    warm_fa4_kernels(model, dtype=torch.bfloat16, device=torch.device("cpu"))
+    non_causal_keys = {key for key in cute.compiled if not key.causal}
+    assert non_causal_keys, "no non-causal kernel warmed for bidirectional GQA decoder"
+    assert {key.head_ratio for key in non_causal_keys} == {2}
 
 
 @pytest.mark.parametrize("model_type", TINY_PROCESSOR_MODEL_TYPES)

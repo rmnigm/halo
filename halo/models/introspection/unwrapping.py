@@ -90,6 +90,8 @@ def plain_adapter_key(key: str) -> str:
 
 
 def find_peft_model(model) -> PeftModel | None:
+    if isinstance(model, torch.nn.Module):
+        model = unwrap_toolkit_wrappers(model)
     if isinstance(model, PeftModel):
         return model
     if hasattr(model, "model"):

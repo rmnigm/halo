@@ -10,7 +10,7 @@ from halo.data.decision_protocol import QUESTION_TYPE_SCORE
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 
 _PROB_EPS = 1e-12
-_SOFT_LOSS_TYPES = frozenset({"soft_cross_entropy", "kl"})
+SOFT_DECISION_LOSS_TYPES = frozenset({"soft_cross_entropy", "kl"})
 _HYBRID_LOSS_TYPE = "hybrid_ce"
 
 
@@ -50,7 +50,7 @@ class DecisionLoss:
 
     @property
     def uses_soft_targets(self) -> bool:
-        return self.loss_type in _SOFT_LOSS_TYPES
+        return self.loss_type in SOFT_DECISION_LOSS_TYPES
 
     def valid_slot_mask(
         self,
@@ -67,36 +67,38 @@ class DecisionLoss:
             row_mask = torch.arange(mask.size(0), device=mask.device) < real_rows
             mask = mask & row_mask.unsqueeze(-1)
         k_max = option_mask.size(-1)
+        opt_mask_b = option_mask.bool()
+        if labels is not None and k_max > 0:
+            in_bounds = (labels != LABEL_IGNORE_INDEX) & (labels >= 0) & (labels < k_max)
+            safe_labels = labels.clamp(min=0, max=max(k_max - 1, 0))
+            valid_hard = in_bounds & opt_mask_b.gather(-1, safe_labels.unsqueeze(-1)).squeeze(-1)
+        else:
+            valid_hard = torch.zeros_like(mask)
         if self.loss_type == _HYBRID_LOSS_TYPE:
             if labels is None and soft_labels is None:
                 raise ValueError(
                     "DecisionLoss(loss_type='hybrid_ce') requires labels or soft_labels in the batch, got neither."
                 )
             has_soft = (
-                torch.where(
-                    option_mask.bool(), soft_labels.float(), soft_labels.new_zeros((), dtype=torch.float32)
-                ).sum(dim=-1)
+                torch.where(opt_mask_b, soft_labels.float(), soft_labels.new_zeros((), dtype=torch.float32)).sum(
+                    dim=-1
+                )
                 > 0.0
                 if soft_labels is not None
                 else torch.zeros_like(mask)
             )
-            has_hard = (
-                (labels != LABEL_IGNORE_INDEX) & (labels >= 0) & (labels < k_max)
-                if labels is not None
-                else torch.zeros_like(mask)
-            )
-            return mask & (has_soft | has_hard)
+            return mask & (has_soft | valid_hard)
         if self.uses_soft_targets:
             if soft_labels is None:
                 raise ValueError(
                     f"DecisionLoss(loss_type={self.loss_type!r}) requires soft_labels in the batch, got None."
                 )
             zero = soft_labels.new_zeros((), dtype=torch.float32)
-            soft_sum = torch.where(option_mask.bool(), soft_labels.float(), zero).sum(dim=-1)
+            soft_sum = torch.where(opt_mask_b, soft_labels.float(), zero).sum(dim=-1)
             return mask & (soft_sum > 0.0)
         if labels is None:
             raise ValueError(f"DecisionLoss(loss_type={self.loss_type!r}) requires labels in the batch, got None.")
-        return mask & (labels != LABEL_IGNORE_INDEX) & (labels >= 0) & (labels < k_max)
+        return mask & valid_hard
 
     def mean(
         self,

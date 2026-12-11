@@ -1,5 +1,6 @@
 """Decision readout forward dispatch for option-token ``lm_head`` slicing and :class:`DecisionModel` readouts."""
 
+from dataclasses import dataclass
 from functools import partial
 from typing import Any
 
@@ -11,6 +12,18 @@ from halo.models.decision.readout import DecisionModel, resolve_readout_backbone
 from halo.runtime.dtensor import materialize_dtensor
 from halo.trainers.head_projection import aligned_row_linear, ceil8
 from halo.trainers.hidden_state_forward import ProjectedModel
+
+
+@dataclass(frozen=True)
+class _SlotIndexPlan:
+    """Flattened slot/option indices for zero-sync readout gather and scatter."""
+
+    flat_positions: torch.Tensor
+    active_slot_indices: torch.Tensor | None
+    slot_opt_mask: torch.Tensor | None
+    valid_logit_indices: torch.Tensor | None
+    inverse: torch.Tensor
+    unique_option_ids: torch.Tensor
 
 
 def _backbone_inputs(inputs: dict[str, torch.Tensor | Any]) -> dict[str, torch.Tensor | Any]:
@@ -29,23 +42,23 @@ def _flat_slot_positions(inputs: dict[str, torch.Tensor | Any]) -> tuple[torch.T
     return flat_positions, valid_rows, valid_cols
 
 
-def _resolve_slot_indices(
-    inputs: dict[str, torch.Tensor | Any],
-) -> tuple[torch.Tensor, torch.Tensor | None, torch.Tensor | None, torch.Tensor, torch.Tensor]:
-    """Return ``(flat_positions, active_slot_indices, slot_opt_mask, inverse, unique_option_ids)``, preferring the
-    collator's CPU-precomputed index tensors to avoid host-device syncs."""
+def _resolve_slot_indices(inputs: dict[str, torch.Tensor | Any]) -> _SlotIndexPlan:
+    """Resolve slot/option gather and scatter indices, preferring the collator's CPU-precomputed tensors to avoid
+    host-device syncs."""
     if (
         "flat_slot_positions" in inputs
         and "active_slot_indices" in inputs
         and "unique_option_ids" in inputs
         and "option_inverse" in inputs
     ):
-        return (
-            inputs["flat_slot_positions"].long(),
-            inputs["active_slot_indices"].long(),
-            None,
-            inputs["option_inverse"].long(),
-            inputs["unique_option_ids"].long(),
+        valid_logit_indices = inputs["valid_logit_indices"].long() if "valid_logit_indices" in inputs else None
+        return _SlotIndexPlan(
+            flat_positions=inputs["flat_slot_positions"].long(),
+            active_slot_indices=inputs["active_slot_indices"].long(),
+            slot_opt_mask=None,
+            valid_logit_indices=valid_logit_indices,
+            inverse=inputs["option_inverse"].long(),
+            unique_option_ids=inputs["unique_option_ids"].long(),
         )
 
     option_ids = inputs["option_ids"].long()
@@ -58,7 +71,14 @@ def _resolve_slot_indices(
     else:
         unique_option_ids = option_ids.new_empty((0,), dtype=torch.long)
         inverse = option_ids.new_empty((0,), dtype=torch.long)
-    return flat_positions, None, slot_opt_mask, inverse, unique_option_ids
+    return _SlotIndexPlan(
+        flat_positions=flat_positions,
+        active_slot_indices=None,
+        slot_opt_mask=slot_opt_mask,
+        valid_logit_indices=None,
+        inverse=inverse,
+        unique_option_ids=unique_option_ids,
+    )
 
 
 def _scatter_slot_option_logits(
@@ -69,8 +89,10 @@ def _scatter_slot_option_logits(
     column_indices: torch.Tensor,
     *,
     active_slot_indices: torch.Tensor | None = None,
+    valid_logit_indices: torch.Tensor | None = None,
 ) -> torch.Tensor:
-    """Gather ``projected_slots`` onto ``[B, Q_max, K_max]`` with invalid options masked to ``-inf``."""
+    """Gather ``projected_slots`` onto ``[B, Q_max, K_max]`` with invalid options masked to ``-inf`` using integer
+    ``scatter`` (zero ``aten::nonzero`` sync in forward or backward when ``valid_logit_indices`` is precomputed)."""
     batch_size, max_slots = slot_mask.shape
     max_options = option_mask.size(-1)
     if column_indices.numel() == 0:
@@ -88,19 +110,57 @@ def _scatter_slot_option_logits(
             .expand_as(slot_opt_mask)[slot_opt_mask]
         )
     gathered = projected_slots[slot_idx, column_indices]
-    full_valid_mask = slot_mask.unsqueeze(-1) & option_mask
-    out = projected_slots.new_full((batch_size, max_slots, max_options), float("-inf"))
-    return out.masked_scatter(full_valid_mask, gathered)
+    if valid_logit_indices is None:
+        valid_logit_indices = (slot_mask.unsqueeze(-1) & option_mask).reshape(-1).nonzero(as_tuple=False).squeeze(-1)
+    out_flat = projected_slots.new_full((batch_size * max_slots * max_options,), float("-inf"))
+    return out_flat.scatter(0, valid_logit_indices, gathered).view(batch_size, max_slots, max_options)
+
+
+def _unwrap_model(trainer: Any, model: nn.Module) -> nn.Module:
+    """Cache ``accelerator.unwrap_model(model)`` by wrapper identity so per-step forwards avoid scanning all submodules."""
+    inner = getattr(model, "module", None)
+    orig = getattr(model, "_orig_mod", None)
+    cached = getattr(trainer, "_cached_decision_unwrapped", None)
+    if (
+        cached is not None
+        and cached[0] is model
+        and cached[1] is type(model)
+        and cached[2] is inner
+        and cached[3] is orig
+    ):
+        return cached[4]
+    unwrapped = trainer.accelerator.unwrap_model(model)
+    trainer._cached_decision_unwrapped = (model, type(model), inner, orig, unwrapped)
+    return unwrapped
+
+
+def _readout_backbone(trainer: Any, unwrapped: DecisionModel) -> nn.Module:
+    """Cache :func:`resolve_readout_backbone` by backbone identity so PEFT/FSDP wrapping invalidates cleanly."""
+    backbone = unwrapped.backbone
+    base_model = getattr(backbone, "base_model", None)
+    cached = getattr(trainer, "_cached_decision_readout_backbone", None)
+    if (
+        cached is not None
+        and cached[0] is unwrapped
+        and cached[1] is backbone
+        and cached[2] is type(backbone)
+        and cached[3] is base_model
+    ):
+        return cached[4]
+    resolved = resolve_readout_backbone(backbone)
+    trainer._cached_decision_readout_backbone = (unwrapped, backbone, type(backbone), base_model, resolved)
+    return resolved
 
 
 def _projected_model(trainer: Any, unwrapped: nn.Module) -> ProjectedModel:
-    model_id = id(unwrapped)
+    """Cache :meth:`_resolve_projected_model` by model identity and class/wrapper state."""
+    base_model = getattr(unwrapped, "base_model", None)
     cached = getattr(trainer, "_cached_decision_projected", None)
-    if cached is None or cached[0] != model_id:
-        projected = trainer._resolve_projected_model(unwrapped)
-        trainer._cached_decision_projected = (model_id, projected)
-        return projected
-    return cached[1]
+    if cached is not None and cached[0] is unwrapped and cached[1] is type(unwrapped) and cached[2] is base_model:
+        return cached[3]
+    projected = trainer._resolve_projected_model(unwrapped)
+    trainer._cached_decision_projected = (unwrapped, type(unwrapped), base_model, projected)
+    return projected
 
 
 def _run_option_token_rows(
@@ -146,22 +206,23 @@ def _forward_option_token(
     projected = _projected_model(trainer, unwrapped)
     slot_mask = inputs["slot_mask"].bool()
     option_mask = inputs["option_mask"].bool()
-    flat_positions, active_slot_indices, slot_opt_mask, inverse, unique_option_ids = _resolve_slot_indices(inputs)
+    plan = _resolve_slot_indices(inputs)
     projected_slots = trainer._chunked_forward_redirection(
         model,
         unwrapped,
         partial(_run_option_token_rows, trainer, projected),
-        flat_positions=flat_positions,
-        unique_option_ids=unique_option_ids,
+        flat_positions=plan.flat_positions,
+        unique_option_ids=plan.unique_option_ids,
         **_backbone_inputs(inputs),
     )
     return _scatter_slot_option_logits(
         projected_slots,
         slot_mask,
         option_mask,
-        slot_opt_mask,
-        inverse,
-        active_slot_indices=active_slot_indices,
+        plan.slot_opt_mask,
+        plan.inverse,
+        active_slot_indices=plan.active_slot_indices,
+        valid_logit_indices=plan.valid_logit_indices,
     )
 
 
@@ -174,31 +235,36 @@ def _forward_readout_head(
     """Compute ``[B, Q_max, K_max]`` option logits through :class:`DecisionModel` while firing FSDP2 hooks."""
     slot_mask = inputs["slot_mask"].bool()
     option_mask = inputs["option_mask"].bool()
-    backbone = resolve_readout_backbone(unwrapped.backbone)
+    backbone = _readout_backbone(trainer, unwrapped)
     readout = unwrapped.readout
-    flat_positions, active_slot_indices, slot_opt_mask, inverse, unique_option_ids = _resolve_slot_indices(inputs)
+    plan = _resolve_slot_indices(inputs)
     num_options = readout.weight.size(0)
-    slice_rows = ceil8(unique_option_ids.numel()) < num_options
+    slice_rows = ceil8(plan.unique_option_ids.numel()) < num_options
     column_indices = (
-        inverse
+        plan.inverse
         if slice_rows
-        else (inputs["active_option_ids"].long() if "active_option_ids" in inputs else unique_option_ids[inverse])
+        else (
+            inputs["active_option_ids"].long()
+            if "active_option_ids" in inputs
+            else plan.unique_option_ids[plan.inverse]
+        )
     )
     readout_logits = trainer._chunked_forward_redirection(
         model,
         unwrapped,
         partial(_run_linear_readout_rows, trainer, backbone, readout, slice_rows=slice_rows),
-        flat_positions=flat_positions,
-        unique_option_ids=unique_option_ids,
+        flat_positions=plan.flat_positions,
+        unique_option_ids=plan.unique_option_ids,
         **_backbone_inputs(inputs),
     )
     return _scatter_slot_option_logits(
         readout_logits,
         slot_mask,
         option_mask,
-        slot_opt_mask,
+        plan.slot_opt_mask,
         column_indices,
-        active_slot_indices=active_slot_indices,
+        active_slot_indices=plan.active_slot_indices,
+        valid_logit_indices=plan.valid_logit_indices,
     )
 
 
@@ -208,7 +274,7 @@ def forward_decision_option_logits(
     inputs: dict[str, torch.Tensor | Any],
 ) -> torch.Tensor:
     """Return ``[B, Q_max, K_max]`` option logits with invalid options masked to ``-inf``."""
-    unwrapped = trainer.accelerator.unwrap_model(model)
+    unwrapped = _unwrap_model(trainer, model)
     if isinstance(unwrapped, DecisionModel):
         return _forward_readout_head(trainer, model, unwrapped, inputs)
     return _forward_option_token(trainer, model, unwrapped, inputs)

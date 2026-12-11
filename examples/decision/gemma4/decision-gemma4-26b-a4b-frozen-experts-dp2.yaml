@@ -1,0 +1,65 @@
+# Decision Model partial fine-tuning of Gemma 4 26B-A4B: linear readout, global layers bidirectional, routed experts and
+# router frozen, on two GPUs as pure data parallel (FSDP2 ZeRO-2: fsdp_reshard_after_forward false). The 128 experts
+# stay replicated on every rank (expert_parallel_size 1 + fsdp_shard_ep1_experts false), so no DeepEP all-to-all and no
+# expert all-gather runs; padding-free rows pack each micro-batch into one varlen row with cross-rank load balancing
+# (balance_rank_loads true) so every rank finishes in lockstep.
+# Usage (verified 73,032 exact non-pad tok/s at bs=32 ga=1 on 2x B300; add --gradient_accumulation_steps=2
+# --fsdp_reshard_after_backward=false --fsdp_defer_grad_sync=true for 74,946 tok/s at GBS=128):
+#   HALO_GEMMA4_FUSED_ROUTER=1 PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True \
+#   torchrun --nproc_per_node=2 scripts/training/decision.py \
+#     examples/decision/gemma4/decision-gemma4-26b-a4b-frozen-experts-dp2.yaml --dataset=<your-decision-dataset>
+
+model_name_or_path: google/gemma-4-26B-A4B-it
+
+readout_mode: linear_readout
+bidirectional_attention: true
+attention_mode: noncausal_full_attention
+moe_balancing: none
+attn_implementation: sdpa
+
+dataset: /path/to/decision_dataset.parquet
+soft_targets_field: soft_labels
+test_size: 0.01
+shuffle_options: true
+
+# Experts and router frozen: no expert weight gradient, AdamW over the ~2.4B attention / dense MLP / norm / embedding /
+# readout parameters only. The vision tower never runs on text rows.
+freeze_layers_patterns:
+  - "*.experts.*"
+  - "*.router.*"
+  - "*vision_tower*"
+  - "*embed_vision*"
+expert_parallel_size: 1
+fsdp_shard_ep1_experts: false
+fsdp_reshard_after_forward: false
+bf16_optimizer: true
+use_peft: false
+
+padding_free: true
+balance_rank_loads: true
+max_length: 4096
+per_device_train_batch_size: 32
+per_device_eval_batch_size: 32
+gradient_accumulation_steps: 1
+gradient_checkpointing: false
+num_train_epochs: 1
+learning_rate: 5.0e-6
+readout_lr: 5.0e-5
+adam_beta2: 0.95
+weight_decay: 0.01
+lr_scheduler_type: cosine_with_min_lr
+lr_scheduler_kwargs:
+  min_lr_rate: 0.1
+warmup_steps: 0.03
+
+loss_type: hybrid_ce
+brier_weight: 0.5
+ordinal_emd_weight: 0.5
+
+output_dir: checkpoints/decision-gemma4-26b-a4b-frozen-experts-dp2
+eval_strategy: steps
+eval_steps: 500
+save_total_limit: 2
+save_only_model: true
+logging_steps: 10
+enable_efficiency_metrics: true

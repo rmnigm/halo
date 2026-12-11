@@ -52,23 +52,25 @@ from halo.models.attention.selection import effective_attn_implementation
 from halo.models.decision.readout import DecisionReadoutSpec, read_decision_config, resolve_decision_readout_spec
 from halo.runtime.collectives import barrier, broadcast_from_rank0, collective_device
 from halo.runtime.consensus import rank_consensus, reject_across_ranks
-from halo.runtime.ranks import is_global_main_process
+from halo.runtime.ranks import is_global_main_process, is_local_main_process
 from halo.trainers.construction.training_args_overrides import uses_evaluation
+from halo.trainers.decision.loss import SOFT_DECISION_LOSS_TYPES
 from halo.trainers.decision.rules import reject_decision_script_conflicts
 from halo.trainers.decision.trainer import DecisionTrainer
 
 logger = logging.getLogger(__name__)
 
 _PRETOKENIZED_REQUIRED_COLS = ("input_ids", "slot_positions", "option_ids", "question_types", "labels")
-_SOFT_LOSS_TYPES = frozenset({"soft_cross_entropy", "kl"})
 
 
 def _resolve_sidecar_dir_across_ranks(model_source: str, revision: str | None) -> str:
-    """COLLECTIVE. Download decision sidecars on global rank 0 and broadcast the local directory."""
+    """COLLECTIVE. Download decision sidecars once per node (local rank 0) so multi-node non-shared HF caches work."""
     if os.path.isdir(model_source):
         return model_source
-    sidecar_dir = download_decision_sidecars(model_source, revision) if is_global_main_process() else ""
-    return broadcast_from_rank0(sidecar_dir)
+    local_dir = download_decision_sidecars(model_source, revision) if is_local_main_process() else ""
+    barrier()
+    # Local cache is now populated on this node; non-local-main ranks resolve their node's cached directory directly.
+    return local_dir if is_local_main_process() else download_decision_sidecars(model_source, revision)
 
 
 def _read_lm_head_rows_across_ranks(
@@ -165,7 +167,10 @@ def _prepare_datasets(
         )
 
     if all(pretok_flags.values()):
-        if decision_config.loss_type in _SOFT_LOSS_TYPES and "soft_labels" not in active_ds["train"].column_names:
+        if (
+            decision_config.loss_type in SOFT_DECISION_LOSS_TYPES
+            and "soft_labels" not in active_ds["train"].column_names
+        ):
             raise ValueError(
                 f"loss_type={decision_config.loss_type!r} requires a 'soft_labels' column on pre-tokenized data."
             )
@@ -176,11 +181,22 @@ def _prepare_datasets(
             )
         return active_ds
 
-    if decision_config.loss_type in _SOFT_LOSS_TYPES and not args.soft_targets_field:
+    if decision_config.loss_type in SOFT_DECISION_LOSS_TYPES and not args.soft_targets_field:
         raise ValueError(
             f"loss_type={decision_config.loss_type!r} requires soft_targets_field to name the teacher-probability "
             "column in the dataset."
         )
+    if decision_config.loss_type == "hybrid_ce" and not args.soft_targets_field:
+        soft_err = None
+        for split in used_splits:
+            if "soft_labels" in set(active_ds[split].column_names):
+                soft_err = (
+                    f"loss_type='hybrid_ce' with soft_targets_field=None would silently drop the 'soft_labels' "
+                    f"column in decision split {split!r}. Set soft_targets_field='soft_labels' to train on "
+                    "teacher soft targets, or use loss_type='cross_entropy' for hard-label-only training."
+                )
+                break
+        reject_across_ranks(soft_err, "Decision soft_labels validation", ValueError)
 
     required_cols = [args.state_field, args.questions_field, args.targets_field]
     if args.soft_targets_field:
@@ -362,6 +378,7 @@ def main() -> None:
         packed_rows=decision_config.padding_free,
     )
     merged_metadata = dict(decision_metadata) if decision_metadata is not None else {}
+    merged_metadata.pop("calibration_temperatures", None)
     merged_metadata.update(
         {
             "mode": spec.mode,
@@ -371,7 +388,7 @@ def main() -> None:
             "bidirectional_attention": spec.bidirectional_attention,
             "codes": list(spec.codes),
             "token_ids": list(spec.token_ids),
-            "calibration_temperature": spec.calibration_temperature,
+            "calibration_temperature": 1.0,
         }
     )
     if spec.attention_mode is not None:
@@ -381,7 +398,7 @@ def main() -> None:
         model=model,
         args=decision_config,
         train_dataset=mapped_ds["train"],
-        eval_dataset=mapped_ds["test"] if "test" in mapped_ds else None,
+        eval_dataset=mapped_ds.get("test"),
         processing_class=tokenizer,
         peft_config=peft_config,
         callbacks=callbacks,

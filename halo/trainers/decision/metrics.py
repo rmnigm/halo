@@ -7,19 +7,18 @@ import torch
 import torch.nn.functional as F
 from sklearn.metrics import f1_score, roc_auc_score
 
-from halo.configs.decision import DecisionConfig
-from halo.data.decision_protocol import QUESTION_TYPE_CHOICE, QUESTION_TYPE_NOUL, QUESTION_TYPE_SCORE
+from halo.configs.decision import MAX_CALIBRATION_TEMP, DecisionConfig
+from halo.data.decision_protocol import (
+    QUESTION_TYPE_CHOICE,
+    QUESTION_TYPE_IDS,
+    QUESTION_TYPE_NOUL,
+    QUESTION_TYPE_SCORE,
+)
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
 
 _EVAL_SLOT_META_WIDTH = 3
 _ECE_NUM_BINS = 15
-_MAX_CALIBRATION_TEMP = 10.0
 _MIN_TYPE_CALIBRATION_SLOTS = 50
-_QUESTION_TYPE_NAMES: tuple[tuple[str, int], ...] = (
-    ("choice", QUESTION_TYPE_CHOICE),
-    ("noul", QUESTION_TYPE_NOUL),
-    ("score", QUESTION_TYPE_SCORE),
-)
 
 
 def _filter_valid_eval_slots(
@@ -278,7 +277,7 @@ def fit_calibration_temperature(
     *,
     init_temperature: float = DecisionConfig.temperature,
     min_temp: float = DecisionConfig.min_calibration_temperature,
-    max_temp: float = _MAX_CALIBRATION_TEMP,
+    max_temp: float = MAX_CALIBRATION_TEMP,
 ) -> float:
     """Minimize masked option NLL on CPU over a positive scalar temperature clamped to ``[min_temp, max_temp]``."""
     if not (math.isfinite(min_temp) and min_temp > 0.0):
@@ -328,7 +327,7 @@ def fit_per_type_calibration_temperatures(
     labels: np.ndarray,
     question_types: np.ndarray | None,
     min_temp: float = DecisionConfig.min_calibration_temperature,
-    max_temp: float = _MAX_CALIBRATION_TEMP,
+    max_temp: float = MAX_CALIBRATION_TEMP,
     min_type_slots: int = _MIN_TYPE_CALIBRATION_SLOTS,
     *,
     init_temperature: float = DecisionConfig.temperature,
@@ -357,7 +356,7 @@ def fit_per_type_calibration_temperatures(
 
     valid_logits, valid_mask, valid_labels, valid_qtypes = filtered
     assert valid_qtypes is not None
-    for type_name, qtype_id in _QUESTION_TYPE_NAMES:
+    for type_name, qtype_id in QUESTION_TYPE_IDS.items():
         type_mask = valid_qtypes == qtype_id
         if int(type_mask.sum()) >= min_type_slots:
             temperatures[type_name] = fit_calibration_temperature(

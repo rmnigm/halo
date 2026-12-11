@@ -299,31 +299,21 @@ def warm_fa4_kernels(model: PreTrainedModel, *, dtype: torch.dtype, device: torc
 
         # Geometry x sink x full/sliding x length x dense/varlen; a missed variant compiles mid-run. A sinks model calls
         # FA4 with its frozen sink, sink-less under a trained sink's rescale (whose backward takes the LSE's gradient),
-        # and sink-less under Ulysses: no sink, a frozen one and a trained one.
+        # and sink-less under Ulysses: no sink, a frozen one and a trained one. Non-causal warmup covers vision encoders
+        # and bidirectional decoders across every sink state so PEFT freezing cannot trigger mid-run JIT compiles.
         sink_grads = (None, False, True) if sinks else (None,)
         variants = 0
-        for (heads, kv_heads, head_dim, softcap), layer_windows in sorted(windows.items(), key=str):
-            for sink_grad in sink_grads:
-                layer_kwargs = {"softcap": softcap} if softcap else {}
-                if sink_grad is not None:
-                    layer_kwargs["learnable_sink"] = torch.randn(
-                        heads, device=device, dtype=dtype, requires_grad=sink_grad
-                    )
-                for window in sorted(layer_windows, key=lambda w: w or 0):
-                    kwargs = {**layer_kwargs, **({"window_size": (window - 1, window - 1)} if window else {})}
-                    variants += _warm_rows(heads, kv_heads, head_dim, varlen=not softcap, **kwargs)
-        # One image or a bidirectional decoder reaches the dense call and several the varlen one; warm every sink state
-        # so order relative to PEFT freezing cannot trigger a mid-run JIT compile.
-        for (heads, kv_heads, head_dim, softcap), layer_windows in sorted(non_causal_windows.items(), key=str):
-            for sink_grad in sink_grads:
-                layer_kwargs = {"softcap": softcap} if softcap else {}
-                if sink_grad is not None:
-                    layer_kwargs["learnable_sink"] = torch.randn(
-                        heads, device=device, dtype=dtype, requires_grad=sink_grad
-                    )
-                for window in sorted(layer_windows, key=lambda w: w or 0):
-                    kwargs = {**layer_kwargs, **({"window_size": (window - 1, window - 1)} if window else {})}
-                    variants += _warm_rows(heads, kv_heads, head_dim, causal=False, varlen=not softcap, **kwargs)
+        for causal, spec_map in ((True, windows), (False, non_causal_windows)):
+            for (heads, kv_heads, head_dim, softcap), layer_windows in sorted(spec_map.items(), key=str):
+                for sink_grad in sink_grads:
+                    layer_kwargs = {"softcap": softcap} if softcap else {}
+                    if sink_grad is not None:
+                        layer_kwargs["learnable_sink"] = torch.randn(
+                            heads, device=device, dtype=dtype, requires_grad=sink_grad
+                        )
+                    for window in sorted(layer_windows, key=lambda w: w or 0):
+                        kwargs = {**layer_kwargs, **({"window_size": (window - 1, window - 1)} if window else {})}
+                        variants += _warm_rows(heads, kv_heads, head_dim, causal=causal, varlen=not softcap, **kwargs)
         torch.cuda.synchronize()
         if is_global_main_process():
             logger.info(

@@ -181,3 +181,33 @@ def is_accelerate_fsdp_launch() -> bool:
 def is_accelerate_launch() -> bool:
     """``accelerate launch`` sets ``ACCELERATE_MIXED_PRECISION`` for every config; torchrun never does."""
     return env_str("ACCELERATE_MIXED_PRECISION") is not None or is_accelerate_fsdp_launch()
+
+
+def sliding_fa3_enabled() -> bool:
+    """Whether Hopper (SM90) sliding-window layers dispatch directly to FA3 when unpadded causal rows allow it."""
+    return env_flag("HALO_SLIDING_FA3", default=True)
+
+
+def gemma4_layer_opt_enabled() -> bool:
+    """Whether Gemma 4 decoder layers fuse dual pre-FFN RMSNorms and post-FFN residual-norm-scalar epilogues."""
+    return env_flag("HALO_GEMMA4_LAYER_OPT", default=True)
+
+
+def gemma4_fused_attn_enabled() -> bool:
+    """Whether Gemma 4 attention layers fuse Q/K/V RMSNorm, RoPE, and head transpose into one Triton kernel."""
+    return env_flag("HALO_GEMMA4_FUSED_ATTN", default=True)
+
+
+def gemma4_fused_router_enabled() -> bool:
+    """Opt-in fused Triton softmax/top-k/scale kernel for ``Gemma4TextRouter`` (gate against bf16 tie sensitivity)."""
+    return env_flag("HALO_GEMMA4_FUSED_ROUTER", default=False)
+
+
+def gemma4_sublayer_oom_gc_enabled() -> bool:
+    """Opt-in memory-aware non-EP sublayer recompute (attention/dense MLP) to rescue OOM points when GC is off."""
+    return env_flag("HALO_GEMMA4_SUBLAYER_OOM_GC", default=False)
+
+
+def triton_grouped_mm_enabled() -> bool:
+    """Whether SM120 bf16 grouped GEMMs (fwd, dX, dW) run on Halo's Triton kernels."""
+    return env_flag("HALO_TRITON_GROUPED_MM", default=True)

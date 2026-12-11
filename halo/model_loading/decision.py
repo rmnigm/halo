@@ -52,7 +52,13 @@ from halo.runtime.ranks import is_global_main_process
 logger = logging.getLogger(__name__)
 
 DECISION_SIDECAR_FILES = (DECISION_CONFIG_FILE, DECISION_READOUT_FILE)
-_LM_HEAD_WEIGHT_KEYS = ("lm_head.weight", "model.embed_tokens.weight", "language_model.lm_head.weight")
+_LM_HEAD_WEIGHT_KEYS = (
+    "lm_head.weight",
+    "language_model.lm_head.weight",
+    "model.language_model.embed_tokens.weight",
+    "language_model.embed_tokens.weight",
+    "model.embed_tokens.weight",
+)
 
 
 def download_decision_sidecars(

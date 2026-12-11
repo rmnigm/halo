@@ -1,18 +1,28 @@
-"""The ``sdpa_flex_sliding`` attention: masked causal layers on compiled FlexAttention, wide-head global layers on
-matmul attention or, on packed rows past its budget, mem-efficient attention per document; the rest on ``sdpa``."""
+"""The ``sdpa_flex_sliding`` attention: packed causal sliding layers on FA2 strided varlen (falling back to compiled
+FlexAttention), wide-head global layers (causal or non-causal) on matmul or bucketed Q-tiled Tensor-Core varlen
+attention with ``O(T)`` zero-sync document masks, and the rest on ``sdpa``."""
 
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
+from dataclasses import dataclass
+from typing import Any
 
 import torch
 from torch.nn.attention.flex_attention import BlockMask, flex_attention
-from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, sdpa_mask
+from transformers.masking_utils import ALL_MASK_ATTENTION_FUNCTIONS, causal_mask_function, sdpa_mask
 from transformers.modeling_utils import ALL_ATTENTION_FUNCTIONS
 
 from halo.env import env_flag
-from halo.hardware import is_blackwell_gpu
+from halo.hardware import is_blackwell_gpu, supports_flash_attention
 from halo.kernels.fp32_matmul import bmm_fp32, to_autocast_dtype
+from halo.kernels.wide_head_tiled import (
+    DocumentBucket,
+    plan_document_buckets,
+    warm_wide_head_tiled_kernels,
+    wide_head_varlen_attention,
+)
 from halo.log import warn_once
 from halo.models.attention.gpt_oss_sinks import uses_gpt_oss_sinks
 from halo.models.attention.layout import AttentionCall, attention_call, attention_calls, has_sliding_window_layers
@@ -20,9 +30,12 @@ from halo.models.attention.selection import (
     FLASH_MAX_HEAD_DIM,
     declared_model_class,
     effective_attn_implementation,
+    flash_attention_deterministic,
+    flash_kernel,
     has_attention_logit_softcap,
     has_head_dim_beyond_flash,
 )
+from halo.models.introspection.module_tree import backbone_with_layers
 
 logger = logging.getLogger(__name__)
 
@@ -33,7 +46,7 @@ _SDPA_ONLY_KWARGS = ("s_aux", "softcap", "position_bias")
 
 # Saved for backward per score: the fp32 softmax output and the 16-bit weights.
 _SAVED_BYTES_PER_SCORE = 6
-# 16 heads at 4,096 tokens per row; past it a global layer moves to mem-efficient SDPA.
+# 16 heads at 4,096 tokens per row; past it a global layer moves to bucketed Q-tiled varlen attention.
 MATMUL_GLOBAL_BUDGET_BYTES = 2 * 2**30
 
 # Tuned on Gemma 4's head_dim-256 sliding layers on SM100+. A length-dependent choice would be a guard the compiled
@@ -58,11 +71,10 @@ FLEX_MIN_HEAD_DIM = 16
 # Query rows of a dense mask reduced to key runs per pass, to bound the temporaries.
 _INTERVAL_ROWS = 256
 
-# On the dense mask (empty for a mask SDPA serves), so every layer of a forward shares them and they are freed with it.
+# Cached on dense mask tensors so every layer of a forward shares them and they are freed with the mask.
 _BLOCK_MASKS_ATTR = "_flex_sliding_block_masks"
 _DOCUMENTS_ATTR = "_flex_sliding_documents"
-# ``custom_mask_type`` of the mem-efficient kernel: causal from each document's first query and key.
-_CAUSAL_FROM_TOP_LEFT = 1
+_BUCKETS_ATTR = "_flex_sliding_document_buckets"
 
 # Every call has one shape family per attention signature (one padded row, a block mask, autocast off, all
 # inputs requiring grad or none), so it compiles twice, a training and a forward-only graph, both at warm-up.
@@ -72,10 +84,135 @@ _compiled_flex = torch.compile(flex_attention, dynamic=True)
 _warmed_deterministic: bool | None = None
 
 _warned_unwarmed_calls: set[tuple] = set()
+_fa2_varlen_probed: bool = False
+_fa2_varlen_kernel: Callable[..., Any] | None = None
+
+
+def _fa2_varlen_func() -> Callable[..., Any] | None:
+    """Cached FA2 ``flash_attn_varlen_func``, or ``None`` when ``flash_attn`` is unavailable."""
+    global _fa2_varlen_probed, _fa2_varlen_kernel
+    if not _fa2_varlen_probed:
+        _fa2_varlen_probed = True
+        try:
+            _fa2_varlen_kernel = flash_kernel("flash_attention_2", varlen=True)
+        except ImportError:
+            _fa2_varlen_kernel = None
+    return _fa2_varlen_kernel
 
 
 def _pad_to_tile(length: int) -> int:
     return -length % _TILE
+
+
+def _bounds_from_start_flags(starts_flag: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """From ``[B, S]`` boolean document-start flags, compute ``(doc_start, doc_end)`` int32 bounds in ``O(B * S)``
+    with zero host syncs."""
+    batch_size, seq_len = starts_flag.shape
+    device = starts_flag.device
+    if seq_len == 0:
+        empty = torch.empty((batch_size, 0), dtype=torch.int32, device=device)
+        return empty, empty
+    pos = torch.arange(seq_len, dtype=torch.int32, device=device)[None, :]
+    doc_start = torch.where(starts_flag, pos, 0).cummax(dim=-1).values
+    ends_flag = torch.ones((batch_size, seq_len), dtype=torch.bool, device=device)
+    if seq_len > 1:
+        ends_flag[:, :-1] = starts_flag[:, 1:]
+    doc_end = torch.where(ends_flag, pos, seq_len - 1).flip(-1).cummin(dim=-1).values.flip(-1)
+    return doc_start, doc_end
+
+
+def build_packed_document_bounds(
+    position_ids: torch.Tensor | None,
+    *,
+    batch_size: int,
+    seq_len: int,
+    device: torch.device,
+    cu_seqlens: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute ``(doc_start, doc_end)`` int32 ``[B, S]`` inclusive bounds from ``cu_seqlens`` (when ``B == 1``) or
+    restarting ``position_ids`` in ``O(B * S)`` with zero host syncs and zero ``[S, S]`` allocation."""
+    if seq_len == 0:
+        empty = torch.empty((batch_size, 0), dtype=torch.int32, device=device)
+        return empty, empty
+    if cu_seqlens is not None and batch_size == 1:
+        cu_dev = cu_seqlens.to(device=device, dtype=torch.long)
+        starts_buf = torch.zeros((seq_len + 1,), dtype=torch.bool, device=device)
+        if cu_dev.numel() > 1:
+            starts_buf.scatter_(0, cu_dev[:-1].clamp(0, seq_len), True)
+        starts_flag = starts_buf[:seq_len].unsqueeze(0)
+        starts_flag[0, 0] = True
+        return _bounds_from_start_flags(starts_flag)
+    if position_ids is not None:
+        pos_ids = position_ids.to(device=device)
+        if pos_ids.shape[0] == 1 and batch_size > 1:
+            pos_ids = pos_ids.expand(batch_size, -1)
+        starts_flag = torch.ones((batch_size, seq_len), dtype=torch.bool, device=device)
+        if seq_len > 1:
+            starts_flag[:, 1:] = (pos_ids[:, 1:] - pos_ids[:, :-1]) != 1
+        return _bounds_from_start_flags(starts_flag)
+    doc_start = torch.zeros((batch_size, seq_len), dtype=torch.int32, device=device)
+    doc_end = torch.full((batch_size, seq_len), seq_len - 1, dtype=torch.int32, device=device)
+    return doc_start, doc_end
+
+
+def build_packed_document_bounds_from_ids(document_ids: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute ``(doc_start, doc_end)`` int32 ``[B, S]`` inclusive bounds from per-token ``[B, S]`` document IDs in
+    ``O(B * S)`` with zero host syncs."""
+    batch_size, seq_len = document_ids.shape
+    starts_flag = torch.ones((batch_size, seq_len), dtype=torch.bool, device=document_ids.device)
+    if seq_len > 1:
+        starts_flag[:, 1:] = document_ids[:, 1:] != document_ids[:, :-1]
+    return _bounds_from_start_flags(starts_flag)
+
+
+def _is_pure_sliding_window_causal_mask_fn(mask_function, local_size: int) -> bool:
+    """Whether ``mask_function`` is the unmodified ``sliding_window_causal_mask_function(local_size)``."""
+    if getattr(mask_function, "__qualname__", None) != "and_masks.<locals>.and_mask":
+        return False
+    closure = getattr(mask_function, "__closure__", None)
+    if not closure or len(closure) != 1:
+        return False
+    sub_fns = closure[0].cell_contents
+    if not isinstance(sub_fns, tuple) or len(sub_fns) != 2:
+        return False
+    overlay, base = sub_fns
+    if base is not causal_mask_function:
+        return False
+    if getattr(overlay, "__qualname__", None) != "sliding_window_overlay.<locals>.inner_mask":
+        return False
+    overlay_closure = getattr(overlay, "__closure__", None)
+    return bool(overlay_closure and len(overlay_closure) == 1 and overlay_closure[0].cell_contents == local_size)
+
+
+def _extract_packed_causal_document_ids(mask_function, local_size: int | None) -> torch.Tensor | None:
+    """If ``mask_function`` is transformers' unmodified packed causal (or sliding-causal) composition, return its
+    ``[B, S]`` document-ID tensor; otherwise ``None``."""
+    if getattr(mask_function, "__qualname__", None) != "and_masks.<locals>.and_mask":
+        return None
+    closure = getattr(mask_function, "__closure__", None)
+    if not closure or len(closure) != 1:
+        return None
+    sub_fns = closure[0].cell_contents
+    if not isinstance(sub_fns, tuple) or len(sub_fns) != 2:
+        return None
+    remapped, packed_fn = sub_fns
+    if (
+        getattr(remapped, "__qualname__", None) != "remap_positions_for_packed_sequence.<locals>.inner_mask"
+        or getattr(packed_fn, "__qualname__", None) != "packed_sequence_mask_function.<locals>.inner_mask"
+    ):
+        return None
+    remap_closure = getattr(remapped, "__closure__", None)
+    packed_closure = getattr(packed_fn, "__closure__", None)
+    if not remap_closure or not packed_closure or len(packed_closure) != 1:
+        return None
+    base_fn = next((cell.cell_contents for cell in remap_closure if callable(cell.cell_contents)), None)
+    if local_size is None:
+        if base_fn is not causal_mask_function:
+            return None
+    elif not _is_pure_sliding_window_causal_mask_fn(base_fn, local_size):
+        return None
+    doc_ids = packed_closure[0].cell_contents
+    return doc_ids if isinstance(doc_ids, torch.Tensor) and doc_ids.ndim == 2 else None
 
 
 def key_intervals(allowed: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor] | None:
@@ -126,8 +263,236 @@ def interval_block_mask(first: torch.Tensor, last: torch.Tensor, kv_len: int) ->
     )
 
 
-def row_block_masks(attention_mask: torch.Tensor) -> list[BlockMask] | None:
+@dataclass(frozen=True)
+class MaskDocuments:
+    """The documents a mask isolates, flattened over its batch: ``cu_seqlens`` int32 bounds, the longest document, and
+    whether each query sees its document up to itself (causal) or the whole of it."""
+
+    cu_seqlens: torch.Tensor
+    max_len: int
+    causal: bool
+
+
+class PackedDocumentMask:
+    """Compact ``O(B * S)`` per-document mask for ``sdpa_flex_sliding``: builds FlexAttention ``BlockMask``s and
+    varlen ``MaskDocuments`` directly from ``(doc_start, doc_end)`` / ``cu_seqlens`` with zero ``[S, S]`` allocation
+    and zero host syncs on the hot path, while materializing a dense mask lazily only on SDPA fallback."""
+
+    def __init__(
+        self,
+        doc_start: torch.Tensor,
+        doc_end: torch.Tensor,
+        *,
+        causal: bool,
+        sliding_window: int | None = None,
+        cu_seqlens: torch.Tensor | None = None,
+        max_len: int | None = None,
+    ) -> None:
+        if doc_start.ndim != 2 or doc_end.shape != doc_start.shape:
+            raise ValueError(
+                f"doc_start and doc_end must be matching 2-D [B, S] tensors, got "
+                f"{tuple(doc_start.shape)} and {tuple(doc_end.shape)}"
+            )
+        self.doc_start = doc_start.to(dtype=torch.int32)
+        self.doc_end = doc_end.to(dtype=torch.int32)
+        self.causal = causal
+        self.sliding_window = sliding_window
+        self.cu_seqlens = (
+            None if cu_seqlens is None else cu_seqlens.to(device=doc_start.device, dtype=torch.int32).contiguous()
+        )
+        self.max_len = None if max_len is None else int(max_len)
+        self._intervals: tuple[torch.Tensor, torch.Tensor] | None = None
+        self._block_masks: list[BlockMask] | None = None
+        self._documents_built = False
+        self._documents: MaskDocuments | None = None
+        self._buckets: tuple[DocumentBucket, ...] | None = None
+        self._dense: torch.Tensor | None = None
+
+    @property
+    def batch_size(self) -> int:
+        return self.doc_start.shape[0]
+
+    @property
+    def seq_len(self) -> int:
+        return self.doc_start.shape[1]
+
+    @property
+    def shape(self) -> tuple[int, int, int, int]:
+        return (self.batch_size, 1, self.seq_len, self.seq_len)
+
+    @property
+    def ndim(self) -> int:
+        return 4
+
+    @property
+    def dtype(self) -> torch.dtype:
+        return torch.bool
+
+    @property
+    def device(self) -> torch.device:
+        return self.doc_start.device
+
+    def intervals(self) -> tuple[torch.Tensor, torch.Tensor]:
+        """Per-query inclusive ``(first, last)`` int32 ``[B, S]`` key bounds, built once with zero host syncs."""
+        if self._intervals is None:
+            pos = torch.arange(self.seq_len, dtype=torch.int32, device=self.device)[None, :]
+            if self.sliding_window is not None:
+                first = torch.maximum(self.doc_start, pos - (self.sliding_window - 1))
+                last = (
+                    pos.expand_as(self.doc_start)
+                    if self.causal
+                    else torch.minimum(self.doc_end, pos + (self.sliding_window - 1))
+                )
+            else:
+                first = self.doc_start
+                last = pos.expand_as(self.doc_start) if self.causal else self.doc_end
+            self._intervals = (first, last)
+        return self._intervals
+
+    def block_masks(self) -> list[BlockMask]:
+        """FlexAttention ``BlockMask`` per batch row, built directly from ``O(B * S)`` intervals with zero syncs."""
+        if self._block_masks is None:
+            first, last = self.intervals()
+            self._block_masks = [interval_block_mask(first[b], last[b], self.seq_len) for b in range(self.batch_size)]
+        return self._block_masks
+
+    def attach_varlen(self, cu_seqlens: torch.Tensor | None, max_len: int | None) -> None:
+        """Attach precomputed ``cu_seq_lens_q`` / ``max_length_q`` when ``batch_size == 1`` to avoid deriving them."""
+        if self.batch_size != 1 or cu_seqlens is None:
+            return
+        if self.cu_seqlens is None:
+            self.cu_seqlens = cu_seqlens.to(device=self.device, dtype=torch.int32).contiguous()
+        if self.max_len is None and max_len is not None:
+            self.max_len = int(max_len)
+
+    def varlen_seqlens(self) -> tuple[torch.Tensor, int]:
+        """Cached ``(cu_seqlens, max_len)`` int32 per-document bounds for varlen kernels."""
+        if self.cu_seqlens is None:
+            pos = torch.arange(self.seq_len, dtype=torch.int32, device=self.device)
+            starts = [pos[self.doc_start[b] == pos] + b * self.seq_len for b in range(self.batch_size)]
+            self.cu_seqlens = torch.cat([*starts, pos.new_tensor([self.batch_size * self.seq_len])]).contiguous()
+        if self.max_len is None:
+            self.max_len = int(self.cu_seqlens.diff().max().item()) if self.cu_seqlens.numel() > 1 else 0
+        return self.cu_seqlens, self.max_len
+
+    def documents(self) -> MaskDocuments | None:
+        """``MaskDocuments`` for full-document masks (``None`` for windowed masks), built in ``O(B * S)``."""
+        if self._documents_built:
+            return self._documents
+        self._documents_built = True
+        if self.sliding_window is not None:
+            self._documents = None
+            return None
+        cu_seqlens, max_len = self.varlen_seqlens()
+        self._documents = MaskDocuments(cu_seqlens, max_len, causal=self.causal)
+        return self._documents
+
+    def document_buckets(self) -> tuple[DocumentBucket, ...] | None:
+        """Cached length-grouped ``DocumentBucket``s shared across every global layer of a forward."""
+        if self._buckets is not None:
+            return self._buckets
+        docs = self.documents()
+        if docs is None:
+            return None
+        self._buckets = plan_document_buckets(docs.cu_seqlens, batch_size=self.batch_size, seq_len=self.seq_len)
+        return self._buckets
+
+    def to_dense(self) -> torch.Tensor:
+        """Materialize ``[B, 1, S, S]`` boolean mask lazily; called only when a layer falls back to stock SDPA."""
+        if self._dense is None:
+            first, last = self.intervals()
+            k_pos = torch.arange(self.seq_len, dtype=torch.int32, device=self.device)[None, None, :]
+            self._dense = ((k_pos >= first[:, :, None]) & (k_pos <= last[:, :, None]))[:, None]
+        return self._dense
+
+
+def build_packed_document_mask(
+    doc_start: torch.Tensor,
+    doc_end: torch.Tensor,
+    *,
+    causal: bool,
+    sliding_window: int | None = None,
+    cu_seqlens: torch.Tensor | None = None,
+    max_len: int | None = None,
+) -> PackedDocumentMask:
+    """Construct a compact ``O(B * S)`` :class:`PackedDocumentMask`."""
+    return PackedDocumentMask(
+        doc_start,
+        doc_end,
+        causal=causal,
+        sliding_window=sliding_window,
+        cu_seqlens=cu_seqlens,
+        max_len=max_len,
+    )
+
+
+def flex_sliding_mask(
+    batch_size: int,
+    q_length: int,
+    kv_length: int,
+    q_offset: int = 0,
+    kv_offset: int = 0,
+    mask_function=causal_mask_function,
+    attention_mask: torch.Tensor | None = None,
+    local_size: int | None = None,
+    allow_is_causal_skip: bool = True,
+    allow_is_bidirectional_skip: bool = False,
+    use_vmap: bool = False,
+    device: torch.device | str = "cpu",
+    **kwargs,
+) -> torch.Tensor | PackedDocumentMask | None:
+    """``ALL_MASK_ATTENTION_FUNCTIONS`` entry for ``sdpa_flex_sliding``: builds an ``O(B * S)``
+    :class:`PackedDocumentMask` for pure packed causal and unpadded sliding-causal calls instead of materializing a
+    ``[B, 1, S, S]`` dense boolean mask; delegates every other case to ``sdpa_mask``."""
+    config = kwargs.get("config")
+    can_compact = (
+        attention_mask is None
+        and not allow_is_bidirectional_skip
+        and not use_vmap
+        and q_length > 0
+        and q_length == kv_length
+        and not isinstance(q_offset, torch.Tensor)
+        and not isinstance(kv_offset, torch.Tensor)
+        and q_offset == 0
+        and kv_offset == 0
+        and not getattr(config, "num_kv_shared_layers", 0)
+    )
+    if can_compact:
+        doc_ids = _extract_packed_causal_document_ids(mask_function, local_size)
+        if doc_ids is not None:
+            doc_start, doc_end = build_packed_document_bounds_from_ids(doc_ids.to(device=device))
+            return PackedDocumentMask(doc_start, doc_end, causal=True, sliding_window=local_size)
+        if (
+            local_size is not None
+            and local_size > 0
+            and q_length > local_size
+            and _is_pure_sliding_window_causal_mask_fn(mask_function, local_size)
+        ):
+            doc_start, doc_end = build_packed_document_bounds(
+                None, batch_size=batch_size, seq_len=q_length, device=torch.device(device)
+            )
+            return PackedDocumentMask(doc_start, doc_end, causal=True, sliding_window=local_size)
+    return sdpa_mask(
+        batch_size=batch_size,
+        q_length=q_length,
+        kv_length=kv_length,
+        q_offset=q_offset,
+        kv_offset=kv_offset,
+        mask_function=mask_function,
+        attention_mask=attention_mask,
+        local_size=local_size,
+        allow_is_causal_skip=allow_is_causal_skip,
+        allow_is_bidirectional_skip=allow_is_bidirectional_skip,
+        use_vmap=use_vmap,
+        device=device,
+        **kwargs,
+    )
+
+
+def row_block_masks(attention_mask: torch.Tensor | PackedDocumentMask) -> list[BlockMask] | None:
     """``None`` when a row allows some query a non-contiguous set of keys, left to SDPA. Built once per mask."""
+    if isinstance(attention_mask, PackedDocumentMask):
+        return attention_mask.block_masks()
     masks = getattr(attention_mask, _BLOCK_MASKS_ATTR, None)
     if masks is not None:
         return masks or None
@@ -143,14 +508,18 @@ def row_block_masks(attention_mask: torch.Tensor) -> list[BlockMask] | None:
     return masks or None
 
 
-def causal_documents(attention_mask: torch.Tensor) -> tuple[torch.Tensor, int] | None:
-    """``(cu_seqlens, max_len)`` when each query attends exactly its own document, from the document's first token up
-    to itself; ``None`` for any other mask, which SDPA then serves. Built once per mask tensor."""
+def mask_documents(attention_mask: torch.Tensor | PackedDocumentMask) -> MaskDocuments | None:
+    """The documents of a :class:`PackedDocumentMask` or ``[B, 1, S, S]`` boolean mask when every query attends
+    exactly its own document, either from the document's first token up to itself or all of it, the same way on every
+    row; ``None`` for any other mask, which SDPA then serves. Built once per mask."""
+    if isinstance(attention_mask, PackedDocumentMask):
+        return attention_mask.documents()
     if hasattr(attention_mask, _DOCUMENTS_ATTR):
         return getattr(attention_mask, _DOCUMENTS_ATTR)
     batch, _, seq, _ = attention_mask.shape
     positions = torch.arange(seq, dtype=torch.int32, device=attention_mask.device)
     causal = torch.ones((), dtype=torch.bool, device=attention_mask.device)
+    whole = torch.ones((), dtype=torch.bool, device=attention_mask.device)
     starts, documents = [], None
     for row in attention_mask:
         intervals = key_intervals(row[0])
@@ -158,15 +527,41 @@ def causal_documents(attention_mask: torch.Tensor) -> tuple[torch.Tensor, int] |
             break
         first, last = intervals
         begins = first == positions
-        document_start = torch.where(begins, positions, 0).cummax(dim=0).values
-        causal &= ((last == positions) & (first == document_start)).all()
-        starts.append(positions[begins] + len(starts) * seq)
+        row_starts = positions[begins]
+        if row_starts.numel() == 0:
+            break
+        document = begins.cumsum(dim=0, dtype=torch.int32) - 1
+        own_start = first == row_starts[document.clamp(min=0)]
+        row_ends = torch.cat([row_starts[1:], positions.new_tensor([seq])]) - 1
+        causal &= begins[0] & (own_start & (last == positions)).all()
+        whole &= begins[0] & (own_start & (last == row_ends[document.clamp(min=0)])).all()
+        starts.append(row_starts + len(starts) * seq)
     else:
-        if causal.item():
+        is_causal, is_whole = bool(causal.item()), bool(whole.item())  # one host sync per mask
+        if is_causal or is_whole:
             cu_seqlens = torch.cat([*starts, positions.new_tensor([batch * seq])])
-            documents = cu_seqlens, int(cu_seqlens.diff().max())
+            # A row of one-token documents is both; the causal kernel serves it as exactly.
+            documents = MaskDocuments(cu_seqlens, int(cu_seqlens.diff().max()), causal=is_causal)
     setattr(attention_mask, _DOCUMENTS_ATTR, documents)
     return documents
+
+
+def _cached_document_buckets(
+    attention_mask: torch.Tensor | PackedDocumentMask,
+    documents: MaskDocuments,
+    batch_size: int,
+    seq_len: int,
+) -> tuple[DocumentBucket, ...]:
+    if isinstance(attention_mask, PackedDocumentMask):
+        buckets = attention_mask.document_buckets()
+        assert buckets is not None
+        return buckets
+    cached = getattr(attention_mask, _BUCKETS_ATTR, None)
+    if cached is not None:
+        return cached
+    buckets = plan_document_buckets(documents.cu_seqlens, batch_size=batch_size, seq_len=seq_len)
+    setattr(attention_mask, _BUCKETS_ATTR, buckets)
+    return buckets
 
 
 def _padded_rows(tensor: torch.Tensor) -> list[torch.Tensor]:
@@ -259,92 +654,44 @@ def _matmul_global_attention(
     scores = scores.view(batch, kv_heads, group, q_len, kv_len)
     if causal:
         allowed = torch.ones(q_len, kv_len, dtype=torch.bool, device=query.device).tril()
-    elif attention_mask is not None:
-        allowed = (
-            attention_mask[:, :, None]
-            if attention_mask.shape[1] == 1
-            else attention_mask.view(batch, kv_heads, group, q_len, kv_len)
-        )
-    else:
-        allowed = None
-    if allowed is not None:
         scores = scores.masked_fill(~allowed, torch.finfo(scores.dtype).min)
+    elif attention_mask is not None:
+        mask = attention_mask[:, :, :, :kv_len]
+        mask = (
+            mask[:, :, None]
+            if mask.shape[1] == 1
+            else mask.view(mask.shape[0], kv_heads, group, mask.shape[2], mask.shape[3])
+        )
+        if mask.dtype == torch.bool:
+            scores = scores.masked_fill(~mask, torch.finfo(scores.dtype).min)
+        else:
+            scores = scores + mask.to(scores.dtype)
     # Rebound, so the fp32 logits are freed before the 16-bit copy of the weights is made.
     scores = torch.softmax(scores, dim=-1)
     out = torch.matmul(scores.to(query.dtype).view(batch, kv_heads, group * q_len, kv_len), value)
     return out.view(batch, heads, q_len, dim).transpose(1, 2).contiguous()
 
 
-class _VarlenCausalAttention(torch.autograd.Function):
-    """The kernel SDPA runs these heads on, causal within each ``cu_seqlens`` document, over their own tiles."""
-
-    @staticmethod
-    def forward(ctx, query, key, value, cu_seqlens: torch.Tensor, max_len: int, scale: float) -> torch.Tensor:
-        records_grad = any(ctx.needs_input_grad[:3])
-        out, logsumexp, seed, offset, *_ = torch.ops.aten._efficient_attention_forward(
-            query,
-            key,
-            value,
-            None,
-            cu_seqlens,
-            cu_seqlens,
-            max_len,
-            max_len,
-            0.0,
-            _CAUSAL_FROM_TOP_LEFT,
-            compute_log_sumexp=records_grad,
-            scale=scale,
-        )
-        if records_grad:
-            ctx.save_for_backward(query, key, value, out, logsumexp, cu_seqlens, seed, offset)
-            ctx.max_len, ctx.scale = max_len, scale
-        return out
-
-    @staticmethod
-    def backward(ctx, grad: torch.Tensor):
-        query, key, value, out, logsumexp, cu_seqlens, seed, offset = ctx.saved_tensors
-        grad_query, grad_key, grad_value, _ = torch.ops.aten._efficient_attention_backward(
-            grad.contiguous(),
-            query,
-            key,
-            value,
-            None,
-            out,
-            cu_seqlens,
-            cu_seqlens,
-            ctx.max_len,
-            ctx.max_len,
-            logsumexp,
-            0.0,
-            seed,
-            offset,
-            _CAUSAL_FROM_TOP_LEFT,
-            False,
-            scale=ctx.scale,
-        )
-        return grad_query, grad_key, grad_value, None, None, None
-
-
-def _varlen_causal_attention(
+def _varlen_attention(
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
-    documents: tuple[torch.Tensor, int],
+    documents: MaskDocuments,
     scaling: float,
+    *,
+    buckets: tuple[DocumentBucket, ...] | None = None,
 ) -> torch.Tensor:
-    """The KV heads repeat per query group as SDPA repeats them. Returns ``[B, S, H, D]``."""
-    batch, heads, seq, dim = query.shape
-    query, key, value = to_autocast_dtype(query, key, value)
-
-    def tokens(tensor: torch.Tensor) -> torch.Tensor:
-        tokens_first, group = tensor.transpose(1, 2), heads // tensor.shape[1]
-        if group > 1:
-            tokens_first = tokens_first.repeat_interleave(group, dim=2)
-        return tokens_first.reshape(1, batch * seq, heads, dim)
-
-    with torch.autocast(query.device.type, enabled=False):
-        out = _VarlenCausalAttention.apply(tokens(query), tokens(key), tokens(value), *documents, scaling)
-    return out.view(batch, seq, heads, dim)
+    """Per-document wide-head attention on bucketed Q-tiled Tensor-Core GEMMs (no SM80 CUTLASS fallback). Returns
+    ``[B, S, H, D]``."""
+    return wide_head_varlen_attention(
+        query,
+        key,
+        value,
+        documents.cu_seqlens,
+        scaling,
+        causal=documents.causal,
+        buckets=buckets,
+    )
 
 
 def _flex_widths(head_dim: int, v_head_dim: int) -> bool:
@@ -355,8 +702,8 @@ def _flex_runs(call: AttentionCall) -> bool:
     return _flex_widths(call.head_dim, call.v_head_dim) and call.softcap is None
 
 
-def _flex_call(module: torch.nn.Module) -> AttentionCall | None:
-    call = attention_call(module)
+def _flex_call(module: torch.nn.Module, *, include_non_causal: bool = False) -> AttentionCall | None:
+    call = attention_call(module, include_non_causal=include_non_causal)
     return call if call is not None and _flex_runs(call) else None
 
 
@@ -365,7 +712,7 @@ def _flex_serves(
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
-    attention_mask: torch.Tensor | None,
+    attention_mask: torch.Tensor | PackedDocumentMask | None,
     window: int | None,
     scaling: float | None,
 ) -> bool:
@@ -379,7 +726,7 @@ def _flex_serves(
         and query.shape[-2] > max(window or 0, _TILE)
     ):
         return False
-    call = _flex_call(module)
+    call = _flex_call(module, include_non_causal=isinstance(attention_mask, PackedDocumentMask))
     expected = None if call is None else (call.heads, call.kv_heads, call.head_dim, call.v_head_dim, call.scaling)
     made = (query.shape[1], key.shape[1], query.shape[-1], value.shape[-1], scaling)
     if made == expected:
@@ -398,13 +745,147 @@ def _flex_serves(
     return False
 
 
-def _varlen_serves(query: torch.Tensor, key: torch.Tensor, attention_mask: torch.Tensor | None) -> bool:
+def _varlen_serves(
+    query: torch.Tensor, key: torch.Tensor, attention_mask: torch.Tensor | PackedDocumentMask | None
+) -> bool:
     return (
         attention_mask is not None
         and query.shape[-2] == key.shape[-2]
         and attention_mask.shape == (query.shape[0], 1, query.shape[-2], key.shape[-2])
         and query.shape[-1] > FLASH_MAX_HEAD_DIM
+        and query.shape[1] % key.shape[1] == 0
     )
+
+
+def _matmul_serves(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attention_mask: torch.Tensor | PackedDocumentMask | None,
+    sliding_window: int | None,
+    module_is_causal: bool,
+) -> bool:
+    """Whether a global call enters matmul attention: wide heads (> FLASH_MAX_HEAD_DIM) both causal and non-causal, or
+    causal narrow heads when flash SDPA is disabled, with a boolean or additive float 4-D mask within budget."""
+    if isinstance(attention_mask, PackedDocumentMask):
+        return False
+    if not (
+        sliding_window is None
+        and query.shape[-1] == value.shape[-1]
+        and (
+            query.shape[-1] > FLASH_MAX_HEAD_DIM or (module_is_causal and not torch.backends.cuda.flash_sdp_enabled())
+        )
+        and query.shape[:-1].numel() * key.shape[-2] * _SAVED_BYTES_PER_SCORE <= MATMUL_GLOBAL_BUDGET_BYTES
+    ):
+        return False
+    if attention_mask is None:
+        return True
+    return (
+        attention_mask.ndim == 4
+        and (attention_mask.dtype == torch.bool or attention_mask.is_floating_point())
+        and attention_mask.shape[0] in (1, query.shape[0])
+        and attention_mask.shape[1] in (1, query.shape[1])
+        and attention_mask.shape[2] in (1, query.shape[-2])
+        and (attention_mask.shape[3] == 1 or attention_mask.shape[3] >= key.shape[-2])
+    )
+
+
+def _effective_dtype(tensor: torch.Tensor) -> torch.dtype:
+    device_type = tensor.device.type
+    if torch.is_autocast_enabled(device_type) and tensor.dtype != torch.float64:
+        return torch.get_autocast_dtype(device_type)
+    return tensor.dtype
+
+
+def _to_varlen_qkv(tensor: torch.Tensor) -> torch.Tensor:
+    """View ``[B, H, S, D]`` as ``[B * S, H, D]`` with last-dim stride 1 (zero-copy when ``B == 1``)."""
+    transposed = tensor.transpose(1, 2)
+    if transposed.shape[0] == 1:
+        squeezed = transposed.squeeze(0)
+        return squeezed if squeezed.stride(-1) == 1 else squeezed.contiguous()
+    return transposed.reshape(-1, transposed.shape[2], transposed.shape[3]).contiguous()
+
+
+def _fa2_sliding_serves(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    attention_mask: torch.Tensor | PackedDocumentMask | None,
+    sliding_window: int | None,
+    is_causal: bool,
+) -> bool:
+    """Whether a packed sliding-window call (causal or bidirectional) runs FA2 ``flash_attn_varlen_func`` directly on
+    strided Q/K/V."""
+    if not (
+        isinstance(attention_mask, PackedDocumentMask)
+        and attention_mask.causal == is_causal
+        and attention_mask.sliding_window is not None
+        and attention_mask.sliding_window > 0
+        and (sliding_window is None or sliding_window == attention_mask.sliding_window)
+        and query.shape[-2] > 0
+        and query.shape[-2] == key.shape[-2] == value.shape[-2]
+        and attention_mask.shape == (query.shape[0], 1, query.shape[-2], key.shape[-2])
+        and query.shape[-1] == key.shape[-1] == value.shape[-1]
+        and query.shape[-1] <= FLASH_MAX_HEAD_DIM
+        and query.shape[-1] % 8 == 0
+        and query.shape[1] % key.shape[1] == 0
+        and key.shape[1] == value.shape[1]
+    ):
+        return False
+    if torch.cuda.is_available() and not supports_flash_attention():
+        return False
+    q_dtype = _effective_dtype(query)
+    if (
+        q_dtype not in (torch.bfloat16, torch.float16)
+        or _effective_dtype(key) != q_dtype
+        or _effective_dtype(value) != q_dtype
+    ):
+        return False
+    return _fa2_varlen_func() is not None
+
+
+def _fa2_sliding_attention(
+    query: torch.Tensor,
+    key: torch.Tensor,
+    value: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    max_len: int,
+    window: int,
+    scaling: float,
+    *,
+    causal: bool = True,
+) -> torch.Tensor:
+    """Packed sliding-window attention (causal or bidirectional) via FA2 ``flash_attn_varlen_func`` with zero-copy
+    strided Q/K/V when ``B == 1``. Returns ``[B, S, H, D]``."""
+    batch, heads, seq_len, head_dim = query.shape
+    query, key, value = to_autocast_dtype(query, key, value)
+    q_var = _to_varlen_qkv(query)
+    k_var = _to_varlen_qkv(key)
+    v_var = _to_varlen_qkv(value)
+    cu = (
+        cu_seqlens
+        if (cu_seqlens.device == query.device and cu_seqlens.dtype == torch.int32 and cu_seqlens.is_contiguous())
+        else cu_seqlens.to(device=query.device, dtype=torch.int32).contiguous()
+    )
+    deterministic = flash_attention_deterministic() or torch.are_deterministic_algorithms_enabled()
+    fa2_varlen = _fa2_varlen_func()
+    assert fa2_varlen is not None
+    window_size = (window - 1, 0) if causal else (window - 1, window - 1)
+    out = fa2_varlen(
+        q_var,
+        k_var,
+        v_var,
+        cu,
+        cu,
+        max_len,
+        max_len,
+        dropout_p=0.0,
+        softmax_scale=scaling,
+        causal=causal,
+        window_size=window_size,
+        deterministic=deterministic,
+    )
+    return out.reshape(batch, seq_len, heads, head_dim)
 
 
 def flex_sliding_attention(
@@ -412,59 +893,117 @@ def flex_sliding_attention(
     query: torch.Tensor,
     key: torch.Tensor,
     value: torch.Tensor,
-    attention_mask: torch.Tensor | None,
+    attention_mask: torch.Tensor | PackedDocumentMask | None,
     dropout: float = 0.0,
     scaling: float | None = None,
     sliding_window: int | None = None,
     is_causal: bool | None = None,
     **kwargs,
 ) -> tuple[torch.Tensor, None]:
-    """Mem-efficient-only causal global calls within the budget on matmul attention, masked causal calls on
-    FlexAttention, wide-head ones past the budget on mem-efficient attention per document, the rest on ``sdpa``."""
-    boolean_mask = attention_mask is None or attention_mask.dtype == torch.bool
-    eligible = (
+    """Wide-head packed/long global calls on bucketed Q-tiled Tensor-Core varlen attention, other mem-efficient-only
+    global calls within budget on matmul attention, masked causal calls on compiled FlexAttention, and the rest on
+    ``sdpa``."""
+    base_eligible = (
         query.is_cuda
         and not dropout
         and not kwargs.get("output_attentions", False)
-        and boolean_mask
-        and getattr(module, "is_causal", False)
         and all(kwargs.get(name) is None for name in _SDPA_ONLY_KWARGS)
     )
-    mem_efficient_only = (
-        eligible
+    module_is_causal = getattr(module, "is_causal", False)
+    scale = query.shape[-1] ** -0.5 if scaling is None else scaling
+
+    # Compact packed document masks on wide-head global layers go directly to bucketed Q-tiled Tensor-Core attention,
+    # avoiding both [T, T] mask materialization and O(T^2) score buffers.
+    if (
+        base_eligible
+        and isinstance(attention_mask, PackedDocumentMask)
         and sliding_window is None
         and query.shape[-1] == value.shape[-1]
-        # SDPA would run this head on its mem-efficient kernel alone.
-        and (query.shape[-1] > FLASH_MAX_HEAD_DIM or not torch.backends.cuda.flash_sdp_enabled())
-    )
-    scale = query.shape[-1] ** -0.5 if scaling is None else scaling
-    if (
-        mem_efficient_only
-        and query.shape[:-1].numel() * key.shape[-2] * _SAVED_BYTES_PER_SCORE <= MATMUL_GLOBAL_BUDGET_BYTES
+        and _varlen_serves(query, key, attention_mask)
     ):
-        causal = module.is_causal if is_causal is None else is_causal
+        attention_mask.attach_varlen(kwargs.get("cu_seq_lens_q"), kwargs.get("max_length_q"))
+        documents = mask_documents(attention_mask)
+        if documents is not None:
+            buckets = _cached_document_buckets(attention_mask, documents, query.shape[0], query.shape[-2])
+            return _varlen_attention(query, key, value, documents, scale, buckets=buckets), None
+
+    # Packed sliding-window calls (causal or bidirectional) on half-precision CUDA run FA2 varlen directly on
+    # zero-copy strided Q/K/V (FA4's SM100 backward rejects local windows at head_dim=256), skipping FlexAttention
+    # tile padding and SliceBackward.
+    effective_causal = module_is_causal if is_causal is None else is_causal
+    if base_eligible and _fa2_sliding_serves(query, key, value, attention_mask, sliding_window, effective_causal):
+        assert isinstance(attention_mask, PackedDocumentMask)
+        assert attention_mask.sliding_window is not None
+        attention_mask.attach_varlen(kwargs.get("cu_seq_lens_q"), kwargs.get("max_length_q"))
+        cu_seqlens, max_len = attention_mask.varlen_seqlens()
+        return _fa2_sliding_attention(
+            query,
+            key,
+            value,
+            cu_seqlens,
+            max_len,
+            attention_mask.sliding_window,
+            scale,
+            causal=attention_mask.causal,
+        ), None
+
+    if base_eligible and _matmul_serves(query, key, value, attention_mask, sliding_window, module_is_causal):
+        causal = module_is_causal if is_causal is None else is_causal
         return _matmul_global_attention(query, key, value, attention_mask, scale, causal), None
-    if eligible and _flex_serves(module, query, key, value, attention_mask, sliding_window, scaling):
+
+    flex_mask_eligible = (
+        base_eligible
+        and (module_is_causal or isinstance(attention_mask, PackedDocumentMask))
+        and (
+            attention_mask is None
+            or isinstance(attention_mask, PackedDocumentMask)
+            or attention_mask.dtype == torch.bool
+        )
+    )
+    if flex_mask_eligible and _flex_serves(module, query, key, value, attention_mask, sliding_window, scaling):
         block_masks = row_block_masks(attention_mask)
         if block_masks is not None:
             return _block_sparse_attention(query, key, value, block_masks, scaling), None
-    if mem_efficient_only and _varlen_serves(query, key, attention_mask):
-        documents = causal_documents(attention_mask)
-        if documents is not None:
-            return _varlen_causal_attention(query, key, value, documents, scale), None
+
+    if (
+        base_eligible
+        and sliding_window is None
+        and query.shape[-1] == value.shape[-1]
+        and query.shape[-1] > FLASH_MAX_HEAD_DIM
+        and query.shape[-2] == key.shape[-2]
+        and query.shape[1] % key.shape[1] == 0
+    ):
+        if attention_mask is None and query.shape[-2] > 0:
+            causal = module_is_causal if is_causal is None else is_causal
+            batch, seq_len = query.shape[0], query.shape[-2]
+            cu_seqlens = torch.arange(0, (batch + 1) * seq_len, seq_len, dtype=torch.int32, device=query.device)
+            documents = MaskDocuments(cu_seqlens, seq_len, causal=causal)
+            return _varlen_attention(query, key, value, documents, scale), None
+        if (
+            attention_mask is not None
+            and attention_mask.dtype == torch.bool
+            and _varlen_serves(query, key, attention_mask)
+        ):
+            # The mask decides causality, as it does under SDPA.
+            documents = mask_documents(attention_mask)
+            if documents is not None:
+                buckets = _cached_document_buckets(attention_mask, documents, query.shape[0], query.shape[-2])
+                return _varlen_attention(query, key, value, documents, scale, buckets=buckets), None
+
+    dense_mask = attention_mask.to_dense() if isinstance(attention_mask, PackedDocumentMask) else attention_mask
     return ALL_ATTENTION_FUNCTIONS["sdpa"](
-        module, query, key, value, attention_mask, dropout=dropout, scaling=scaling, is_causal=is_causal, **kwargs
+        module, query, key, value, dense_mask, dropout=dropout, scaling=scaling, is_causal=is_causal, **kwargs
     )
 
 
 def register_flex_sliding_attention() -> str:
     if SDPA_FLEX_SLIDING not in ALL_ATTENTION_FUNCTIONS:
         ALL_ATTENTION_FUNCTIONS.register(SDPA_FLEX_SLIDING, flex_sliding_attention)
-        ALL_MASK_ATTENTION_FUNCTIONS.register(SDPA_FLEX_SLIDING, sdpa_mask)
+        ALL_MASK_ATTENTION_FUNCTIONS.register(SDPA_FLEX_SLIDING, flex_sliding_mask)
         logger.info(
             f"Registered attention '{SDPA_FLEX_SLIDING}': masked causal layers (sliding windows, packed "
-            "documents) on compiled block-sparse FlexAttention, mem-efficient-only global layers on matmul "
-            "attention or, on packed rows past its budget, per-document mem-efficient attention, the rest on SDPA."
+            "documents) on compiled block-sparse FlexAttention with O(T) masks, wide-head global layers on matmul "
+            "or bucketed Q-tiled Tensor-Core varlen attention, the rest on SDPA."
         )
     return SDPA_FLEX_SLIDING
 
@@ -498,22 +1037,30 @@ def resolve_flex_sliding_attn_implementation(model_config, attn_implementation: 
 
 def flex_attention_calls(model: torch.nn.Module) -> set[AttentionCall]:
     """The call arguments the compiled kernel's guards key on."""
-    return {call for call in attention_calls(model) if _flex_runs(call)}
+    calls = {call for call in attention_calls(model) if _flex_runs(call)}
+    decoder = backbone_with_layers(model)
+    if decoder is not None:
+        calls |= {call for call in attention_calls(decoder, include_non_causal=True) if _flex_runs(call)}
+    return calls
 
 
 def warm_flex_sliding_kernels(
     model: torch.nn.Module, *, dtype: torch.dtype, device: torch.device | None = None
 ) -> None:
-    """Compile the training and forward-only graphs of each masked call, so no rank compiles one mid-run, and record
-    the deterministic mode they compiled under. Rank-local; the caller fences it."""
+    """Compile the training and forward-only graphs of each masked call plus the wide-head Q-tiled Triton kernels, so
+    no rank compiles one mid-run, and record the deterministic mode they compiled under. Rank-local; the caller fences
+    it."""
     global _warmed_deterministic
     if effective_attn_implementation(model.config) != SDPA_FLEX_SLIDING:
         return
     calls = flex_attention_calls(model)
-    if not calls:  # no graph for a later mode to miss
+    has_wide = has_head_dim_beyond_flash(model.config)
+    if not calls and not has_wide:  # no graph or kernel for a later mode to miss
         return
     if device is None:
         device = torch.device(f"cuda:{torch.cuda.current_device()}")
+    if has_wide:
+        warm_wide_head_tiled_kernels(dtype=dtype, device=device)
     for call in sorted(calls, key=str):
         span = max(call.window or 0, _TILE)
         seq = 2 * span + 3  # past the window and a tile, off the tile edge (the padded path)
@@ -532,10 +1079,12 @@ def warm_flex_sliding_kernels(
             out = _block_sparse_attention(q, k, v, block_masks, call.scaling)
             if records_grad:
                 out.sum().backward()
-    _warmed_deterministic = torch.are_deterministic_algorithms_enabled()
-    logger.info(
-        f"Compiled the {SDPA_FLEX_SLIDING} FlexAttention kernels of {len(calls)} call(s) (training and forward-only)"
-    )
+    if calls:
+        _warmed_deterministic = torch.are_deterministic_algorithms_enabled()
+        logger.info(
+            f"Compiled the {SDPA_FLEX_SLIDING} FlexAttention kernels of {len(calls)} call(s) "
+            "(training and forward-only)"
+        )
 
 
 def reject_full_determinism_after_warmup(full_determinism: bool) -> None:

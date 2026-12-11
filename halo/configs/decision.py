@@ -20,6 +20,7 @@ from halo.models.attention.bidirectional import BIDIRECTIONAL_ATTENTION_MODES, B
 DecisionReadoutMode = Literal["auto", "lm_head", "linear_readout"]
 DecisionLossType = Literal["cross_entropy", "soft_cross_entropy", "kl", "focal", "label_smoothing_ce", "hybrid_ce"]
 DECISION_LOSS_TYPES: tuple[str, ...] = get_args(DecisionLossType)
+MAX_CALIBRATION_TEMP = 10.0
 
 
 @dataclass
@@ -209,6 +210,14 @@ class DecisionConfig(DatasetNumProcArguments, ModelInitKwargsArguments, Validate
             "lands on batch 0."
         },
     )
+    balance_rank_loads: bool = field(
+        default=False,
+        metadata={
+            "help": "Partition each global step's shuffled training samples across data-parallel ranks into equal-size "
+            "microbatches balanced by sequence length and quadratic attention cost, eliminating cross-rank straggler "
+            "stalls under padding_free."
+        },
+    )
 
     def _validate_fields(self) -> None:
         super()._validate_fields()
@@ -222,6 +231,7 @@ class DecisionConfig(DatasetNumProcArguments, ModelInitKwargsArguments, Validate
             fit_calibration_temperature=self.fit_calibration_temperature,
             per_type_calibration_temperature=self.per_type_calibration_temperature,
             sort_eval_by_length=self.sort_eval_by_length,
+            balance_rank_loads=self.balance_rank_loads,
         )
         require_finite(
             owner,
@@ -232,11 +242,17 @@ class DecisionConfig(DatasetNumProcArguments, ModelInitKwargsArguments, Validate
         )
         require_finite(owner, ge=0, lt=1, label_smoothing=self.label_smoothing)
         require_finite(owner, gt=0, temperature=self.temperature)
-        require_finite(owner, gt=0, le=10.0, min_calibration_temperature=self.min_calibration_temperature)
+        require_finite(
+            owner, gt=0, le=MAX_CALIBRATION_TEMP, min_calibration_temperature=self.min_calibration_temperature
+        )
         require_finite(owner, gt=0, **present(readout_lr=self.readout_lr))
         if self.loss_type not in DECISION_LOSS_TYPES:
+            raise ValueError(f"{owner}: loss_type must be one of {list(DECISION_LOSS_TYPES)}, got {self.loss_type!r}.")
+        if self.balance_rank_loads and self.train_sampling_strategy != "random":
             raise ValueError(
-                f"{owner}: loss_type must be one of {list(DECISION_LOSS_TYPES)}, got {self.loss_type!r}."
+                f"{owner}: balance_rank_loads=True conflicts with "
+                f"train_sampling_strategy={self.train_sampling_strategy!r}. Use train_sampling_strategy='random' "
+                "(the default) when balancing loads across data-parallel ranks."
             )
         self._reject_unread_loss_knobs()
 

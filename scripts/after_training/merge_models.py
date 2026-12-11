@@ -93,6 +93,12 @@ def main() -> int:
         help="Accept a merged checkpoint whose --tokenizer_source ships no tokenizer files (refused by default: "
         "from_pretrained-based consumers cannot load it).",
     )
+    parser.add_argument(
+        "--preserve_readout_norm",
+        action="store_true",
+        help="DecisionModel merges: restore each merged readout.safetensors row's L2 norm to the first model's row "
+        "norm (eliminating linear-interpolation chord shrinkage on option readout rows).",
+    )
     add_trust_remote_code_arg(parser)
     parser.add_argument("--quiet", action="store_true", help="Log only warnings and the final line.")
     args = parser.parse_args()
@@ -108,6 +114,7 @@ def main() -> int:
         max_shard_size=args.max_shard_size,
         allow_missing_tokenizer=args.allow_missing_tokenizer,
         trust_remote_code=args.trust_remote_code,
+        preserve_readout_norm=args.preserve_readout_norm,
         verbose=not args.quiet,
     )
     return 0

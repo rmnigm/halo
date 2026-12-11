@@ -25,6 +25,7 @@ DECISION_BATCH_KEYS = frozenset(
         "active_option_ids",
         "unique_option_ids",
         "option_inverse",
+        "valid_logit_indices",
     }
 )
 
@@ -220,6 +221,7 @@ class DecisionDataCollator:
         flat_slots_list: list[int] = []
         active_slot_idx_list: list[int] = []
         active_opt_id_list: list[int] = []
+        valid_logit_idx_list: list[int] = []
         max_flat_options = 1
 
         for i, feature in enumerate(features):
@@ -268,6 +270,8 @@ class DecisionDataCollator:
                 if k_len > 0:
                     active_slot_idx_list.extend([slot_idx] * k_len)
                     active_opt_id_list.extend(int(opt_id) for opt_id in opts)
+                    base_logit_idx = (i * q_max + q) * k_max
+                    valid_logit_idx_list.extend(range(base_logit_idx, base_logit_idx + k_len))
                     option_ids[i, q, :k_len] = torch.as_tensor(opts, dtype=torch.long)
                     option_mask[i, q, :k_len] = True
 
@@ -296,5 +300,6 @@ class DecisionDataCollator:
         batch["active_option_ids"] = active_option_ids
         batch["unique_option_ids"] = unique_option_ids
         batch["option_inverse"] = option_inverse
+        batch["valid_logit_indices"] = torch.tensor(valid_logit_idx_list, dtype=torch.long)
         if soft_labels is not None:
             batch["soft_labels"] = soft_labels

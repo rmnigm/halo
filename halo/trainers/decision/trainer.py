@@ -4,14 +4,14 @@ import dataclasses
 import logging
 import math
 import os
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from typing import Any
 
 import torch
 import torch.nn as nn
 from datasets import Dataset
 from safetensors.torch import load_file
-from torch.utils.data import DataLoader, IterableDataset, Subset
+from torch.utils.data import DataLoader, Subset
 from transformers import DataCollator, PreTrainedModel, PreTrainedTokenizerBase, Trainer
 from transformers.trainer_callback import TrainerCallback
 from transformers.trainer_utils import EvalPrediction
@@ -29,6 +29,8 @@ from halo.checkpoint.weights_source import config_schema_source, weights_read_at
 from halo.configs.decision import DecisionConfig
 from halo.data.collators.collator_rules import reject_multi_document_rows
 from halo.data.collators.decision import DecisionDataCollator
+from halo.data.decision_protocol import QUESTION_TYPE_IDS
+from halo.data.rank_balanced_sampler import RankBalancedSampler, extract_sequence_lengths
 from halo.distributed.fsdp import reshard_fsdp2_modules
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.model_loading.dtype import resolve_training_dtype
@@ -61,6 +63,7 @@ from halo.trainers.decision.metrics import (
 from halo.trainers.decision.rules import reject_unsupported_decision_args
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from halo.trainers.hidden_state_forward import HiddenStateForwardMixin
+from halo.trainers.loop.dataloaders import resolve_data_seed
 
 logger = logging.getLogger(__name__)
 
@@ -75,41 +78,26 @@ def _ranks_checkpoints_on_metric(args: Any, metric_name: str) -> bool:
     return (getattr(args, "metric_for_best_model", None) or "").removeprefix("eval_") == metric_name
 
 
-def _extract_sequence_lengths(dataset: Any) -> list[int] | None:
-    """Return per-row ``input_ids`` lengths for map-style datasets, or ``None`` if unavailable."""
-    if isinstance(dataset, (IterableDataset, Mapping)):
-        return None
-    if isinstance(dataset, Dataset):
-        if "input_ids" not in dataset.column_names:
-            return None
-        return [len(ids) for ids in dataset["input_ids"]]
-    try:
-        size = len(dataset)
-    except TypeError:
-        return None
-    if size == 0:
-        return []
-    first = dataset[0]
-    if not isinstance(first, Mapping) or "input_ids" not in first:
-        return None
-    return [len(dataset[idx]["input_ids"]) for idx in range(size)]
-
-
 def _split_optimizer_readout_lr(optimizer: torch.optim.Optimizer, readout_ids: set[int], readout_lr: float) -> None:
     """Split each optimizer param group containing readout params into backbone and readout groups, preserving every
-    existing group hyperparameter (weight decay, tensor-type grouping, optimizer flags)."""
+    existing group hyperparameter and parallel per-parameter metadata (such as ``param_names``)."""
     new_groups: list[dict[str, Any]] = []
     for group in optimizer.param_groups:
-        backbone_params = [p for p in group["params"] if id(p) not in readout_ids]
-        readout_params = [p for p in group["params"] if id(p) in readout_ids]
-        if backbone_params and readout_params:
-            backbone_group = {**group, "params": backbone_params}
-            readout_group = {**group, "params": readout_params, "lr": readout_lr}
+        params = group["params"]
+        backbone_idx = [i for i, p in enumerate(params) if id(p) not in readout_ids]
+        readout_idx = [i for i, p in enumerate(params) if id(p) in readout_ids]
+        if backbone_idx and readout_idx:
+            names = group.get("param_names")
+            backbone_group = {**group, "params": [params[i] for i in backbone_idx]}
+            readout_group = {**group, "params": [params[i] for i in readout_idx], "lr": readout_lr}
+            if isinstance(names, list) and len(names) == len(params):
+                backbone_group["param_names"] = [names[i] for i in backbone_idx]
+                readout_group["param_names"] = [names[i] for i in readout_idx]
             if "initial_lr" in readout_group:
                 readout_group["initial_lr"] = readout_lr
             new_groups.append(backbone_group)
             new_groups.append(readout_group)
-        elif readout_params:
+        elif readout_idx:
             readout_group = {**group, "lr": readout_lr}
             if "initial_lr" in readout_group:
                 readout_group["initial_lr"] = readout_lr
@@ -117,6 +105,14 @@ def _split_optimizer_readout_lr(optimizer: torch.optim.Optimizer, readout_ids: s
         else:
             new_groups.append(group)
     optimizer.param_groups[:] = new_groups
+    readout_lrs = [
+        group.get("lr") for group in optimizer.param_groups if any(id(p) in readout_ids for p in group["params"])
+    ]
+    if readout_ids and (not readout_lrs or any(lr != readout_lr for lr in readout_lrs)):
+        raise ValueError(
+            f"readout_lr={readout_lr} could not be applied to optimizer {type(optimizer).__name__} "
+            "(composite/property-backed optimizers such as Muon do not support in-place param_groups splitting)."
+        )
 
 
 class DecisionTrainer(HiddenStateForwardMixin, DistributedTrainerMixin, Trainer):
@@ -218,6 +214,7 @@ class DecisionTrainer(HiddenStateForwardMixin, DistributedTrainerMixin, Trainer)
         self._fitted_temperatures: dict[str, float] | None = None
         self._calibration_step: int | None = None
         self._calibrating_primary_eval = True
+        self._cached_top_level_model: tuple[Any, ...] | None = None
 
         super().__init__(
             model=model,
@@ -238,6 +235,7 @@ class DecisionTrainer(HiddenStateForwardMixin, DistributedTrainerMixin, Trainer)
             self.model.add_model_tags(self._tag_names)
 
         self._configure_distributed_modes()
+        self._cached_top_level_model = None
 
     def train(self, *args: Any, **kwargs: Any):
         """COLLECTIVE. Ensure post-hoc calibration temperature reflects final weights before export."""
@@ -312,7 +310,7 @@ class DecisionTrainer(HiddenStateForwardMixin, DistributedTrainerMixin, Trainer)
         else:
             raw_dataset = eval_dataset if eval_dataset is not None else self.eval_dataset
 
-        lengths = _extract_sequence_lengths(raw_dataset)
+        lengths = extract_sequence_lengths(raw_dataset)
         if not lengths:
             return super().get_eval_dataloader(eval_dataset=eval_dataset)
 
@@ -323,6 +321,27 @@ class DecisionTrainer(HiddenStateForwardMixin, DistributedTrainerMixin, Trainer)
             else Subset(raw_dataset, sorted_indices)
         )
         return super().get_eval_dataloader(eval_dataset=sorted_dataset)
+
+    def _get_train_sampler(self, train_dataset=None):
+        """Use :class:`RankBalancedSampler` when ``balance_rank_loads=True`` to eliminate cross-rank load skew."""
+        if not getattr(self.args, "balance_rank_loads", False):
+            return super()._get_train_sampler(train_dataset)
+        dataset = self.train_dataset if train_dataset is None else train_dataset
+        if dataset is None:
+            return None
+        lengths = extract_sequence_lengths(dataset)
+        if lengths is None:
+            raise ValueError(
+                "balance_rank_loads=True requires a map-style training dataset with an 'input_ids' column so "
+                "sequence lengths can be balanced across data-parallel ranks."
+            )
+        dp_size, _ = self.dp_shard_geometry()
+        return RankBalancedSampler(
+            lengths,
+            batch_size=self._train_loader_batch_size(),
+            dp_size=dp_size,
+            seed=resolve_data_seed(self.args),
+        )
 
     def prediction_step(
         self,
@@ -372,7 +391,9 @@ class DecisionTrainer(HiddenStateForwardMixin, DistributedTrainerMixin, Trainer)
             compute_calibration_metrics=getattr(self.args, "compute_calibration_metrics", True),
         )
         if self._fit_calibration_temperature and self._calibrating_primary_eval and option_logits.size > 0:
-            min_temp = float(getattr(self.args, "min_calibration_temperature", DecisionConfig.min_calibration_temperature))
+            min_temp = float(
+                getattr(self.args, "min_calibration_temperature", DecisionConfig.min_calibration_temperature)
+            )
             if getattr(self.args, "per_type_calibration_temperature", True):
                 fitted_temps = fit_per_type_calibration_temperatures(
                     option_logits,
@@ -386,7 +407,7 @@ class DecisionTrainer(HiddenStateForwardMixin, DistributedTrainerMixin, Trainer)
                 self._fitted_temperature = fitted_temps["global"]
                 self._calibration_step = self.state.global_step
                 metrics["calibration_temperature"] = fitted_temps["global"]
-                for qtype_name in ("choice", "noul", "score"):
+                for qtype_name in QUESTION_TYPE_IDS:
                     metrics[f"calibration_temperature_{qtype_name}"] = fitted_temps[qtype_name]
                 if is_global_main_process():
                     summary = ", ".join(f"{name}={val:.4f}" for name, val in fitted_temps.items())
@@ -432,6 +453,25 @@ class DecisionTrainer(HiddenStateForwardMixin, DistributedTrainerMixin, Trainer)
             for param in top.readout.parameters():
                 if param.requires_grad and param.is_floating_point() and param.dtype != target_dtype:
                     param.data = param.data.to(target_dtype)
+
+    def _top_level_model(self) -> nn.Module:
+        """Cache framework-unwrapped ``self.model`` by wrapper identity so per-step hooks avoid recursive submodule
+        walks."""
+        model = self.model
+        inner = getattr(model, "module", None)
+        orig = getattr(model, "_orig_mod", None)
+        cached = getattr(self, "_cached_top_level_model", None)
+        if (
+            cached is not None
+            and cached[0] is model
+            and cached[1] is type(model)
+            and cached[2] is inner
+            and cached[3] is orig
+        ):
+            return cached[4]
+        unwrapped = super()._top_level_model()
+        self._cached_top_level_model = (model, type(model), inner, orig, unwrapped)
+        return unwrapped
 
     def _backbone_model(self) -> nn.Module:
         model = self._top_level_model()

@@ -1,0 +1,58 @@
+model_name_or_path: checkpoints/ft-gemma/stage5a_v1
+readout_mode: linear_readout
+init_readout_from_lm_head: false
+bidirectional_attention: true
+attention_mode: noncausal_full_attention
+moe_balancing: none
+attn_implementation: sdpa
+dataset: pinkmeme/gemma-4-26b-a4b-decision-data:stage5b_v1
+soft_targets_field: soft_labels
+shuffle_options: true
+shuffle_options_seed: 502
+freeze_layers_patterns:
+  - "*vision_tower*"
+  - "*embed_vision*"
+expert_parallel_size: 2
+fp32_experts: false
+fsdp_reshard_after_forward: false
+fsdp_defer_grad_sync: true
+bf16_optimizer: true
+use_peft: false
+padding_free: true
+balance_rank_loads: true
+max_length: 4096
+per_device_train_batch_size: 16
+per_device_eval_batch_size: 16
+gradient_accumulation_steps: 4
+gradient_checkpointing: false
+num_train_epochs: 1.0
+learning_rate: 1.2e-06
+readout_lr: 6.0e-06
+adam_beta2: 0.95
+weight_decay: 0.05
+max_grad_norm: 1.0
+lr_scheduler_type: cosine_with_min_lr
+lr_scheduler_kwargs:
+  min_lr_rate: 0.1
+warmup_steps: 0.08
+loss_type: hybrid_ce
+brier_weight: 0.75
+ordinal_emd_weight: 0.5
+label_smoothing: 0.02
+temperature: 1.0
+fit_calibration_temperature: true
+min_calibration_temperature: 1.0
+per_type_calibration_temperature: true
+output_dir: checkpoints/ft-gemma/stage5b_v1
+eval_strategy: "no"
+save_strategy: epoch
+save_total_limit: 1
+save_only_model: true
+load_best_model_at_end: false
+logging_steps: 10
+logging_first_step: true
+enable_efficiency_metrics: true
+dataloader_num_workers: 4
+report_to: none
+run_name: g4-stage5b-pure-sft-elite
+seed: 502

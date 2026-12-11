@@ -1,0 +1,201 @@
+{
+  "generated_at_utc": "2026-12-11T15:26:43.112701+00:00",
+  "elapsed_seconds": 374.6,
+  "teacher_model": "google/gemma-4-31B-it",
+  "pass_c_mode": "single_pass_31b_budget_guard",
+  "world_size": 2,
+  "distill_temperature": 1.25,
+  "option_codes_json": "/tmp/halo-scratch/stage5/stage5_option_codes.json",
+  "num_option_codes": 255,
+  "logit_parity": {
+    "selected_mode": "logits_to_keep",
+    "softcap": 30.0,
+    "diff_logits_to_keep_1": 0.0,
+    "diff_backbone_lm_head": 0.09655,
+    "parity_threshold": 0.01,
+    "passed": true
+  },
+  "pass_c2_dry_check": null,
+  "assembly": {
+    "assembly_elapsed_seconds": 67.7,
+    "gating": {
+      "lever1_highk": {
+        "bucket": "lever1",
+        "candidates": 43789,
+        "soft_passed": 34599,
+        "total_kept_incl_fallback": 34942,
+        "soft_pass_rate_pct": 79.01,
+        "mean_vocab_opt_mass": 0.9953,
+        "per_source_pass_rate_pct": {
+          "stage5_highk_arxiv": 63.71,
+          "stage5_highk_bitext174": 85.7,
+          "stage5_highk_dbpedia_l3": 94.39,
+          "stage5_highk_fewnerd66": 75.98,
+          "stage5_highk_fewrel64": 67.02,
+          "stage5_highk_hwu64": 84.89,
+          "stage5_highk_lexglue_eurlex": 32.93,
+          "stage5_highk_lexglue_ledgar": 69.26,
+          "stage5_highk_massive60": 84.82,
+          "stage5_highk_mtop113": 84.72
+        },
+        "highk_fallback_sources": {
+          "stage5_highk_lexglue_eurlex": {
+            "total": 2050,
+            "soft_passed": 675,
+            "pass_rate_pct": 32.93,
+            "top3_hard_fallback_added": 343,
+            "quota": 2050
+          }
+        }
+      },
+      "lever2_tool4way": {
+        "bucket": "lever2",
+        "candidates": 34000,
+        "soft_passed": 20912,
+        "total_kept_incl_fallback": 20912,
+        "soft_pass_rate_pct": 61.51,
+        "mean_vocab_opt_mass": 0.9999,
+        "per_source_pass_rate_pct": {
+          "stage5_ambig_qa": 2.91,
+          "stage5_apigen_abstain3b": 39.23,
+          "stage5_apigen_call": 99.2,
+          "stage5_apigen_clarify2a": 33.51,
+          "stage5_apigen_multitool_noul": 99.36,
+          "stage5_glaive_v2_direct": 63.87,
+          "stage5_glaive_v2_refusal": 38.4,
+          "stage5_hermes_fc_v1_abstain3b": 52.83,
+          "stage5_hermes_fc_v1_call": 100.0,
+          "stage5_hermes_fc_v1_clarify2a": 29.33,
+          "stage5_nemotron_tool_calling_abstain3b": 48.18,
+          "stage5_nemotron_tool_calling_call": 97.34,
+          "stage5_nemotron_tool_calling_clarify2a": 32.12,
+          "stage5_nemotron_tool_calling_multitool_noul": 93.68,
+          "stage5_smoltalk_everyday-conversations_direct": 67.43,
+          "stage5_smoltalk_smol-magpie-ultra_direct": 85.98,
+          "stage5_smoltalk_smol-rewrite_direct": 59.47,
+          "stage5_toolace_abstain3b": 47.96,
+          "stage5_toolace_call": 98.84,
+          "stage5_toolace_clarify2a": 36.4,
+          "stage5_xlam_irrelevance": 38.66
+        },
+        "highk_fallback_sources": {}
+      },
+      "lever3a_cot": {
+        "bucket": "lever3a",
+        "candidates": 18200,
+        "soft_passed": 11966,
+        "total_kept_incl_fallback": 11966,
+        "soft_pass_rate_pct": 65.75,
+        "mean_vocab_opt_mass": 0.4569,
+        "per_source_pass_rate_pct": {
+          "stage5_boardgame_qa": 75.95,
+          "stage5_drop_numeric": 79.5,
+          "stage5_folio": 70.66,
+          "stage5_knights_and_knaves": 60.18,
+          "stage5_logiqa2": 76.72,
+          "stage5_lsat_ar": 37.85,
+          "stage5_lsat_lr": 94.32,
+          "stage5_lsat_rc": 93.43,
+          "stage5_musique_multihop": 95.29,
+          "stage5_nemotron_science_mcq": 44.05,
+          "stage5_olympiadbench": 49.39,
+          "stage5_openscience_r2": 63.71,
+          "stage5_proofwriter_d3plus": 29.5,
+          "stage5_reclor": 93.48,
+          "stage5_webinstruct_verified": 84.91
+        },
+        "highk_fallback_sources": {}
+      },
+      "lever3b_singlepass": {
+        "bucket": "lever3b",
+        "candidates": 36500,
+        "soft_passed": 27970,
+        "total_kept_incl_fallback": 27970,
+        "soft_pass_rate_pct": 76.63,
+        "mean_vocab_opt_mass": 0.7522,
+        "per_source_pass_rate_pct": {
+          "stage5_2wiki_multihop": 97.55,
+          "stage5_case_hold": 68.57,
+          "stage5_cosmos_qa": 82.14,
+          "stage5_hotpot_qa": 98.07,
+          "stage5_medmcqa": 82.47,
+          "stage5_medqa_usmle": 84.9,
+          "stage5_musique_faithfulness": 83.93,
+          "stage5_nemotron_science_mcq": 44.19,
+          "stage5_openr1_math": 39.32,
+          "stage5_openscience_r2": 78.57,
+          "stage5_orca_math": 61.11,
+          "stage5_piqa": 93.34,
+          "stage5_social_i_qa": 83.04,
+          "stage5_squad_v2_faithfulness": 84.16,
+          "stage5_webinstruct_verified": 91.3
+        },
+        "highk_fallback_sources": {}
+      }
+    },
+    "stage5a_composition": {
+      "lever1_highk": 34942,
+      "lever2_tool4way": 20912,
+      "lever3a_cot_unique": 11966,
+      "lever3a_cot_effective_2x": 23932,
+      "lever3b_singlepass": 27970,
+      "replay_s3_elite": 60000,
+      "replay_v2_preserved_arts_nli_ground": 56031,
+      "replay_v2_total": 140000,
+      "total_rows": 307756
+    },
+    "stage5b_composition": {
+      "lever3a_cot": 11966,
+      "lever2_tool4way": 12000,
+      "lever1_highk": 12000,
+      "replay_elite_arts_nli_ground": 14000,
+      "total_rows": 49966
+    },
+    "audit_stage5a": {
+      "path": "/tmp/halo-scratch/stage5/stage5a_train.parquet",
+      "num_rows": 307756,
+      "total_slots": 314096,
+      "soft_slots": 283988,
+      "hard_slots": 30108,
+      "soft_pct": 90.41,
+      "max_k": 180,
+      "k_distribution": {
+        "K<=4": 164744,
+        "5<=K<=16": 98803,
+        "K>=60": 41308,
+        "17<=K<=59": 9241
+      },
+      "zero_cot_leakage": true,
+      "gold_argmax_consistency_pct": 100.0
+    },
+    "audit_stage5b": {
+      "path": "/tmp/halo-scratch/stage5/stage5b_elite.parquet",
+      "num_rows": 49966,
+      "total_slots": 49966,
+      "soft_slots": 49966,
+      "hard_slots": 0,
+      "soft_pct": 100.0,
+      "max_k": 180,
+      "k_distribution": {
+        "K<=4": 28496,
+        "K>=60": 12231,
+        "5<=K<=16": 8841,
+        "17<=K<=59": 398
+      },
+      "zero_cot_leakage": true,
+      "gold_argmax_consistency_pct": 100.0
+    }
+  },
+  "cleanup_31b_cache": {
+    "removed_dirs": [
+      "/root/.cache/huggingface/hub/models--google--gemma-4-31B-it",
+      "/root/.cache/huggingface/hub/blobs",
+      "/root/.cache/huggingface/datasets"
+    ],
+    "existed": true,
+    "free_gb_before": 147.8,
+    "free_gb_after": 210.8,
+    "freed_gb": 63.0
+  },
+  "free_gb_after_phase1": 210.8
+}

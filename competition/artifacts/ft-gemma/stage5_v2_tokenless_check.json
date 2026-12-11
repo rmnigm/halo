@@ -1,0 +1,99 @@
+{
+  "generated_at_utc": "2026-12-11T18:23:23.700872+00:00",
+  "elapsed_seconds": 16.63,
+  "passed": true,
+  "num_probes": 4,
+  "num_correct": 4,
+  "highk_150_probe_passed": true,
+  "latency_p50_ms": 430.04,
+  "latency_p95_ms": 430.04,
+  "peak_vram_gb": 50.36,
+  "checks": {
+    "env": {
+      "HF_TOKEN_empty": true,
+      "HUGGING_FACE_HUB_TOKEN_empty": true,
+      "WANDB_API_KEY_empty": true,
+      "WANDB_MODE": "disabled",
+      "HF_HUB_OFFLINE": "1",
+      "TRANSFORMERS_OFFLINE": "1"
+    },
+    "artifacts": {
+      "checkpoint": "/tmp/halo-scratch/gemma4_stage5v2_pure_sft",
+      "hidden_size": 2816,
+      "readout_shape": [
+        255,
+        2816
+      ],
+      "readout_row_norm_mean": 1.644706,
+      "readout_row_norm_0_25": 1.485976,
+      "readout_row_norm_26_179": 1.669543,
+      "attention_mode": "noncausal_full_attention",
+      "calibration_temperature": 1.0,
+      "calibration_temperatures": null,
+      "num_codes": 255,
+      "num_token_ids": 255
+    }
+  },
+  "probes": [
+    {
+      "key": [
+        "smoke_choice",
+        "q0"
+      ],
+      "qtype": "choice",
+      "k": 4,
+      "gold": 2,
+      "pred": 2,
+      "correct": 1,
+      "p_gold": 0.963549,
+      "p_top1": 0.963549,
+      "rank_gold": 0,
+      "temperature_used": 1.0
+    },
+    {
+      "key": [
+        "smoke_noul",
+        "q0"
+      ],
+      "qtype": "noul",
+      "k": 2,
+      "gold": 1,
+      "pred": 1,
+      "correct": 1,
+      "p_gold": 0.980876,
+      "p_top1": 0.980876,
+      "rank_gold": 0,
+      "temperature_used": 1.0
+    },
+    {
+      "key": [
+        "smoke_score",
+        "q0"
+      ],
+      "qtype": "score",
+      "k": 4,
+      "gold": 3,
+      "pred": 3,
+      "correct": 1,
+      "p_gold": 0.9182,
+      "p_top1": 0.9182,
+      "rank_gold": 0,
+      "temperature_used": 1.0
+    },
+    {
+      "key": [
+        "smoke_highk_150",
+        "q0"
+      ],
+      "qtype": "choice",
+      "k": 150,
+      "gold": 137,
+      "pred": 137,
+      "correct": 1,
+      "p_gold": 0.995891,
+      "p_top1": 0.995891,
+      "rank_gold": 0,
+      "temperature_used": 1.0
+    }
+  ]
+}

@@ -1,0 +1,1099 @@
+{
+  "suite": "apolinario/decision-index",
+  "edition": "0.3",
+  "panel_id": "decision-index-0.3",
+  "hardware": "1x NVIDIA RTX PRO 6000 Blackwell Server Edition 96 GB (SM120)",
+  "winner": "stage5_v1",
+  "winner_hf_repo": "pinkmeme/gemma-4-26b-a4b-decision",
+  "dataset_hf_repo": "pinkmeme/gemma-4-26b-a4b-decision-data",
+  "models": {
+    "stage5_v1": {
+      "label": "Stage 5B-v1 (Pure Full-FT SFT, alpha=0.0)",
+      "complete": true,
+      "completed": 140178,
+      "counts": {
+        "ok": 140176,
+        "unsupported": 2
+      },
+      "scores": {
+        "balanced_skill": 54.36,
+        "balanced_raw": 65.5,
+        "breadth_skill": 53.48
+      },
+      "areas": [
+        {
+          "id": "knowledge",
+          "n": 11,
+          "coverage": 1.0,
+          "skill_pct": 42.34,
+          "raw_pct": 55.13
+        },
+        {
+          "id": "language",
+          "n": 9,
+          "coverage": 1.0,
+          "skill_pct": 56.85,
+          "raw_pct": 69.59
+        },
+        {
+          "id": "retrieval",
+          "n": 6,
+          "coverage": 1.0,
+          "skill_pct": 59.07,
+          "raw_pct": 69.49
+        },
+        {
+          "id": "tools",
+          "n": 5,
+          "coverage": 0.9997,
+          "skill_pct": 70.8,
+          "raw_pct": 73.89
+        },
+        {
+          "id": "arts",
+          "n": 6,
+          "coverage": 0.9999,
+          "skill_pct": 39.54,
+          "raw_pct": 58.36
+        }
+      ],
+      "parity_and_latency_sample": {
+        "sample_rows": 100,
+        "sample_tokens": 367330,
+        "sample_packs": 12,
+        "compared_questions": 760,
+        "argmax_agree_pct": 99.474,
+        "max_prob_diff": 0.147457,
+        "batch1_p50_ms": 86.96,
+        "batch1_p95_ms": 1489.77,
+        "batch1_mean_ms": 364.72,
+        "batched_total_s": 9.761,
+        "batched_tok_per_s": 37630.9,
+        "batched_ms_per_row": 97.61,
+        "peak_vram_gib": 53.99,
+        "speedup_vs_batch1": 3.74,
+        "optimizations": {
+          "attn_implementation": "sdpa_flex_sliding",
+          "fused_gemma4_norms_attn": true,
+          "moe_grouped_mm": "triton_grouped_mm_2d3d",
+          "padding_free_packed": true
+        }
+      },
+      "in_index_benchmarks": {
+        "1": {
+          "dataset": "BFCL",
+          "requests": 1694,
+          "answered": 1694,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "case exact accuracy",
+          "skill_pct": 94.58,
+          "raw_pct": 95.99,
+          "area": "tools"
+        },
+        "2": {
+          "dataset": "ToolRet",
+          "requests": 685,
+          "answered": 684,
+          "unsupported": 1,
+          "errors": 0,
+          "metric": "nDCG@10",
+          "skill_pct": 60.25,
+          "raw_pct": 65.58,
+          "area": "tools"
+        },
+        "3": {
+          "dataset": "API-Bank",
+          "requests": 508,
+          "answered": 508,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "accuracy",
+          "skill_pct": 77.53,
+          "raw_pct": 77.95,
+          "area": "tools"
+        },
+        "4": {
+          "dataset": "BANKING77",
+          "requests": 3080,
+          "answered": 3080,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "macro-F1",
+          "skill_pct": 76.76,
+          "raw_pct": 77.06,
+          "area": "retrieval"
+        },
+        "5": {
+          "dataset": "CLINC150+OOS",
+          "requests": 5500,
+          "answered": 5500,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "macro-F1",
+          "skill_pct": 87.39,
+          "raw_pct": 87.47,
+          "area": "retrieval"
+        },
+        "9": {
+          "dataset": "Home appliance simulator",
+          "requests": 88,
+          "answered": 88,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "case exact accuracy",
+          "skill_pct": 52.27,
+          "raw_pct": 52.27,
+          "area": "tools"
+        },
+        "11": {
+          "dataset": "ContractNLI",
+          "requests": 123,
+          "answered": 123,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "macro-F1",
+          "skill_pct": 69.02,
+          "raw_pct": 78.58,
+          "area": "language"
+        },
+        "12": {
+          "dataset": "ANLI",
+          "requests": 3200,
+          "answered": 3200,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "macro-F1",
+          "skill_pct": 56.22,
+          "raw_pct": 70.77,
+          "area": "language"
+        },
+        "20": {
+          "dataset": "BPoMP",
+          "requests": 5000,
+          "answered": 5000,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "accuracy",
+          "skill_pct": 89.93,
+          "raw_pct": 94.96,
+          "area": "arts"
+        },
+        "21": {
+          "dataset": "Humicroedit",
+          "requests": 2628,
+          "answered": 2628,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "accuracy",
+          "skill_pct": 26.71,
+          "raw_pct": 63.36,
+          "area": "arts"
+        },
+        "22": {
+          "dataset": "POP909-CL",
+          "requests": 2000,
+          "answered": 1999,
+          "unsupported": 1,
+          "errors": 0,
+          "metric": "accuracy",
+          "skill_pct": 13.38,
+          "raw_pct": 14.05,
+          "area": "arts"
+        },
+        "23": {
+          "dataset": "cfcolor",
+          "requests": 5000,
+          "answered": 5000,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "accuracy",
+          "skill_pct": 23.34,
+          "raw_pct": 61.67,
+          "area": "arts"
+        },
+        "25": {
+          "dataset": "GPQA Diamond",
+          "requests": 196,
+          "answered": 196,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "accuracy",
+          "skill_pct": 27.21,
+          "raw_pct": 45.41,
+          "area": "knowledge"
+        },
+        "28": {
+          "dataset": "WinoGrande",
+          "requests": 1267,
+          "answered": 1267,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "accuracy",
+          "skill_pct": 61.16,
+          "raw_pct": 80.58,
+          "area": "knowledge"
+        },
+        "29": {
+          "dataset": "HellaSwag",
+          "requests": 10042,
+          "answered": 10042,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "accuracy",
+          "skill_pct": 88.05,
+          "raw_pct": 91.04,
+          "area": "language"
+        },
+        "30": {
+          "dataset": "GSM8K",
+          "requests": 2638,
+          "answered": 2638,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "accuracy",
+          "skill_pct": 69.67,
+          "raw_pct": 74.72,
+          "area": "knowledge"
+        },
+        "31": {
+          "dataset": "ChessBench",
+          "requests": 5000,
+          "answered": 5000,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "accuracy",
+          "skill_pct": 12.93,
+          "raw_pct": 20.06,
+          "area": "knowledge"
+        },
+        "32": {
+          "dataset": "MuSR",
+          "requests": 752,
+          "answered": 752,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "accuracy",
+          "skill_pct": 41.86,
+          "raw_pct": 63.43,
+          "area": "knowledge"
+        },
+        "33": {
+          "dataset": "SATA-Bench",
+          "requests": 1650,
+          "answered": 1650,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "case exact accuracy",
+          "skill_pct": 27.47,
+          "raw_pct": 28.42,
+          "area": "knowledge"
+        },
+        "36": {
+          "dataset": "BRIGHT",
+          "requests": 220,
+          "answered": 220,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "nDCG@10",
+          "skill_pct": 40.66,
+          "raw_pct": 47.54,
+          "area": "retrieval"
+        },
+        "37": {
+          "dataset": "Amazon ESCI",
+          "requests": 5000,
+          "answered": 5000,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "macro-F1",
+          "skill_pct": 39.74,
+          "raw_pct": 51.95,
+          "area": "retrieval"
+        },
+        "38": {
+          "dataset": "ACOS",
+          "requests": 1565,
+          "answered": 1565,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "per-review F1",
+          "skill_pct": 24.66,
+          "raw_pct": 27.0,
+          "area": "language"
+        },
+        "39": {
+          "dataset": "FinEntity",
+          "requests": 979,
+          "answered": 979,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "macro-F1",
+          "skill_pct": 73.91,
+          "raw_pct": 82.26,
+          "area": "language"
+        },
+        "40": {
+          "dataset": "iSarcasmEval",
+          "requests": 4600,
+          "answered": 4600,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "Sarcasm F1 \u00b7 track A, English",
+          "skill_pct": 48.13,
+          "raw_pct": 59.68,
+          "area": "language"
+        },
+        "41": {
+          "dataset": "VAST",
+          "requests": 3006,
+          "answered": 3006,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "macro-F1",
+          "skill_pct": 35.99,
+          "raw_pct": 57.33,
+          "area": "language"
+        },
+        "42": {
+          "dataset": "NLI4CT",
+          "requests": 5500,
+          "answered": 5500,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "macro-F1",
+          "skill_pct": 62.06,
+          "raw_pct": 80.5,
+          "area": "language"
+        },
+        "43": {
+          "dataset": "CRUXEval",
+          "requests": 570,
+          "answered": 570,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "accuracy",
+          "skill_pct": 56.86,
+          "raw_pct": 72.81,
+          "area": "knowledge"
+        },
+        "44": {
+          "dataset": "CLadder",
+          "requests": 5000,
+          "answered": 5000,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "accuracy",
+          "skill_pct": 40.48,
+          "raw_pct": 70.24,
+          "area": "knowledge"
+        },
+        "45": {
+          "dataset": "HLE",
+          "requests": 501,
+          "answered": 501,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "accuracy",
+          "skill_pct": 0.0,
+          "raw_pct": 7.78,
+          "area": "knowledge"
+        },
+        "50": {
+          "dataset": "Habermas Machine",
+          "requests": 1676,
+          "answered": 1676,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "accuracy",
+          "skill_pct": 18.43,
+          "raw_pct": 43.79,
+          "area": "arts"
+        },
+        "56": {
+          "dataset": "PhishNChips phishing decisions",
+          "requests": 2000,
+          "answered": 2000,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "accuracy",
+          "skill_pct": 53.0,
+          "raw_pct": 76.5,
+          "area": "retrieval"
+        },
+        "57": {
+          "dataset": "MMLU-Pro",
+          "requests": 12032,
+          "answered": 12032,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "accuracy",
+          "skill_pct": 64.57,
+          "raw_pct": 68.5,
+          "area": "knowledge"
+        },
+        "58": {
+          "dataset": "BBH fixed-option tasks",
+          "requests": 5507,
+          "answered": 5507,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "accuracy",
+          "skill_pct": 62.78,
+          "raw_pct": 74.32,
+          "area": "knowledge"
+        },
+        "59": {
+          "dataset": "RAGTruth response-level hallucination",
+          "requests": 2700,
+          "answered": 2700,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "F1 on hallucinated class",
+          "skill_pct": 47.48,
+          "raw_pct": 74.67,
+          "area": "language"
+        },
+        "61": {
+          "dataset": "HoVer claim verification",
+          "requests": 4000,
+          "answered": 4000,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "accuracy",
+          "skill_pct": 51.36,
+          "raw_pct": 75.68,
+          "area": "retrieval"
+        },
+        "62": {
+          "dataset": "When2Call MCQ",
+          "requests": 3652,
+          "answered": 3652,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "accuracy",
+          "skill_pct": 63.27,
+          "raw_pct": 72.45,
+          "area": "tools"
+        },
+        "64": {
+          "dataset": "New Yorker caption matching",
+          "requests": 528,
+          "answered": 528,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "accuracy",
+          "skill_pct": 65.44,
+          "raw_pct": 72.35,
+          "area": "arts"
+        }
+      },
+      "non_index_benchmarks": {
+        "6": {
+          "dataset": "RouterBench",
+          "requests": 10000,
+          "answered": 10000,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "selected quality (quality objective)",
+          "skill_pct": 52.83,
+          "raw_pct": 79.88
+        },
+        "10": {
+          "dataset": "SGD/SGD-X",
+          "requests": 2500,
+          "answered": 2500,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "macro-F1",
+          "skill_pct": 80.32,
+          "raw_pct": 88.17
+        },
+        "24": {
+          "dataset": "MMLU",
+          "requests": 14033,
+          "answered": 14033,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "accuracy",
+          "skill_pct": 79.21,
+          "raw_pct": 84.41
+        },
+        "26": {
+          "dataset": "ARC-Easy",
+          "requests": 2376,
+          "answered": 2376,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "accuracy",
+          "skill_pct": 98.71,
+          "raw_pct": 99.03
+        },
+        "27": {
+          "dataset": "ARC-Challenge",
+          "requests": 1172,
+          "answered": 1172,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "accuracy",
+          "skill_pct": 94.88,
+          "raw_pct": 96.16
+        },
+        "34": {
+          "dataset": "SimpleBench",
+          "requests": 10,
+          "answered": 10,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "accuracy",
+          "skill_pct": 16.0,
+          "raw_pct": 30.0
+        }
+      }
+    },
+    "stage5_v2": {
+      "label": "Stage 5B-v2 (Pure Full-FT SFT, alpha=0.0)",
+      "complete": true,
+      "completed": 140178,
+      "counts": {
+        "ok": 140176,
+        "unsupported": 2
+      },
+      "scores": {
+        "balanced_skill": 54.05,
+        "balanced_raw": 65.37,
+        "breadth_skill": 53.09
+      },
+      "areas": [
+        {
+          "id": "knowledge",
+          "n": 11,
+          "coverage": 1.0,
+          "skill_pct": 41.67,
+          "raw_pct": 54.85
+        },
+        {
+          "id": "language",
+          "n": 9,
+          "coverage": 1.0,
+          "skill_pct": 55.89,
+          "raw_pct": 69.01
+        },
+        {
+          "id": "retrieval",
+          "n": 6,
+          "coverage": 1.0,
+          "skill_pct": 59.84,
+          "raw_pct": 70.03
+        },
+        {
+          "id": "tools",
+          "n": 5,
+          "coverage": 0.9997,
+          "skill_pct": 71.04,
+          "raw_pct": 74.25
+        },
+        {
+          "id": "arts",
+          "n": 6,
+          "coverage": 0.9999,
+          "skill_pct": 38.63,
+          "raw_pct": 57.58
+        }
+      ],
+      "parity_and_latency_sample": {
+        "sample_rows": 100,
+        "sample_tokens": 367330,
+        "sample_packs": 12,
+        "compared_questions": 760,
+        "argmax_agree_pct": 99.211,
+        "max_prob_diff": 0.147704,
+        "batch1_p50_ms": 86.43,
+        "batch1_p95_ms": 1485.5,
+        "batch1_mean_ms": 359.93,
+        "batched_total_s": 9.793,
+        "batched_tok_per_s": 37508.8,
+        "batched_ms_per_row": 97.93,
+        "peak_vram_gib": 53.99,
+        "speedup_vs_batch1": 3.68,
+        "optimizations": {
+          "attn_implementation": "sdpa_flex_sliding",
+          "fused_gemma4_norms_attn": true,
+          "moe_grouped_mm": "triton_grouped_mm_2d3d",
+          "padding_free_packed": true
+        }
+      },
+      "in_index_benchmarks": {
+        "1": {
+          "dataset": "BFCL",
+          "requests": 1694,
+          "answered": 1694,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "case exact accuracy",
+          "skill_pct": 94.34,
+          "raw_pct": 95.81,
+          "area": "tools"
+        },
+        "2": {
+          "dataset": "ToolRet",
+          "requests": 685,
+          "answered": 684,
+          "unsupported": 1,
+          "errors": 0,
+          "metric": "nDCG@10",
+          "skill_pct": 60.97,
+          "raw_pct": 66.2,
+          "area": "tools"
+        },
+        "3": {
+          "dataset": "API-Bank",
+          "requests": 508,
+          "answered": 508,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "accuracy",
+          "skill_pct": 80.54,
+          "raw_pct": 80.91,
+          "area": "tools"
+        },
+        "4": {
+          "dataset": "BANKING77",
+          "requests": 3080,
+          "answered": 3080,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "macro-F1",
+          "skill_pct": 78.43,
+          "raw_pct": 78.7,
+          "area": "retrieval"
+        },
+        "5": {
+          "dataset": "CLINC150+OOS",
+          "requests": 5500,
+          "answered": 5500,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "macro-F1",
+          "skill_pct": 88.1,
+          "raw_pct": 88.17,
+          "area": "retrieval"
+        },
+        "9": {
+          "dataset": "Home appliance simulator",
+          "requests": 88,
+          "answered": 88,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "case exact accuracy",
+          "skill_pct": 52.27,
+          "raw_pct": 52.27,
+          "area": "tools"
+        },
+        "11": {
+          "dataset": "ContractNLI",
+          "requests": 123,
+          "answered": 123,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "macro-F1",
+          "skill_pct": 66.84,
+          "raw_pct": 77.07,
+          "area": "language"
+        },
+        "12": {
+          "dataset": "ANLI",
+          "requests": 3200,
+          "answered": 3200,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "macro-F1",
+          "skill_pct": 50.93,
+          "raw_pct": 67.24,
+          "area": "language"
+        },
+        "20": {
+          "dataset": "BPoMP",
+          "requests": 5000,
+          "answered": 5000,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "accuracy",
+          "skill_pct": 90.0,
+          "raw_pct": 95.0,
+          "area": "arts"
+        },
+        "21": {
+          "dataset": "Humicroedit",
+          "requests": 2628,
+          "answered": 2628,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "accuracy",
+          "skill_pct": 24.66,
+          "raw_pct": 62.33,
+          "area": "arts"
+        },
+        "22": {
+          "dataset": "POP909-CL",
+          "requests": 2000,
+          "answered": 1999,
+          "unsupported": 1,
+          "errors": 0,
+          "metric": "accuracy",
+          "skill_pct": 10.97,
+          "raw_pct": 11.66,
+          "area": "arts"
+        },
+        "23": {
+          "dataset": "cfcolor",
+          "requests": 5000,
+          "answered": 5000,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "accuracy",
+          "skill_pct": 25.63,
+          "raw_pct": 62.81,
+          "area": "arts"
+        },
+        "25": {
+          "dataset": "GPQA Diamond",
+          "requests": 196,
+          "answered": 196,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "accuracy",
+          "skill_pct": 20.41,
+          "raw_pct": 40.31,
+          "area": "knowledge"
+        },
+        "28": {
+          "dataset": "WinoGrande",
+          "requests": 1267,
+          "answered": 1267,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "accuracy",
+          "skill_pct": 60.54,
+          "raw_pct": 80.27,
+          "area": "knowledge"
+        },
+        "29": {
+          "dataset": "HellaSwag",
+          "requests": 10042,
+          "answered": 10042,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "accuracy",
+          "skill_pct": 86.15,
+          "raw_pct": 89.61,
+          "area": "language"
+        },
+        "30": {
+          "dataset": "GSM8K",
+          "requests": 2638,
+          "answered": 2638,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "accuracy",
+          "skill_pct": 70.59,
+          "raw_pct": 75.4,
+          "area": "knowledge"
+        },
+        "31": {
+          "dataset": "ChessBench",
+          "requests": 5000,
+          "answered": 5000,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "accuracy",
+          "skill_pct": 13.15,
+          "raw_pct": 20.26,
+          "area": "knowledge"
+        },
+        "32": {
+          "dataset": "MuSR",
+          "requests": 752,
+          "answered": 752,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "accuracy",
+          "skill_pct": 41.02,
+          "raw_pct": 62.9,
+          "area": "knowledge"
+        },
+        "33": {
+          "dataset": "SATA-Bench",
+          "requests": 1650,
+          "answered": 1650,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "case exact accuracy",
+          "skill_pct": 31.65,
+          "raw_pct": 32.55,
+          "area": "knowledge"
+        },
+        "36": {
+          "dataset": "BRIGHT",
+          "requests": 220,
+          "answered": 220,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "nDCG@10",
+          "skill_pct": 39.35,
+          "raw_pct": 46.39,
+          "area": "retrieval"
+        },
+        "37": {
+          "dataset": "Amazon ESCI",
+          "requests": 5000,
+          "answered": 5000,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "macro-F1",
+          "skill_pct": 40.67,
+          "raw_pct": 52.7,
+          "area": "retrieval"
+        },
+        "38": {
+          "dataset": "ACOS",
+          "requests": 1565,
+          "answered": 1565,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "per-review F1",
+          "skill_pct": 25.33,
+          "raw_pct": 27.64,
+          "area": "language"
+        },
+        "39": {
+          "dataset": "FinEntity",
+          "requests": 979,
+          "answered": 979,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "macro-F1",
+          "skill_pct": 75.98,
+          "raw_pct": 83.67,
+          "area": "language"
+        },
+        "40": {
+          "dataset": "iSarcasmEval",
+          "requests": 4600,
+          "answered": 4600,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "Sarcasm F1 \u00b7 track A, English",
+          "skill_pct": 47.98,
+          "raw_pct": 59.57,
+          "area": "language"
+        },
+        "41": {
+          "dataset": "VAST",
+          "requests": 3006,
+          "answered": 3006,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "macro-F1",
+          "skill_pct": 38.36,
+          "raw_pct": 58.91,
+          "area": "language"
+        },
+        "42": {
+          "dataset": "NLI4CT",
+          "requests": 5500,
+          "answered": 5500,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "macro-F1",
+          "skill_pct": 61.05,
+          "raw_pct": 79.98,
+          "area": "language"
+        },
+        "43": {
+          "dataset": "CRUXEval",
+          "requests": 570,
+          "answered": 570,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "accuracy",
+          "skill_pct": 56.86,
+          "raw_pct": 72.81,
+          "area": "knowledge"
+        },
+        "44": {
+          "dataset": "CLadder",
+          "requests": 5000,
+          "answered": 5000,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "accuracy",
+          "skill_pct": 39.52,
+          "raw_pct": 69.76,
+          "area": "knowledge"
+        },
+        "45": {
+          "dataset": "HLE",
+          "requests": 501,
+          "answered": 501,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "accuracy",
+          "skill_pct": 0.0,
+          "raw_pct": 8.78,
+          "area": "knowledge"
+        },
+        "50": {
+          "dataset": "Habermas Machine",
+          "requests": 1676,
+          "answered": 1676,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "accuracy",
+          "skill_pct": 16.52,
+          "raw_pct": 42.48,
+          "area": "arts"
+        },
+        "56": {
+          "dataset": "PhishNChips phishing decisions",
+          "requests": 2000,
+          "answered": 2000,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "accuracy",
+          "skill_pct": 57.2,
+          "raw_pct": 78.6,
+          "area": "retrieval"
+        },
+        "57": {
+          "dataset": "MMLU-Pro",
+          "requests": 12032,
+          "answered": 12032,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "accuracy",
+          "skill_pct": 63.39,
+          "raw_pct": 67.45,
+          "area": "knowledge"
+        },
+        "58": {
+          "dataset": "BBH fixed-option tasks",
+          "requests": 5507,
+          "answered": 5507,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "accuracy",
+          "skill_pct": 61.73,
+          "raw_pct": 73.6,
+          "area": "knowledge"
+        },
+        "59": {
+          "dataset": "RAGTruth response-level hallucination",
+          "requests": 2700,
+          "answered": 2700,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "F1 on hallucinated class",
+          "skill_pct": 45.35,
+          "raw_pct": 73.64,
+          "area": "language"
+        },
+        "61": {
+          "dataset": "HoVer claim verification",
+          "requests": 4000,
+          "answered": 4000,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "accuracy",
+          "skill_pct": 50.0,
+          "raw_pct": 75.0,
+          "area": "retrieval"
+        },
+        "62": {
+          "dataset": "When2Call MCQ",
+          "requests": 3652,
+          "answered": 3652,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "accuracy",
+          "skill_pct": 60.53,
+          "raw_pct": 70.4,
+          "area": "tools"
+        },
+        "64": {
+          "dataset": "New Yorker caption matching",
+          "requests": 528,
+          "answered": 528,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "accuracy",
+          "skill_pct": 64.01,
+          "raw_pct": 71.21,
+          "area": "arts"
+        }
+      },
+      "non_index_benchmarks": {
+        "6": {
+          "dataset": "RouterBench",
+          "requests": 10000,
+          "answered": 10000,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "selected quality (quality objective)",
+          "skill_pct": 52.73,
+          "raw_pct": 79.84
+        },
+        "10": {
+          "dataset": "SGD/SGD-X",
+          "requests": 2500,
+          "answered": 2500,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "macro-F1",
+          "skill_pct": 82.4,
+          "raw_pct": 89.42
+        },
+        "24": {
+          "dataset": "MMLU",
+          "requests": 14033,
+          "answered": 14033,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "accuracy",
+          "skill_pct": 78.97,
+          "raw_pct": 84.23
+        },
+        "26": {
+          "dataset": "ARC-Easy",
+          "requests": 2376,
+          "answered": 2376,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "accuracy",
+          "skill_pct": 98.55,
+          "raw_pct": 98.91
+        },
+        "27": {
+          "dataset": "ARC-Challenge",
+          "requests": 1172,
+          "answered": 1172,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "accuracy",
+          "skill_pct": 95.11,
+          "raw_pct": 96.33
+        },
+        "34": {
+          "dataset": "SimpleBench",
+          "requests": 10,
+          "answered": 10,
+          "unsupported": 0,
+          "errors": 0,
+          "metric": "accuracy",
+          "skill_pct": 16.0,
+          "raw_pct": 30.0
+        }
+      }
+    }
+  }
+}

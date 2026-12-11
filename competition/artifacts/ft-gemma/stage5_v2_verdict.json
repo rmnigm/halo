@@ -1,0 +1,656 @@
+{
+  "generated_at_utc": "2026-12-11T18:23:26.222656+00:00",
+  "elapsed_seconds": 5740.2,
+  "lineage": "100% Pure Full-FT SFT ONLY (alpha = 0.0; ZERO model merging / WiSE-FT / soups / LoRA merge)",
+  "base_model": "google/gemma-4-26B-A4B-it",
+  "promoted_stage": "stage5b_v2_pure_sft",
+  "final_pure_sft_v2_dir": "/tmp/halo-scratch/gemma4_stage5v2_pure_sft",
+  "stage5a_v2_seed42_metrics": {
+    "name": "stage5a_v2_pure_sft",
+    "seeds": "42",
+    "od_acc": 82.36,
+    "od_cc": 74.67,
+    "od_nll": 0.4927,
+    "od_ece": 0.0367,
+    "od_cov5": 52.17,
+    "jb_acc": 90.92,
+    "jb_cc": 87.48,
+    "jb_nll": 0.2422,
+    "jb_flip": 1.09,
+    "di_15": 69.69,
+    "di_strict": 64.17,
+    "di_micro_nll": 0.5505,
+    "di_micro_ece": 0.0181,
+    "ragtruth_skill": 47.13,
+    "when2call_skill": 60.44,
+    "banking77_skill": 76.66,
+    "clinc150_skill": 86.6,
+    "areas_15": {
+      "knowledge": 55.97,
+      "language": 65.89,
+      "retrieval": 85.83,
+      "tools": 80.79,
+      "arts": 62.36
+    },
+    "tasks_15": {
+      "mmlu_pro": {
+        "skill": 63.45,
+        "acc": 67.5,
+        "ece": 0.0549
+      },
+      "bbh": {
+        "skill": 64.73,
+        "acc": 75.67,
+        "ece": 0.0225
+      },
+      "winogrande": {
+        "skill": 63.67,
+        "acc": 81.83,
+        "ece": 0.0485
+      },
+      "gsm8k": {
+        "skill": 77.56,
+        "acc": 83.17,
+        "ece": 0.1143
+      },
+      "musr": {
+        "skill": 41.71,
+        "acc": 63.33,
+        "ece": 0.1163
+      },
+      "gpqa": {
+        "skill": 25.93,
+        "acc": 44.44,
+        "ece": 0.1349
+      },
+      "anli": {
+        "skill": 58.74,
+        "acc": 72.83,
+        "ece": 0.0797
+      },
+      "hellaswag": {
+        "skill": 88.67,
+        "acc": 91.5,
+        "ece": 0.0482
+      },
+      "ragtruth": {
+        "skill": 47.13,
+        "acc": 84.0,
+        "ece": 0.0748
+      },
+      "boolq": {
+        "skill": 85.0,
+        "acc": 92.5,
+        "ece": 0.0317
+      },
+      "banking77": {
+        "skill": 76.66,
+        "acc": 77.17,
+        "ece": 0.1209
+      },
+      "clinc150": {
+        "skill": 86.6,
+        "acc": 89.67,
+        "ece": 0.048
+      },
+      "hover": {
+        "skill": 0.0,
+        "acc": 38.67,
+        "ece": 0.2998
+      },
+      "bright": {
+        "skill": 94.22,
+        "acc": 95.67,
+        "ece": 0.0259
+      },
+      "bfcl": {
+        "skill": 97.75,
+        "acc": 98.33,
+        "ece": 0.0225
+      },
+      "when2call": {
+        "skill": 60.44,
+        "acc": 70.33,
+        "ece": 0.1484
+      },
+      "new_yorker": {
+        "skill": 62.36,
+        "acc": 69.89,
+        "ece": 0.0529
+      }
+    },
+    "router_status": "HEALTHY",
+    "router_mean_drift_pct": 1.2173,
+    "router_max_cv": 0.001465,
+    "composite": 77.737,
+    "combined_ece": 0.0274
+  },
+  "stage5b_v2_seed42_metrics": {
+    "name": "stage5b_v2_pure_sft",
+    "seeds": "42",
+    "od_acc": 82.44,
+    "od_cc": 74.7,
+    "od_nll": 0.4908,
+    "od_ece": 0.0409,
+    "od_cov5": 54.08,
+    "jb_acc": 91.12,
+    "jb_cc": 87.79,
+    "jb_nll": 0.2411,
+    "jb_flip": 1.28,
+    "di_15": 69.92,
+    "di_strict": 64.69,
+    "di_micro_nll": 0.5648,
+    "di_micro_ece": 0.0376,
+    "ragtruth_skill": 50.66,
+    "when2call_skill": 64.0,
+    "banking77_skill": 76.86,
+    "clinc150_skill": 87.05,
+    "areas_15": {
+      "knowledge": 55.49,
+      "language": 66.2,
+      "retrieval": 85.97,
+      "tools": 82.41,
+      "arts": 61.88
+    },
+    "tasks_15": {
+      "mmlu_pro": {
+        "skill": 64.01,
+        "acc": 68.0,
+        "ece": 0.0748
+      },
+      "bbh": {
+        "skill": 64.49,
+        "acc": 75.5,
+        "ece": 0.0463
+      },
+      "winogrande": {
+        "skill": 63.67,
+        "acc": 81.83,
+        "ece": 0.0658
+      },
+      "gsm8k": {
+        "skill": 79.33,
+        "acc": 84.5,
+        "ece": 0.1008
+      },
+      "musr": {
+        "skill": 41.97,
+        "acc": 63.5,
+        "ece": 0.1381
+      },
+      "gpqa": {
+        "skill": 21.21,
+        "acc": 40.91,
+        "ece": 0.2183
+      },
+      "anli": {
+        "skill": 56.91,
+        "acc": 71.67,
+        "ece": 0.1209
+      },
+      "hellaswag": {
+        "skill": 88.44,
+        "acc": 91.33,
+        "ece": 0.0223
+      },
+      "ragtruth": {
+        "skill": 50.66,
+        "acc": 84.17,
+        "ece": 0.1049
+      },
+      "boolq": {
+        "skill": 83.67,
+        "acc": 91.83,
+        "ece": 0.0196
+      },
+      "banking77": {
+        "skill": 76.86,
+        "acc": 77.5,
+        "ece": 0.1385
+      },
+      "clinc150": {
+        "skill": 87.05,
+        "acc": 90.33,
+        "ece": 0.0514
+      },
+      "hover": {
+        "skill": 0.0,
+        "acc": 37.67,
+        "ece": 0.3269
+      },
+      "bright": {
+        "skill": 94.0,
+        "acc": 95.5,
+        "ece": 0.0266
+      },
+      "bfcl": {
+        "skill": 97.75,
+        "acc": 98.33,
+        "ece": 0.0203
+      },
+      "when2call": {
+        "skill": 64.0,
+        "acc": 73.0,
+        "ece": 0.1413
+      },
+      "new_yorker": {
+        "skill": 61.88,
+        "acc": 69.51,
+        "ece": 0.0623
+      }
+    },
+    "router_status": "HEALTHY",
+    "router_mean_drift_pct": 1.2432,
+    "router_max_cv": 0.001471,
+    "composite": 77.916,
+    "combined_ece": 0.03925
+  },
+  "final_pure_sft_v2_3seed_metrics": {
+    "name": "stage5b_v2_pure_sft",
+    "seeds": "42,43,44",
+    "od_acc": 82.44,
+    "od_cc": 74.7,
+    "od_nll": 0.4908,
+    "od_ece": 0.0409,
+    "od_cov5": 54.08,
+    "jb_acc": 91.12,
+    "jb_cc": 87.79,
+    "jb_nll": 0.2411,
+    "jb_flip": 1.64,
+    "di_15": 69.92,
+    "di_strict": 64.69,
+    "di_micro_nll": 0.5648,
+    "di_micro_ece": 0.0376,
+    "ragtruth_skill": 50.66,
+    "when2call_skill": 64.0,
+    "banking77_skill": 76.86,
+    "clinc150_skill": 87.05,
+    "areas_15": {
+      "knowledge": 55.49,
+      "language": 66.2,
+      "retrieval": 85.97,
+      "tools": 82.41,
+      "arts": 61.88
+    },
+    "tasks_15": {
+      "mmlu_pro": {
+        "skill": 64.01,
+        "acc": 68.0,
+        "ece": 0.0748
+      },
+      "bbh": {
+        "skill": 64.49,
+        "acc": 75.5,
+        "ece": 0.0463
+      },
+      "winogrande": {
+        "skill": 63.67,
+        "acc": 81.83,
+        "ece": 0.0658
+      },
+      "gsm8k": {
+        "skill": 79.33,
+        "acc": 84.5,
+        "ece": 0.1008
+      },
+      "musr": {
+        "skill": 41.97,
+        "acc": 63.5,
+        "ece": 0.1381
+      },
+      "gpqa": {
+        "skill": 21.21,
+        "acc": 40.91,
+        "ece": 0.2183
+      },
+      "anli": {
+        "skill": 56.91,
+        "acc": 71.67,
+        "ece": 0.1209
+      },
+      "hellaswag": {
+        "skill": 88.44,
+        "acc": 91.33,
+        "ece": 0.0223
+      },
+      "ragtruth": {
+        "skill": 50.66,
+        "acc": 84.17,
+        "ece": 0.1049
+      },
+      "boolq": {
+        "skill": 83.67,
+        "acc": 91.83,
+        "ece": 0.0196
+      },
+      "banking77": {
+        "skill": 76.86,
+        "acc": 77.5,
+        "ece": 0.1385
+      },
+      "clinc150": {
+        "skill": 87.05,
+        "acc": 90.33,
+        "ece": 0.0514
+      },
+      "hover": {
+        "skill": 0.0,
+        "acc": 37.67,
+        "ece": 0.3269
+      },
+      "bright": {
+        "skill": 94.0,
+        "acc": 95.5,
+        "ece": 0.0266
+      },
+      "bfcl": {
+        "skill": 97.75,
+        "acc": 98.33,
+        "ece": 0.0203
+      },
+      "when2call": {
+        "skill": 64.0,
+        "acc": 73.0,
+        "ece": 0.1413
+      },
+      "new_yorker": {
+        "skill": 61.88,
+        "acc": 69.51,
+        "ece": 0.0623
+      }
+    },
+    "router_status": "HEALTHY",
+    "router_mean_drift_pct": 1.2432,
+    "router_max_cv": 0.001471,
+    "composite": 77.916,
+    "combined_ece": 0.03925
+  },
+  "tokenless_gemma4_smoke_passed": true,
+  "highk_150_probe_passed": true,
+  "tokenless_gemma4_smoke_path": "/workspace/reports/gemma4_stage5v2_pure_sft/tokenless_gemma4_check.json",
+  "baselines": {
+    "stage3": {
+      "name": "soup_ABC_40_40_20_wiseft_a35",
+      "metrics": {
+        "name": "soup_ABC_40_40_20_wiseft_a35",
+        "seeds": "42,43,44",
+        "od_acc": 83.97,
+        "od_cc": 77.12,
+        "od_nll": 0.4406,
+        "od_ece": 0.0276,
+        "od_cov5": 63.22,
+        "jb_acc": 90.92,
+        "jb_cc": 87.58,
+        "jb_nll": 0.238,
+        "jb_flip": 2.07,
+        "di_15": 70.07,
+        "di_strict": 64.12,
+        "di_micro_nll": 0.5451,
+        "di_micro_ece": 0.0166,
+        "ragtruth_skill": 48.45,
+        "when2call_skill": 56.0,
+        "areas_15": {
+          "knowledge": 57.91,
+          "language": 67.43,
+          "retrieval": 84.46,
+          "tools": 78.41,
+          "arts": 64.25
+        },
+        "router_status": "HEALTHY",
+        "router_mean_drift_pct": 1.1772,
+        "router_max_cv": 0.001509,
+        "composite": 78.41
+      }
+    },
+    "stage4b": {
+      "name": "GrandSoup_50D_50C_a35",
+      "metrics": {
+        "name": "GrandSoup_50D_50C_a35",
+        "seeds": "42,43,44",
+        "od_acc": 83.46,
+        "od_cc": 76.17,
+        "od_nll": 0.4443,
+        "od_ece": 0.0264,
+        "od_cov5": 63.14,
+        "jb_acc": 90.71,
+        "jb_cc": 87.27,
+        "jb_nll": 0.2437,
+        "jb_flip": 1.28,
+        "di_15": 71.02,
+        "di_strict": 65.69,
+        "di_micro_nll": 0.5421,
+        "di_micro_ece": 0.0299,
+        "ragtruth_skill": 50.12,
+        "when2call_skill": 62.67,
+        "areas_15": {
+          "knowledge": 58.69,
+          "language": 67.39,
+          "retrieval": 85.05,
+          "tools": 81.68,
+          "arts": 64.73
+        },
+        "router_status": "HEALTHY",
+        "router_mean_drift_pct": 1.803,
+        "router_max_cv": 0.001848,
+        "composite": 78.69,
+        "delta_vs_stage4a_composite": 0.28
+      }
+    },
+    "stage5b_v1": {
+      "name": "stage5b_pure_sft_v1",
+      "metrics": {
+        "name": "stage5b_pure_sft_rawT1",
+        "seeds": "42,43,44",
+        "od_acc": 82.99,
+        "od_cc": 75.69,
+        "od_nll": 0.4934,
+        "od_ece": 0.0593,
+        "od_cov5": 59.35,
+        "jb_acc": 90.61,
+        "jb_cc": 87.06,
+        "jb_nll": 0.2782,
+        "jb_flip": 1.76,
+        "di_15": 70.32,
+        "di_strict": 65.04,
+        "di_micro_nll": 0.595,
+        "di_micro_ece": 0.0618,
+        "ragtruth_skill": 49.97,
+        "when2call_skill": 63.11,
+        "banking77_skill": 76.54,
+        "clinc150_skill": 85.84,
+        "areas_15": {
+          "knowledge": 55.59,
+          "language": 68.13,
+          "retrieval": 85.39,
+          "tools": 82.0,
+          "arts": 62.59
+        },
+        "tasks_15": {
+          "mmlu_pro": {
+            "skill": 63.45,
+            "acc": 67.5,
+            "ece": 0.0779
+          },
+          "bbh": {
+            "skill": 62.31,
+            "acc": 74.0,
+            "ece": 0.0838
+          },
+          "winogrande": {
+            "skill": 64.0,
+            "acc": 82.0,
+            "ece": 0.0959
+          },
+          "gsm8k": {
+            "skill": 77.78,
+            "acc": 83.33,
+            "ece": 0.0919
+          },
+          "musr": {
+            "skill": 43.03,
+            "acc": 64.17,
+            "ece": 0.1765
+          },
+          "gpqa": {
+            "skill": 24.58,
+            "acc": 43.43,
+            "ece": 0.1848
+          },
+          "anli": {
+            "skill": 60.49,
+            "acc": 74.0,
+            "ece": 0.1508
+          },
+          "hellaswag": {
+            "skill": 90.89,
+            "acc": 93.17,
+            "ece": 0.0238
+          },
+          "ragtruth": {
+            "skill": 49.97,
+            "acc": 83.67,
+            "ece": 0.0175
+          },
+          "boolq": {
+            "skill": 84.0,
+            "acc": 92.0,
+            "ece": 0.0323
+          },
+          "banking77": {
+            "skill": 76.54,
+            "acc": 77.17,
+            "ece": 0.1601
+          },
+          "clinc150": {
+            "skill": 85.84,
+            "acc": 89.5,
+            "ece": 0.0743
+          },
+          "hover": {
+            "skill": 0.0,
+            "acc": 37.17,
+            "ece": 0.4103
+          },
+          "bright": {
+            "skill": 93.78,
+            "acc": 95.33,
+            "ece": 0.035
+          },
+          "bfcl": {
+            "skill": 97.75,
+            "acc": 98.33,
+            "ece": 0.0187
+          },
+          "when2call": {
+            "skill": 63.11,
+            "acc": 72.33,
+            "ece": 0.173
+          },
+          "new_yorker": {
+            "skill": 62.59,
+            "acc": 70.08,
+            "ece": 0.0862
+          }
+        },
+        "router_status": "HEALTHY",
+        "router_mean_drift_pct": 1.4515,
+        "router_max_cv": 0.001551,
+        "composite": 78.179,
+        "combined_ece": 0.06055,
+        "temperature_mode": "raw_T1",
+        "calibration_temps": {
+          "calibration_temperature": 1.0,
+          "calibration_temperatures": null
+        }
+      }
+    }
+  },
+  "di_041_gemma4_26b_peers": [
+    {
+      "name": "Strands Decider v2 26B-A4B",
+      "kind": "full fine-tune",
+      "full_score_v": 66.53,
+      "public_score": 68.98,
+      "ece": 0.014,
+      "areas": {
+        "knowledge": 60.1,
+        "language": 69.87,
+        "retrieval": 70.41,
+        "tools": 84.64,
+        "arts": 58.16
+      }
+    },
+    {
+      "name": "KnowLine 26B-A4B Gen2.5",
+      "kind": "LoRA",
+      "full_score_v": 64.57,
+      "public_score": 68.21,
+      "ece": 0.0194,
+      "areas": {
+        "knowledge": 55.08,
+        "language": 71.19,
+        "retrieval": 70.91,
+        "tools": 83.3,
+        "arts": 61.43
+      }
+    },
+    {
+      "name": "Nirnaya Turbo 1.0",
+      "kind": "full fine-tune",
+      "full_score_v": 63.83,
+      "public_score": 61.78,
+      "ece": 0.064,
+      "areas": {
+        "knowledge": 51.03,
+        "language": 63.53,
+        "retrieval": 63.88,
+        "tools": 81.07,
+        "arts": 45.61
+      }
+    },
+    {
+      "name": "Xor 26B-A4B v1.2",
+      "kind": "LoRA",
+      "full_score_v": 59.44,
+      "public_score": 59.46,
+      "ece": 0.0676,
+      "areas": {
+        "knowledge": 45.49,
+        "language": 63.22,
+        "retrieval": 64.84,
+        "tools": 72.17,
+        "arts": 51.86
+      }
+    },
+    {
+      "name": "span-02 (Gemma 4 26B-A4B)",
+      "kind": "full fine-tune",
+      "full_score_v": 59.07,
+      "public_score": 63.62,
+      "ece": 0.114,
+      "areas": {
+        "knowledge": 51.97,
+        "language": 65.25,
+        "retrieval": 65.54,
+        "tools": 83.91,
+        "arts": 48.63
+      }
+    },
+    {
+      "name": "Shisa DE-2.1 (repeat)",
+      "kind": "LoRA",
+      "full_score_v": 58.84,
+      "public_score": 59.23,
+      "ece": 0.1646,
+      "areas": {
+        "knowledge": 47.27,
+        "language": 61.93,
+        "retrieval": 64.79,
+        "tools": 76.27,
+        "arts": 40.86
+      }
+    }
+  ],
+  "min_free_gb_during_stage5v2": 55.4,
+  "free_gb_after_stage5v2": 107.1
+}

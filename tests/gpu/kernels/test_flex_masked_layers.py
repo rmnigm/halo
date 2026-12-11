@@ -12,6 +12,7 @@ from torch.nn.attention.flex_attention import flex_attention
 from transformers import Gemma4ForCausalLM, Gemma4TextConfig, Step3p7Config, Step3p7ForConditionalGeneration
 
 from halo.hardware import is_blackwell_gpu
+from halo.kernels import wide_head_tiled
 from halo.models.attention import sdpa_flex_sliding
 from halo.models.attention.backend_setup import patch_sdpa_for_wide_heads
 from halo.models.attention.bidirectional import apply_bidirectional_attention
@@ -261,11 +262,11 @@ def test_gemma4_packed_globals_match_sdpa(batch: dict, varlen_calls: int):
     candidate = _gemma4(name).float()
     candidate.load_state_dict(reference.state_dict())
     calls = []
-    varlen = _counting(sdpa_flex_sliding._varlen_attention, calls)
+    varlen = _counting(sdpa_flex_sliding.wide_head_varlen_attention, calls)
     with (
         patch.object(sdpa_flex_sliding, "MATMUL_GLOBAL_BUDGET_BYTES", 0),
         patch.object(sdpa_flex_sliding, "_compiled_flex", flex_attention),
-        patch.object(sdpa_flex_sliding, "_varlen_attention", varlen),
+        patch.object(sdpa_flex_sliding, "wide_head_varlen_attention", varlen),
     ):
         loss, grads = _loss_and_grads(candidate, batch)
     ref_loss, ref_grads = _loss_and_grads(reference, batch)
@@ -293,8 +294,8 @@ def test_gemma4_noncausal_packed_row_matches_documents_alone(lengths: list[int])
         patch.object(sdpa_flex_sliding, "_compiled_flex", flex_attention),
         patch.object(
             sdpa_flex_sliding,
-            "_varlen_attention",
-            _counting(sdpa_flex_sliding._varlen_attention, calls),
+            "wide_head_varlen_attention",
+            _counting(sdpa_flex_sliding.wide_head_varlen_attention, calls),
         ),
     ):
         packed = model.model(
@@ -328,8 +329,8 @@ def test_a_warmed_gemma4_past_the_budget_runs_without_compiling():
         patch.object(sdpa_flex_sliding, "MATMUL_GLOBAL_BUDGET_BYTES", 0),
         patch.object(
             sdpa_flex_sliding,
-            "_varlen_attention",
-            _counting(sdpa_flex_sliding._varlen_attention, calls),
+            "wide_head_varlen_attention",
+            _counting(sdpa_flex_sliding.wide_head_varlen_attention, calls),
         ),
     ):
         for lengths in ([300, 150, 40], [129, 1, 64], [700, 5]):
@@ -401,8 +402,8 @@ def test_gemma4_global_shapes_match_fp64_no_worse_than_sdpa(causal: bool):
         patch.object(sdpa_flex_sliding, "MATMUL_GLOBAL_BUDGET_BYTES", 0),
         patch.object(
             sdpa_flex_sliding,
-            "_varlen_attention",
-            _counting(sdpa_flex_sliding._varlen_attention, calls),
+            "wide_head_varlen_attention",
+            _counting(sdpa_flex_sliding.wide_head_varlen_attention, calls),
         ),
     ):
         out, _ = sdpa_flex_sliding.flex_sliding_attention(
@@ -446,8 +447,8 @@ def test_gemma4_global_documents_are_isolated_bitwise():
 
 
 def test_gemma4_global_packed_mask_matches_fp64(causal: bool):
-    """Compact O(T) ``PackedDocumentMask`` + per-document ``_varlen_attention`` matches fp64 no worse than
-    mem-efficient SDPA on Gemma 4's ``d=512`` GQA shape."""
+    """Compact O(T) ``PackedDocumentMask`` + bucketed Q-tiled ``wide_head_varlen_attention`` (with forced multi-tile
+    Q-tiling) matches fp64 no worse than mem-efficient SDPA on Gemma 4's ``d=512`` GQA shape."""
     rows = [[1500, 900, 1200, 496], [4000, 96]]
     group, seq, dim, scale = 8, 4096, 512, 1.0
     generator = torch.Generator(device="cuda").manual_seed(7)
@@ -465,9 +466,10 @@ def test_gemma4_global_packed_mask_matches_fp64(causal: bool):
     expected.backward(grad.double())
     expected_grads = (q64.grad, k64.grad, v64.grad)
 
-    out, _ = sdpa_flex_sliding.flex_sliding_attention(
-        causal_attention(group, 1, dim, scale), q, k, v, packed_mask, scaling=scale
-    )
+    with patch.object(wide_head_tiled, "TILE_SCORES_BUDGET_BYTES", 32 * 2**20):
+        out, _ = sdpa_flex_sliding.flex_sliding_attention(
+            causal_attention(group, 1, dim, scale), q, k, v, packed_mask, scaling=scale
+        )
     out.backward(grad)
     varlen = _errors(out, (q.grad, k.grad, v.grad), expected, expected_grads)
 
@@ -480,6 +482,118 @@ def test_gemma4_global_packed_mask_matches_fp64(causal: bool):
     sdpa = _errors(ref, (q2.grad, k2.grad, v2.grad), expected, expected_grads)
     for label, got, floor in zip(("output", "dq", "dk", "dv"), varlen, sdpa, strict=True):
         assert got <= 1.5 * floor + 1e-4, f"{label}: packed_mask {got:.2e} against SDPA's {floor:.2e}"
+
+
+def _legacy_efficient_varlen(
+    q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, cu_seqlens: torch.Tensor, max_len: int, scale: float
+) -> tuple[torch.Tensor, tuple[torch.Tensor, ...]]:
+    """Legacy mem-efficient SM80 varlen kernel (``fmha_cutlassF/B_..._sm80``) used only as a benchmark baseline."""
+    batch, heads, seq, dim = q.shape
+    group = heads // k.shape[1]
+    q_t = q.transpose(1, 2).reshape(1, batch * seq, heads, dim).contiguous()
+    k_t = k.transpose(1, 2).repeat_interleave(group, dim=2).reshape(1, batch * seq, heads, dim).contiguous()
+    v_t = v.transpose(1, 2).repeat_interleave(group, dim=2).reshape(1, batch * seq, heads, dim).contiguous()
+    out, lse, seed, offset, *_ = torch.ops.aten._efficient_attention_forward(
+        q_t, k_t, v_t, None, cu_seqlens, cu_seqlens, max_len, max_len, 0.0, 0, compute_log_sumexp=True, scale=scale
+    )
+    return out, (q_t, k_t, v_t, out, lse, seed, offset)
+
+
+def test_gemma4_global_varlen_microbench_vs_sm80_efficient():
+    """Microbenchmark Gemma 4 26B-A4B Decision SFT global layer (``H=16, kv_H=2, D=512, bs=32, T~28k, non-causal``)
+    comparing bucketed Q-tiled Tensor-Core attention against legacy ``fmha_cutlassB_sm80``."""
+    # Realistic Decision SFT corpus lengths (32 docs, mean=884, p50=652, p95=2442, max=3811, T=28,288).
+    lengths = [
+        3811,
+        2580,
+        2442,
+        2110,
+        1890,
+        1640,
+        1480,
+        1320,
+        1190,
+        1080,
+        990,
+        910,
+        840,
+        780,
+        720,
+        670,
+        635,
+        600,
+        570,
+        540,
+        510,
+        480,
+        450,
+        420,
+        390,
+        360,
+        330,
+        300,
+        270,
+        240,
+        200,
+        180,
+    ]
+    seq = sum(lengths)
+    heads, kv_heads, dim, scale = 16, 2, 512, 1.0
+    max_len = max(lengths)
+    cu = torch.tensor([0, *torch.tensor(lengths).cumsum(0).tolist()], dtype=torch.int32, device="cuda")
+    doc_start, doc_end = build_packed_document_bounds(None, batch_size=1, seq_len=seq, device=cu.device, cu_seqlens=cu)
+    packed_mask = build_packed_document_mask(
+        doc_start, doc_end, causal=False, sliding_window=None, cu_seqlens=cu, max_len=max_len
+    )
+    buckets = packed_mask.document_buckets()
+    assert buckets is not None
+
+    generator = torch.Generator(device="cuda").manual_seed(0)
+    q0 = _rms_normed(1, heads, seq, dim, generator=generator)
+    k0 = _rms_normed(1, kv_heads, seq, dim, generator=generator)
+    v0 = _rms_normed(1, kv_heads, seq, dim, generator=generator)
+    grad = torch.randn(1, seq, heads, dim, device="cuda", generator=generator).bfloat16()
+    wide_head_tiled.warm_wide_head_tiled_kernels(torch.bfloat16, q0.device)
+
+    def _time_ms(fn, *, warmup: int = 2, iters: int = 5) -> float:
+        for _ in range(warmup):
+            fn()
+        torch.cuda.synchronize()
+        start_ev = torch.cuda.Event(enable_timing=True)
+        end_ev = torch.cuda.Event(enable_timing=True)
+        start_ev.record()
+        for _ in range(iters):
+            fn()
+        end_ev.record()
+        torch.cuda.synchronize()
+        return start_ev.elapsed_time(end_ev) / iters
+
+    def _run_new():
+        q = q0.detach().requires_grad_()
+        k = k0.detach().requires_grad_()
+        v = v0.detach().requires_grad_()
+        out = wide_head_tiled.wide_head_varlen_attention(q, k, v, cu, scale, causal=False, buckets=buckets)
+        out.backward(grad)
+        return out
+
+    def _run_legacy():
+        out, saved = _legacy_efficient_varlen(q0, k0, v0, cu, max_len, scale)
+        q_t, k_t, v_t, out_t, lse, seed, offset = saved
+        torch.ops.aten._efficient_attention_backward(
+            grad, q_t, k_t, v_t, None, out_t, cu, cu, max_len, max_len, lse, 0.0, seed, offset, 0, False, scale=scale
+        )
+        return out
+
+    new_ms = _time_ms(_run_new)
+    legacy_ms = _time_ms(_run_legacy)
+    speedup = legacy_ms / max(new_ms, 1e-6)
+    print(
+        f"[gemma4_d512_bench] T={seq} docs={len(lengths)} buckets={len(buckets)} "
+        f"new={new_ms:.2f} ms/layer vs legacy_sm80={legacy_ms:.2f} ms/layer ({speedup:.2f}x)",
+        flush=True,
+    )
+    if is_blackwell_gpu():
+        assert new_ms < legacy_ms, f"expected SM103 bucketed kernel ({new_ms:.2f} ms) < sm80 ({legacy_ms:.2f} ms)"
 
 
 def test_gemma4_sliding_fa2_varlen_parity_isolation_and_microbench():
@@ -765,6 +879,11 @@ def run(ctx) -> dict:
         )
     record_check(
         checks, "gemma4_global_documents_are_isolated_bitwise", test_gemma4_global_documents_are_isolated_bitwise
+    )
+    record_check(
+        checks,
+        "gemma4_global_varlen_microbench_vs_sm80_efficient",
+        test_gemma4_global_varlen_microbench_vs_sm80_efficient,
     )
     record_check(
         checks,

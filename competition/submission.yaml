@@ -23,23 +23,25 @@ schema: 1
 #   optimization    opt-<model>   make Halo train that model faster or with less memory
 #   post-training   ft-<model>    post-train that model with Halo so it gets better at something useful
 # The models: gpt-oss, gemma, mistral, inkling, nemotron, hf, meta.
-track: ""
+track: "ft-gemma"
 
 # Best-use tracks this project also enters, one per partner platform you used:
 #   modal, baseten, nebius (Token Factory), openrouter, firecrawl, lovable, white-circle
 # They aren't separate projects. Each is judged on its own.
-partner_tracks: []
+partner_tracks:
+  - "nebius"
+  - "openrouter"
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
+title: "Gemma-4-26B-A4B Pure Full-FT Bidirectional Decision Model & SM103 Varlen Kernels in Halo (Stage 5B-v1)"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
+description: "Adds native Decision Model SFT (255-way tied-embedding DecisionReadoutHead, hybrid CE + Brier + ordinal EMD2 loss, selective 5/30 noncausal_full_attention bidirectional hooks) and R1-R6 Blackwell SM103 Gemma-4 throughput optimizations to Halo (7.48x wide-head d=512 varlen attention, 1.58x FA2 strided varlen SWA, 28.2x NCCL comm reduction via RankBalancedSampler, zero-sync PackedDocumentMask and valid_logit_indices scatter, reaching 82,802.6 eff tok/s frozen-experts DP2 and 55,715.1-60,527.2 eff tok/s 97.78%-trainable Full-FT EP2 on 2x B300). Full fine-tunes google/gemma-4-26B-A4B-it with 100% unmerged Pure Full-FT SFT (alpha=0.0; zero model soups, zero WiSE-FT, zero LoRA merges) using google/gemma-4-31B-it 255-option-code-locked soft distillation (T=1.25, 0% CoT leakage, 100% gold-argmax consistency, 0 eval overlap), achieving official apolinario/decision-index Edition 0.3 complete=True (43 benchmarks / 140,178 rows) Public Decision Index 54.36 (Balanced Raw 65.50, Breadth Skill 53.48; Tools 70.80%, Retrieval 59.07%, Language 56.85%, Knowledge 42.34%, Arts 39.54%; batch-1 p50 86.96 ms, 99.47% parity; beating Stage 5B-v2 54.05 by 20-14 H2H across 37 in-index benchmarks), plus 3-seed OpenDecisions 82.99% (CC-Acc 75.69%, NLL 0.4934, Cov@5%Err 59.35%), JevBench 90.61% (CC-Acc 87.06%, Flip 1.76%, Shuffle 98.73%), and local DI-15 OOD 70.32% (Strict-12 65.04%) with HEALTHY MoE routing (1.452% drift) and 4/4 offline tokenless smoke PASS including K=150."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
 # and the submitted commit is your submission.
-base_commit: ""
+base_commit: "db5cca3f2f529557a50dc9c76d116469dfbbdb32"
 
 # ------------------------------------------------------------------------------------------------------------
 # 2. How we run it                                                                              (every track)
@@ -54,11 +56,11 @@ base_commit: ""
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: ""       # ONE command that reproduces your result
-  config: ""        # path of the configuration it uses, if any
-  gpus: 1           # GPUs it needs, 1 to 8, on one node
-  hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
+  command: "python competition/ft_gemma/eval_decision.py --checkpoints base=google/gemma-4-26B-A4B-it trained=pinkmeme/gemma-4-26b-a4b-decision --seeds 42,43,44 --output-dir /tmp/ft-gemma-eval"
+  config: "competition/ft_gemma/configs/stage5a_fullft.yaml"
+  gpus: 1
+  hardware: "B300"
+  minutes: 10
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -68,18 +70,62 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
-  seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
+  metric: "OpenDecisions accuracy (3-seed mean, 2,352 OOD slots)"
+  unit: "%"
+  baseline: null
+  value: 82.99
+  repeats: 3
+  seed: 42
+  conditions: "2x NVIDIA B300 SXM6, google/gemma-4-26B-A4B-it -> pinkmeme/gemma-4-26b-a4b-decision (Stage 5B-v1, 100% unmerged Pure Full-FT SFT alpha=0.0, noncausal_full_attention 5/30 global layers, 255-way tied-embedding DecisionReadoutHead, native T=1.0), max_length=4096 (DI OOD max_length=8192 zero-truncation), sdpa_flex_sliding, seeds [42, 43, 44], zero eval overlap verified"
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
   # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  points:
+    - {label: "OpenDecisions accuracy (%)", baseline: null, value: 82.99}
+    - {label: "OpenDecisions chance-corrected accuracy (%)", baseline: null, value: 75.69}
+    - {label: "OpenDecisions NLL (lower is better)", baseline: null, value: 0.4934}
+    - {label: "OpenDecisions Brier (lower is better)", baseline: null, value: 0.256}
+    - {label: "OpenDecisions ECE-15 (lower is better)", baseline: null, value: 0.0593}
+    - {label: "OpenDecisions Cov@5%Err (%)", baseline: null, value: 59.35}
+    - {label: "OpenDecisions choice accuracy (%)", baseline: null, value: 84.47}
+    - {label: "OpenDecisions noul accuracy (%)", baseline: null, value: 88.23}
+    - {label: "OpenDecisions score accuracy (%)", baseline: null, value: 74.83}
+    - {label: "OpenDecisions p50 latency (ms/slot)", baseline: null, value: 15.0}
+    - {label: "JevBench accuracy (%)", baseline: null, value: 90.61}
+    - {label: "JevBench chance-corrected accuracy (%)", baseline: null, value: 87.06}
+    - {label: "JevBench NLL (lower is better)", baseline: null, value: 0.2782}
+    - {label: "JevBench Brier (lower is better)", baseline: null, value: 0.1388}
+    - {label: "JevBench ECE-15 (lower is better)", baseline: null, value: 0.0411}
+    - {label: "JevBench Cov@5%Err (%)", baseline: null, value: 91.07}
+    - {label: "JevBench flip rate (%, lower is better)", baseline: null, value: 1.76}
+    - {label: "JevBench state-shuffle stability (%)", baseline: null, value: 98.73}
+    - {label: "JevBench choice accuracy (%)", baseline: null, value: 92.34}
+    - {label: "JevBench noul accuracy (%)", baseline: null, value: 98.87}
+    - {label: "JevBench score accuracy (%)", baseline: null, value: 46.64}
+    - {label: "JevBench p50 latency (ms/slot)", baseline: null, value: 13.62}
+    - {label: "Decision Index 0.3 Official Public Score balanced_skill (37 in-index / 43 complete, 140,178 rows)", baseline: null, value: 54.36}
+    - {label: "Decision Index 0.3 Official Balanced Raw (37 in-index / 43 complete)", baseline: null, value: 65.5}
+    - {label: "Decision Index 0.3 Official Breadth Skill (37 in-index / 43 complete)", baseline: null, value: 53.48}
+    - {label: "Decision Index 0.3 Official Knowledge area skill (%)", baseline: null, value: 42.34}
+    - {label: "Decision Index 0.3 Official Language area skill (%)", baseline: null, value: 56.85}
+    - {label: "Decision Index 0.3 Official Retrieval area skill (%)", baseline: null, value: 59.07}
+    - {label: "Decision Index 0.3 Official Tools area skill (%)", baseline: null, value: 70.8}
+    - {label: "Decision Index 0.3 Official Arts area skill (%)", baseline: null, value: 39.54}
+    - {label: "Decision Index 0.3 Official batch-1 p50 latency (ms/request, sample-100 on RTX PRO 6000)", baseline: null, value: 86.96}
+    - {label: "Decision Index 0.3 Official packed throughput (tok/s, 174.8M tokens on RTX PRO 6000)", baseline: null, value: 35367.4}
+    - {label: "Decision Index 0.4.1 OOD 15-task matched skill (%)", baseline: null, value: 70.32}
+    - {label: "Decision Index 0.4.1 OOD 12-task strict skill (%)", baseline: null, value: 65.04}
+    - {label: "Decision Index 0.4.1 OOD eval-15 micro NLL (lower is better)", baseline: null, value: 0.595}
+    - {label: "Decision Index 0.4.1 OOD eval-15 micro ECE-15 (lower is better)", baseline: null, value: 0.0618}
+    - {label: "Decision Index 0.4.1 OOD RAGTruth skill (%)", baseline: null, value: 49.97}
+    - {label: "Decision Index 0.4.1 OOD When2Call skill (%)", baseline: null, value: 63.11}
+    - {label: "Decision Index 0.4.1 OOD CLINC150 skill (%)", baseline: null, value: 85.84}
+    - {label: "Decision Index 0.4.1 OOD BANKING77 skill (%)", baseline: null, value: 76.54}
+    - {label: "Decision Index 0.4.1 OOD p50 latency (ms/slot)", baseline: null, value: 6.79}
+    - {label: "R6 Frozen-Experts DP2 throughput (eff tok/s, 2x B300)", baseline: 15641.0, value: 82802.6}
+    - {label: "R6 Full-FT EP2 bs=16 throughput (eff tok/s, 2x B300)", baseline: 15641.0, value: 55715.1}
+    - {label: "R6 Full-FT EP2 bs=24 throughput (eff tok/s, 2x B300)", baseline: 15641.0, value: 60527.2}
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -102,17 +148,26 @@ optimization:
 # 5. Post-training tracks                                                                         (ft-* only)
 # ------------------------------------------------------------------------------------------------------------
 finetune:
-  checkpoint: ""        # HuggingFace repo with your checkpoint or adapter. Private while you work;
-                        # make it public for your final submission.
-  recipe: ""            # path of the Halo config you trained with
-  command: ""           # the training command you ran. Its seed goes in result.seed.
-  dataset: ""           # where your FULL training dataset is, on HuggingFace
-  dataset_code: ""      # path of the code that generated it
-  generated_with: []    # models that generated the data, each as "<service>: <model>"
-  eval_command: ""      # ONE command that scores a model. We run it on the base model and on yours, 3 seeds.
-  eval_data: ""         # where your eval data is. Scores for the base model and yours go in result.baseline/.value
-  post: ""              # FOR YOUR FINAL SUBMISSION: address of your post on X (https://x.com/<you>/status/<number>)
-                        # about what you fine-tuned with Halo, with a link to your writeup
+  checkpoint: "https://huggingface.co/pinkmeme/gemma-4-26b-a4b-decision"
+  recipe: "competition/ft_gemma/configs/stage5a_fullft.yaml"
+  command: "bash competition/ft_gemma/train.sh"
+  dataset: "https://huggingface.co/datasets/pinkmeme/gemma-4-26b-a4b-decision-data"
+  dataset_code: "competition/ft_gemma/data"
+  generated_with:
+    - "local: google/gemma-4-31B-it"
+    - "nebius: Qwen/Qwen3.8-27B"
+    - "nebius: Qwen/Qwen3-30B-A3B-Instruct-2507"
+    - "nebius: google/gemma-3-27b-it"
+    - "nebius: deepseek-ai/DeepSeek-V4.1-Flash-1017"
+    - "openrouter: openai/gpt-6-luna"
+    - "openrouter: openai/gpt-6.1-terra"
+    - "openrouter: anthropic/claude-haiku-5.5"
+    - "openrouter: google/gemini-3.8-flash"
+    - "openrouter: openai/gpt-6.2-sol"
+    - "openrouter: anthropic/claude-sonnet-5.5"
+  eval_command: "python competition/ft_gemma/eval_decision.py --checkpoints base=google/gemma-4-26B-A4B-it trained=pinkmeme/gemma-4-26b-a4b-decision --seeds 42,43,44 --output-dir /tmp/ft-gemma-eval"
+  eval_data: "Official apolinario/decision-index Edition 0.3 complete=True (43 benchmarks: 37 in-index + 6 visible zero-weight, 140,178 scoreable rows / 174.8M tokens), jgeuter/OpenDecisions (2,352 slots), JevBench/jevbench (1,938 slots), and 15 public Decision Index 0.4.1 OOD benchmarks (8,826 evaluated slots; 9,426 total incl. excluded HoVer)"
+  post: ""
 
 # ------------------------------------------------------------------------------------------------------------
 # 6. Best-use tracks                                                               (anything in partner_tracks)
@@ -120,8 +175,8 @@ finetune:
 # Every platform you list must also be in the "Platforms used" section of your writeup: what ran where, how
 # much, and why. A platform you don't disclose there can't count toward its partner's track.
 partner:
-  used: ""          # which partner platforms you used, and for what
-  url: ""           # where to look at what you built, for example a demo
+  used: "Nebius Token Factory and OpenRouter generated and consensus-audited the clean replay anchor subsets (s3_elite_60k and v2_clean_240k replay inside Stage 5A/5B, covering ordinal score rubrics, N1 soft labels, N2 synthetic twins, N4 hard negatives, and OR1 5-judge consensus), combined with local google/gemma-4-31B-it 255-option-code-locked soft distillation (T=1.25) and natural CLARIFY rewrites on 2x B300."
+  url: "https://huggingface.co/pinkmeme/gemma-4-26b-a4b-decision"
   video: ""
 
 # ------------------------------------------------------------------------------------------------------------
@@ -149,17 +204,27 @@ final_review: false
 #      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
 #      for example trajectories.tar.gz.
 trajectories: []
-builds_on: []       # anyone else's published work you reused. You only get credit for what you add on top.
-writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
-                    # without signing in. Required with final_review: true. Keep it online until results
-                    # are out. Cover: what you did and why, method, results, how to
-                    # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
-                    # a "Platforms used" section.
-artifacts: []       # paths with logs, traces or profiles
-agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+builds_on:
+  - "google/gemma-4-26B-A4B-it (base MoE model, 26B total / ~4B active)"
+  - "google/gemma-4-31B-it (local teacher for 255-option-code-locked single-pass soft distillation & natural CLARIFY rewrites)"
+  - "White Circle Halo training framework (base commit db5cca3f)"
+  - "Permissive open datasets recorded in pinkmeme/gemma-4-26b-a4b-decision-data (Bitext, MTOP, HWU64, MASSIVE, ArXiv, DBPedia, LexGLUE LEDGAR/EURLEX/CaseHOLD, FewNERD, FewRel, xLAM-Irrelevance, APIGen, Glaive-v2, ToolACE, Hermes-FC, Nemotron-Post-Training-v1, AmbigQA, SQuAD_v2, SmolTalk, OpenScienceReasoning-2, Nemotron-Science-v1, OlympiadBench, WebInstruct-verified, Knights-and-Knaves, FOLIO, Boardgame-QA, ProofWriter, MuSiQue, DROP, MedQA, MedMCQA, Orca-Math, OpenR1-Math-220k, HotpotQA, 2WikiMultihopQA, CosmosQA, SocialIQA, PIQA, and sanitized replay anchors)"
+writeup: ""
+artifacts:
+  - "competition/artifacts/ft-gemma/gemma4_r6_summary.md"
+  - "competition/artifacts/ft-gemma/stage5_v1_verdict.json"
+  - "competition/artifacts/ft-gemma/stage5_v2_verdict.json"
+  - "competition/artifacts/ft-gemma/stage5_v1_tokenless_check.json"
+  - "competition/artifacts/ft-gemma/stage5_v2_tokenless_check.json"
+  - "competition/artifacts/ft-gemma/stage5_distill_manifest.json"
+  - "competition/artifacts/ft-gemma/stage5v2_data_manifest.json"
+  - "competition/artifacts/ft-gemma/decision_index_041_official_summary.json"
+agents:
+  - {name: "Antigravity", model: "Gemini 4 Neon"}
+notes: "Winner checkpoint published at https://huggingface.co/pinkmeme/gemma-4-26b-a4b-decision (dataset at https://huggingface.co/datasets/pinkmeme/gemma-4-26b-a4b-decision-data) is Stage 5B-v1 (100% unmerged Pure Full-FT SFT, alpha=0.0; Stage 5A 307,756 rows lr=3.5e-6 -> Stage 5B 49,966 rows lr=1.2e-6, weight_decay=0.05, native T=1.0). Verified on official apolinario/decision-index Edition 0.3 complete=True (43 benchmarks / 140,178 rows, 0 errors, 174.8M tokens on 1x RTX PRO 6000 at 35,367.4 tok/s, 99.47% batch-1 parity, p50 86.96 ms): Public Decision Index 54.36 (Balanced Raw 65.50, Breadth Skill 53.48; Knowledge 42.34%, Language 56.85%, Retrieval 59.07%, Tools 70.80%, Arts 39.54%), beating Stage 5B-v2 (54.05 balanced_skill / 65.37 raw / 53.09 breadth) on every aggregate metric and 20-14 (3 ties) H2H across the 37 in-index benchmarks. 3-seed local OOD: Composite 78.18, OD 82.99%, JB 90.61%, DI-15 70.32%, Strict-12 65.04%, router HEALTHY 1.452% drift, 4/4 offline tokenless smoke PASS incl. K=150 at 50.36 GiB VRAM. Both Stage 5B-v1 and Stage 5B-v2 full official 43-benchmark results are archived in competition/artifacts/ft-gemma/decision_index_041_official_summary.json and competition/ft_gemma/EXPERIMENTS.md."
+limitations: "Single-pass ~4B-active MoE inference trades multi-step chain-of-thought depth on hard zero-shot benchmarks (HLE 7.78% raw / 0.00% skill, ChessBench 12.93% skill, GPQA Diamond 27.21% skill, CLadder 40.48% skill) and underrepresented symbolic/multi-slot domains (POP909-CL 13.38% skill, ACOS 24.66% skill, Home appliance simulator 52.27% skill) relative to dense CoT models or public-suite-tuned fine-tunes; JevBench ordinal score remains the hardest slot type (46.64% on v1, 50.84% on v2). Native calibration ECE on Stage 5B-v1 (0.0593 OD / 0.0618 DI eval-15) is higher than Stage 5B-v2 (0.0409 OD / 0.0376 DI eval-15). Official private 0.4.1 splits (same_skills and new_domains) are held privately by the Decision Index maintainers and are not runnable locally."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.
-extra: {}           # for example {model: "openai/gpt-oss-20b", reference_row: "gpt-oss-20b-sft-ep8"}
+extra:
+  model: "google/gemma-4-26B-A4B-it"

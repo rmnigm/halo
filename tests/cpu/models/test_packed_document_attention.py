@@ -1,5 +1,5 @@
-"""Padding-free rows on ``sdpa_flex_sliding``: ``O(T)`` zero-sync ``PackedDocumentMask``, per-document wide-head
-varlen attention (causal and whole-document), FA2 strided varlen SWA, and Gemma 4 packed parity."""
+"""Padding-free rows on ``sdpa_flex_sliding``: ``O(T)`` zero-sync ``PackedDocumentMask``, bucketed Q-tiled wide-head
+varlen attention (causal and whole-document), zero cross-document leakage, and Gemma 4 packed parity."""
 
 from __future__ import annotations
 
@@ -12,6 +12,8 @@ from transformers import Gemma4TextConfig, Gemma4TextModel
 from transformers.masking_utils import create_causal_mask, create_sliding_window_causal_mask
 
 from halo.data.collators.collator_rules import reject_dense_attention_rows
+from halo.kernels import wide_head_tiled
+from halo.kernels.wide_head_tiled import plan_document_buckets, wide_head_varlen_attention
 from halo.models.attention import sdpa_flex_sliding
 from halo.models.attention.bidirectional import apply_bidirectional_attention
 from halo.models.attention.sdpa_flex_sliding import (
@@ -229,36 +231,11 @@ def test_bidirectional_hook_on_sdpa_flex_sliding_allocates_o_t_and_zero_sync():
     assert mask_dict["sliding_attention"].sliding_window == model.config.sliding_window
 
 
-def _fake_varlen_attention(recorded: list[tuple[list[int], int, float, bool]]):
-    """Differentiable CPU stand-in for ``_VarlenAttention`` (``aten._efficient_attention_forward`` is CUDA-only)."""
-
-    class _FakeVarlen:
-        @staticmethod
-        def apply(q, k, v, cu_seqlens: torch.Tensor, max_len: int, scale: float, causal: bool) -> torch.Tensor:
-            cu_list = cu_seqlens.tolist()
-            recorded.append((cu_list, max_len, scale, causal))
-            q_p, k_p, v_p = (t.as_subclass(torch.Tensor) for t in (q, k, v))
-            outs = []
-            for start, end in zip(cu_list[:-1], cu_list[1:], strict=True):
-                n = end - start
-                qd = q_p[0, start:end].transpose(0, 1)
-                kd = k_p[0, start:end].transpose(0, 1)
-                vd = v_p[0, start:end].transpose(0, 1)
-                scores = (qd @ kd.transpose(-1, -2)) * scale
-                if causal:
-                    pos = torch.arange(n, device=q_p.device)
-                    scores = scores.masked_fill(~(pos[None, :] <= pos[:, None]), torch.finfo(scores.dtype).min)
-                outs.append((scores.softmax(dim=-1) @ vd).transpose(0, 1))
-            return torch.cat(outs, dim=0).unsqueeze(0)
-
-    return _FakeVarlen
-
-
 @pytest.mark.parametrize("causal", [True, False])
 @pytest.mark.parametrize("use_packed_mask", [True, False])
 def test_wide_head_packed_row_runs_per_document_varlen(causal: bool, use_packed_mask: bool):
-    """Wide-head packed rows dispatch to per-document ``_varlen_attention`` (both causal and non-causal, via
-    ``PackedDocumentMask`` or dense 4-D mask past budget) with exact forward and backward parity."""
+    """Wide-head packed rows run bucketed Q-tiled varlen attention (both causal and non-causal, via PackedDocumentMask
+    or dense 4-D mask past budget) and match eager attention forward and backward."""
     heads, kv_heads, dim, scaling = 4, 2, 512, 0.05
     lengths = [19, 7, 33, 1, 14]
     seq = sum(lengths)
@@ -266,8 +243,8 @@ def test_wide_head_packed_row_runs_per_document_varlen(causal: bool, use_packed_
     base = [torch.randn(1, h, seq, dim, generator=gen) for h in (heads, kv_heads, kv_heads)]
     grad_out = torch.randn(1, seq, heads, dim, generator=gen)
     dense_mask = _document_mask(lengths, causal=causal)
-    cu = torch.tensor([0, *torch.tensor(lengths).cumsum(0).tolist()], dtype=torch.int32)
     if use_packed_mask:
+        cu = torch.tensor([0, *torch.tensor(lengths).cumsum(0).tolist()], dtype=torch.int32)
         doc_start, doc_end = build_packed_document_bounds(
             None, batch_size=1, seq_len=seq, device=base[0].device, cu_seqlens=cu
         )
@@ -281,10 +258,16 @@ def test_wide_head_packed_row_runs_per_document_varlen(causal: bool, use_packed_
 
     got = [t.clone().requires_grad_(True) for t in base]
     ref = [t.clone().requires_grad_(True) for t in base]
-    recorded: list[tuple[list[int], int, float, bool]] = []
+    calls = []
+    orig = sdpa_flex_sliding.wide_head_varlen_attention
+
+    def spy(*args, **kwargs):
+        calls.append(1)
+        return orig(*args, **kwargs)
+
     with (
         patch.object(sdpa_flex_sliding, "MATMUL_GLOBAL_BUDGET_BYTES", 0),
-        patch.object(sdpa_flex_sliding, "_VarlenAttention", _fake_varlen_attention(recorded)),
+        patch.object(sdpa_flex_sliding, "wide_head_varlen_attention", spy),
         patch.object(sdpa_flex_sliding, "ALL_ATTENTION_FUNCTIONS", {}),  # any SDPA fallback raises KeyError
     ):
         out, _ = flex_sliding_on_cpu(module, *got, attn_mask, scaling=scaling)
@@ -292,10 +275,141 @@ def test_wide_head_packed_row_runs_per_document_varlen(causal: bool, use_packed_
     expected = _eager_attention(*ref, dense_mask, scaling)
     expected.backward(grad_out)
 
-    assert recorded == [(cu.tolist(), max(lengths), scaling, causal)]
+    assert calls == [1], "must dispatch to bucketed wide_head_varlen_attention"
     torch.testing.assert_close(out, expected, atol=1e-4, rtol=1e-4)
     for g, r in zip(got, ref, strict=True):
         torch.testing.assert_close(g.grad, r.grad, atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.parametrize("causal", [True, False])
+@pytest.mark.parametrize(
+    "rows",
+    [
+        [[64]],  # single aligned doc (identity fast path)
+        [[21]],  # single unaligned doc
+        [[70, 13, 35, 1, 22]],  # ragged multi-doc across multiple buckets
+        [[25, 7], [12, 20]],  # B=2 with differing per-row splits
+    ],
+    ids=["single_aligned", "single_unaligned", "ragged_multi_doc", "multi_row_batch"],
+)
+def test_wide_head_varlen_attention_parity_and_q_tiling(causal: bool, rows: list[list[int]]):
+    """Exact FP32 fwd + bwd parity vs eager across single doc, ragged multi-doc, multi-row batch, and forced
+    multi-tile Q-tiling."""
+    batch, seq = len(rows), sum(rows[0])
+    heads, kv_heads, dim, scale = 8, 2, 64, 0.125
+    gen = torch.Generator().manual_seed(17 + batch + seq)
+    base = [torch.randn(batch, h, seq, dim, generator=gen) for h in (heads, kv_heads, kv_heads)]
+    grad_out = torch.randn(batch, seq, heads, dim, generator=gen)
+    dense_mask = torch.cat([_document_mask(r, causal=causal) for r in rows], dim=0)
+    cu = [0]
+    for r in rows:
+        for length in r:
+            cu.append(cu[-1] + length)
+    cu_seqlens = torch.tensor(cu, dtype=torch.int32)
+
+    ref = [t.clone().requires_grad_(True) for t in base]
+    expected = _eager_attention(*ref, dense_mask, scale)
+    expected.backward(grad_out)
+
+    # Force multi-tile Q-tiling (q_tile=16) so documents > 16 tokens exercise multi-tile dK/dV accumulation.
+    got = [t.clone().requires_grad_(True) for t in base]
+    with (
+        patch.object(wide_head_tiled, "TILE_SCORES_BUDGET_BYTES", 1),
+        patch.object(wide_head_tiled, "_MIN_Q_TILE", 16),
+    ):
+        out = wide_head_varlen_attention(*got, cu_seqlens, scale, causal=causal)
+    out.backward(grad_out)
+
+    torch.testing.assert_close(out, expected, atol=1e-4, rtol=1e-4)
+    for g, r in zip(got, ref, strict=True):
+        torch.testing.assert_close(g.grad, r.grad, atol=1e-4, rtol=1e-4)
+
+
+@pytest.mark.parametrize("causal", [True, False])
+def test_wide_head_varlen_k_eq_v_and_partial_grads(causal: bool):
+    """Handles Gemma 4's k_eq_v sharing and partial requires_grad flags (including frozen K/V and no_grad)."""
+    lengths = [18, 9, 27]
+    seq = sum(lengths)
+    cu = torch.tensor([0, 18, 27, 54], dtype=torch.int32)
+    mask = _document_mask(lengths, causal=causal)
+    gen = torch.Generator().manual_seed(99)
+    q0 = torch.randn(1, 8, seq, 32, generator=gen)
+    kv0 = torch.randn(1, 2, seq, 32, generator=gen)
+    grad_out = torch.randn(1, seq, 8, 32, generator=gen)
+
+    # k is v (shared tensor)
+    q_got, kv_got = q0.clone().requires_grad_(True), kv0.clone().requires_grad_(True)
+    q_ref, kv_ref = q0.clone().requires_grad_(True), kv0.clone().requires_grad_(True)
+    out = wide_head_varlen_attention(q_got, kv_got, kv_got, cu, 0.25, causal=causal)
+    out.backward(grad_out)
+    ref_out = _eager_attention(q_ref, kv_ref, kv_ref, mask, 0.25)
+    ref_out.backward(grad_out)
+    torch.testing.assert_close(out, ref_out, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(q_got.grad, q_ref.grad, atol=1e-4, rtol=1e-4)
+    torch.testing.assert_close(kv_got.grad, kv_ref.grad, atol=1e-4, rtol=1e-4)
+
+    # Partial requires_grad combinations
+    for flags in ((True, False, False), (False, True, False), (False, False, True), (False, False, False)):
+        q = q0.clone().requires_grad_(flags[0])
+        k = kv0.clone().requires_grad_(flags[1])
+        v = torch.randn_like(kv0).requires_grad_(flags[2])
+        res = wide_head_varlen_attention(q, k, v, cu, 0.25, causal=causal)
+        if any(flags):
+            res.backward(grad_out)
+            ref_q, ref_k, ref_v = (t.detach().clone().requires_grad_(f) for t, f in zip((q, k, v), flags, strict=True))
+            _eager_attention(ref_q, ref_k, ref_v, mask, 0.25).backward(grad_out)
+            for got_t, ref_t, flag in zip((q, k, v), (ref_q, ref_k, ref_v), flags, strict=True):
+                if flag:
+                    torch.testing.assert_close(got_t.grad, ref_t.grad, atol=1e-4, rtol=1e-4)
+                else:
+                    assert got_t.grad is None
+        else:
+            assert not res.requires_grad
+
+
+@pytest.mark.parametrize("causal", [True, False])
+def test_wide_head_varlen_zero_cross_document_leak_fwd_and_bwd(causal: bool):
+    """Perturbing doc 0's Q/K/V and grad_out must leave all other documents bitwise identical in fwd and bwd."""
+    lengths = [23, 19, 31]
+    first, seq = lengths[0], sum(lengths)
+    cu = torch.tensor([0, 23, 42, 73], dtype=torch.int32)
+    gen = torch.Generator().manual_seed(42)
+    q = torch.randn(1, 8, seq, 64, generator=gen)
+    k = torch.randn(1, 2, seq, 64, generator=gen)
+    v = torch.randn(1, 2, seq, 64, generator=gen)
+    grad_out = torch.randn(1, seq, 8, 64, generator=gen)
+
+    q1, k1, v1 = (t.clone().requires_grad_(True) for t in (q, k, v))
+    out1 = wide_head_varlen_attention(q1, k1, v1, cu, 0.125, causal=causal)
+    out1.backward(grad_out)
+
+    q2, k2, v2 = (t.clone() for t in (q, k, v))
+    q2[:, :, :first] += 3.5
+    k2[:, :, :first] -= 2.5
+    v2[:, :, :first] *= -4.0
+    grad_out2 = grad_out.clone()
+    grad_out2[:, :first] += 5.0
+    q2.requires_grad_(True)
+    k2.requires_grad_(True)
+    v2.requires_grad_(True)
+    out2 = wide_head_varlen_attention(q2, k2, v2, cu, 0.125, causal=causal)
+    out2.backward(grad_out2)
+
+    assert not torch.equal(out1[:, :first], out2[:, :first]), "premise: doc 0 output must move"
+    assert torch.equal(out1[:, first:], out2[:, first:]), "cross-document forward leak"
+    assert torch.equal(q1.grad[:, :, first:], q2.grad[:, :, first:]), "cross-document dQ leak"
+    assert torch.equal(k1.grad[:, :, first:], k2.grad[:, :, first:]), "cross-document dK leak"
+    assert torch.equal(v1.grad[:, :, first:], v2.grad[:, :, first:]), "cross-document dV leak"
+
+
+def test_plan_document_buckets_validates_and_identifies_uniform():
+    uniform = plan_document_buckets(torch.tensor([0, 32, 64], dtype=torch.int32), batch_size=2, seq_len=32)
+    assert len(uniform) == 1 and uniform[0].is_identity and uniform[0].padded_len == 32
+
+    with pytest.raises(ValueError, match="non-decreasing starting at 0"):
+        plan_document_buckets(torch.tensor([1, 10], dtype=torch.int32), batch_size=1, seq_len=10)
+    with pytest.raises(ValueError, match="expected batch_size"):
+        plan_document_buckets(torch.tensor([0, 8], dtype=torch.int32), batch_size=1, seq_len=10)
 
 
 def test_flex_sliding_mask_causal_packed_allocates_o_t():
@@ -319,6 +433,66 @@ def test_flex_sliding_mask_causal_packed_allocates_o_t():
     assert torch.equal(
         sw_m.to_dense(), _document_mask(lengths, causal=True, sliding_window=model.config.sliding_window)
     )
+
+
+def test_bucket_plan_is_cached_across_global_layers():
+    """All global layers sharing one ``PackedDocumentMask`` reuse the same cached bucket plan (one host read)."""
+    lengths = [24, 13, 31]
+    seq = sum(lengths)
+    cu = torch.tensor([0, 24, 37, 68], dtype=torch.int32)
+    doc_start, doc_end = build_packed_document_bounds(None, batch_size=1, seq_len=seq, device=cu.device, cu_seqlens=cu)
+    packed_mask = build_packed_document_mask(
+        doc_start, doc_end, causal=False, sliding_window=None, cu_seqlens=cu, max_len=31
+    )
+    module = causal_attention(heads=4, kv_heads=2, head_dim=512, scaling=0.05, sliding_window=None)
+    module.is_causal = False
+    q = torch.randn(1, 4, seq, 512)
+    k = torch.randn(1, 2, seq, 512)
+    v = torch.randn(1, 2, seq, 512)
+    plan_calls = []
+    orig_plan = sdpa_flex_sliding.plan_document_buckets
+
+    def spy_plan(*args, **kwargs):
+        plan_calls.append(1)
+        return orig_plan(*args, **kwargs)
+
+    with (
+        patch.object(sdpa_flex_sliding, "plan_document_buckets", spy_plan),
+        patch.object(sdpa_flex_sliding, "ALL_ATTENTION_FUNCTIONS", {}),
+    ):
+        for _ in range(5):
+            flex_sliding_on_cpu(module, q, k, v, packed_mask, scaling=0.05)
+    assert len(plan_calls) == 1, f"expected 1 bucket plan across 5 layers, got {len(plan_calls)}"
+
+
+@pytest.mark.parametrize("causal", [True, False])
+def test_unmasked_wide_head_past_budget_runs_varlen_identity_path(causal: bool):
+    """Unmasked wide-head global calls past ``MATMUL_GLOBAL_BUDGET_BYTES`` use Q-tiled varlen attention (zero SM80
+    SDPA fallback) and match eager attention forward and backward."""
+    heads, kv_heads, seq, dim, scale = 4, 2, 32, 512, 0.05
+    gen = torch.Generator().manual_seed(11)
+    base = [torch.randn(2, h, seq, dim, generator=gen) for h in (heads, kv_heads, kv_heads)]
+    grad_out = torch.randn(2, seq, heads, dim, generator=gen)
+    module = causal_attention(heads=heads, kv_heads=kv_heads, head_dim=dim, scaling=scale, sliding_window=None)
+    module.is_causal = causal
+
+    got = [t.clone().requires_grad_(True) for t in base]
+    ref = [t.clone().requires_grad_(True) for t in base]
+    with (
+        patch.object(sdpa_flex_sliding, "MATMUL_GLOBAL_BUDGET_BYTES", 0),
+        patch.object(sdpa_flex_sliding, "ALL_ATTENTION_FUNCTIONS", {}),
+    ):
+        out, _ = flex_sliding_on_cpu(module, *got, None, scaling=scale, is_causal=causal)
+    out.backward(grad_out)
+
+    mask = torch.ones(2, 1, seq, seq, dtype=torch.bool)
+    if causal:
+        mask = mask.tril()
+    expected = _eager_attention(*ref, mask, scale)
+    expected.backward(grad_out)
+    torch.testing.assert_close(out, expected, atol=1e-4, rtol=1e-4)
+    for g, r in zip(got, ref, strict=True):
+        torch.testing.assert_close(g.grad, r.grad, atol=1e-4, rtol=1e-4)
 
 
 def _tiny_gemma4(attn_implementation: str) -> Gemma4TextModel:

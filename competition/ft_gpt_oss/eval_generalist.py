@@ -10,6 +10,7 @@ import math
 import random
 import re
 import string
+import sys
 import time
 from collections import defaultdict
 from collections.abc import Mapping, Sequence
@@ -417,7 +418,9 @@ def _normalize_eval_row(raw: Mapping[str, Any], idx: int, suite_name: str) -> di
 
 def load_eval_suite(suite_name: str, *, jsonl_path: Path | None = None, limit: int = 0) -> list[dict[str, Any]]:
     raw_rows: list[Mapping[str, Any]] = []
-    if jsonl_path is not None and jsonl_path.is_file():
+    if jsonl_path is not None:
+        if not jsonl_path.is_file():
+            raise FileNotFoundError(f"Requested eval suite JSONL not found: {jsonl_path}")
         with jsonl_path.open("r", encoding="utf-8") as fh:
             raw_rows = [json.loads(line) for line in fh if line.strip()]
     else:
@@ -601,9 +604,7 @@ def _resolve_letter_token_ids(tokenizer: Any) -> list[int]:
         if len(enc) != 1:
             enc = tokenizer.encode(f" {letter}", add_special_tokens=False)
         if len(enc) != 1:
-            raise ValueError(
-                f"Tokenizer does not map option letter {letter!r} to a single token (got {enc!r})."
-            )
+            raise ValueError(f"Tokenizer does not map option letter {letter!r} to a single token (got {enc!r}).")
         ids.append(int(enc[0]))
     return ids
 
@@ -611,7 +612,7 @@ def _resolve_letter_token_ids(tokenizer: Any) -> list[int]:
 def _load_causal_model(checkpoint: str, *, attn_implementation: str, device: str) -> _LoadedCausal:
     t_dev = torch.device(device)
     dtype = torch.bfloat16 if t_dev.type == "cuda" else torch.float32
-    model_config = resolve_build_config(checkpoint)
+    model_config = resolve_build_config(checkpoint, revision=None, trust_remote_code=False)
     sinks_policy = SinksPolicy.LIVE
     selected_attn = _resolve_portable_attn(
         model_config, attn_implementation, dtype=dtype, device=t_dev, sinks_policy=sinks_policy
@@ -663,16 +664,28 @@ def _load_halo_model(checkpoint: str, *, attn_implementation: str, device: str) 
     ensure_fa4_kernel_cache_env()
     t_dev = torch.device(device)
     dtype = torch.bfloat16 if t_dev.type == "cuda" else torch.float32
-    model_config = resolve_build_config(checkpoint)
-    resolved_attn = _resolve_portable_attn(
-        model_config, attn_implementation, dtype=dtype, device=t_dev, sinks_policy=SinksPolicy.LIVE
-    )
-    model, tok, spec = load_decision_model(
-        checkpoint,
-        dtype=dtype,
-        device=t_dev,
-        attn_implementation=resolved_attn,
-    )
+    raw = (attn_implementation or "auto").strip()
+    if raw.lower() == "auto":
+        candidates: tuple[str | None, ...] = (None, "flex_attention", "eager") if t_dev.type == "cuda" else ("eager",)
+    else:
+        candidates = (raw,)
+    last_err: Exception | None = None
+    model = tok = spec = None
+    for cand in candidates:
+        try:
+            model, tok, spec = load_decision_model(
+                checkpoint,
+                dtype=dtype,
+                device=t_dev,
+                attn_implementation=cand,
+            )
+            break
+        except ValueError as exc:
+            last_err = exc
+    if model is None or tok is None or spec is None:
+        raise RuntimeError(
+            f"Failed to load decision model {checkpoint!r} with attn_implementation={attn_implementation!r}: {last_err}"
+        ) from last_err
     if tok.pad_token_id is None:
         tok.pad_token = tok.eos_token
     if (
@@ -747,9 +760,9 @@ def _score_suite_causal(
                 input_ids=input_ids, attention_mask=attention_mask, use_cache=False, logits_to_keep=1
             ).logits[:, -1, :]
         except TypeError:
-            logits_last = loaded.model(
-                input_ids=input_ids, attention_mask=attention_mask, use_cache=False
-            ).logits[:, -1, :]
+            logits_last = loaded.model(input_ids=input_ids, attention_mask=attention_mask, use_cache=False).logits[
+                :, -1, :
+            ]
         picked = logits_last.index_select(-1, loaded.letter_tensor).float().cpu().tolist()
         if loaded.device.type == "cuda":
             torch.cuda.synchronize()
@@ -996,7 +1009,9 @@ def main(argv: list[str] | None = None) -> int:
     seeds = [int(s.strip()) for s in args.seeds.split(",") if s.strip()]
     suites: dict[str, list[dict[str, Any]]] = {}
     if not args.skip_opendecisions:
-        suites["opendecisions"] = load_eval_suite("opendecisions", jsonl_path=args.opendecisions_jsonl, limit=args.limit)
+        suites["opendecisions"] = load_eval_suite(
+            "opendecisions", jsonl_path=args.opendecisions_jsonl, limit=args.limit
+        )
     if not args.skip_jevbench:
         suites["jevbench"] = load_eval_suite("jevbench", jsonl_path=args.jevbench_jsonl, limit=args.limit)
 
@@ -1030,7 +1045,7 @@ def main(argv: list[str] | None = None) -> int:
     md_path = args.output_dir / "eval_report.md"
     json_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     md_path.write_text(render_markdown(report) + "\n", encoding="utf-8")
-    print(render_markdown(report))
+    sys.stdout.write(render_markdown(report) + "\n")
     return 0
 
 

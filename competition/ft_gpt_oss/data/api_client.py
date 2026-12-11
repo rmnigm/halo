@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import os
 from collections.abc import Awaitable, Callable, Iterable, Mapping
 from dataclasses import dataclass, field
@@ -13,6 +14,8 @@ from typing import Any
 import httpx
 
 from competition.ft_gpt_oss.data.common import assert_general_purpose_model
+
+logger = logging.getLogger(__name__)
 
 PROVIDER_BASE_URLS: dict[str, str] = {
     "nebius": "https://api.tokenfactory.nebius.com/v1",
@@ -147,7 +150,9 @@ class ChatAPIClient:
                 last_err = exc
                 if attempt + 1 < self.max_retries:
                     await asyncio.sleep(min(2.0**attempt, 16.0))
-        raise RuntimeError(f"{self.provider}:{model} failed after {self.max_retries} attempts: {last_err}") from last_err
+        raise RuntimeError(
+            f"{self.provider}:{model} failed after {self.max_retries} attempts: {last_err}"
+        ) from last_err
 
 
 def extract_choice_text(response: Mapping[str, Any]) -> str:
@@ -187,8 +192,10 @@ async def _run_batch_item(
             result = await worker_fn(item)
         except BudgetCapExceededError:
             raise
-        except Exception:
+        except Exception as exc:
             stats["errors"] += 1
+            if stats["errors"] <= 3:
+                logger.warning("Batch worker error for item %s: %s", item.get("id", "?"), exc)
             return
         if result is None:
             stats["skipped"] += 1
@@ -227,15 +234,17 @@ async def run_resumable_batch(
     stats = {"already_done": len(completed), "written": 0, "skipped": 0, "errors": 0}
 
     with output_jsonl.open("a", encoding="utf-8") as out_fh:
-        try:
-            await asyncio.gather(
-                *(
-                    _run_batch_item(
-                        item, worker_fn=worker_fn, sem=sem, write_lock=write_lock, out_fh=out_fh, stats=stats
-                    )
-                    for item in pending
-                )
+        tasks = [
+            asyncio.create_task(
+                _run_batch_item(item, worker_fn=worker_fn, sem=sem, write_lock=write_lock, out_fh=out_fh, stats=stats)
             )
+            for item in pending
+        ]
+        try:
+            await asyncio.gather(*tasks)
         except BudgetCapExceededError:
-            pass
+            for task in tasks:
+                if not task.done():
+                    task.cancel()
+            await asyncio.gather(*tasks, return_exceptions=True)
     return stats

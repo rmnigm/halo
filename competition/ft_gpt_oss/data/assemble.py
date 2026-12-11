@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import random
+import sys
 from collections import Counter, defaultdict
 from collections.abc import Iterable
 from pathlib import Path
@@ -17,30 +18,63 @@ from competition.ft_gpt_oss.data.common import iter_jsonl, iter_parquet, normali
 
 # Exact 23-bucket Stage-2 generalist replay quotas (40,000 rows total).
 SOURCE_TO_BUCKET: dict[str, str] = {
-    "tasksource_jev": "p1_tasksource_jev", "deciformer_15k": "p1_deciformer",
-    "helpsteer3": "p3_helpsteer3", "helpsteer2": "p3_helpsteer2", "ultrafeedback": "p3_ultrafeedback",
-    "glaive_function_calling": "p3_glaive", "toolace": "p3_toolace",
-    "faithdial": "p3_faithdial", "faithdial_det_twin": "p3_faithdial",
-    "halueval_qa": "p3_halueval", "halueval_qa_det_twin": "p3_halueval",
-    "wanli": "p3_wanli", "wanli_det_twin": "p3_wanli",
-    "nebius_n2_tool_gatekeeping": "p3_nebius_n2", "nebius_n2_rubric_scoring_0_4": "p3_nebius_n2",
-    "nebius_n2_multi_format_decision": "p3_nebius_n2", "nebius_n2_counterfactual_idk": "p5_idk",
-    "aegis_safety_2": "p5_aegis", "salad_data": "p5_salad", "salad_benign_pair": "p5_salad",
-    "student_self_calibrated_idk": "p5_idk", "gold_dropped_idk": "p5_gold_idk",
-    "procedural_typed_decisions": "p2_procedural", "openr1_math": "p2_math",
-    "if_multi_constraints": "p2_if", "taco_verified": "p2_taco", "taco_verified_mutated_fail": "p2_taco",
-    "glue_stsb": "p4_stsb", "multipico": "p4_multipico",
-    "measuring_hate_speech": "p4_mhs", "civil_comments": "p4_civil_comments",
+    "tasksource_jev": "p1_tasksource_jev",
+    "deciformer_15k": "p1_deciformer",
+    "helpsteer3": "p3_helpsteer3",
+    "helpsteer2": "p3_helpsteer2",
+    "ultrafeedback": "p3_ultrafeedback",
+    "glaive_function_calling": "p3_glaive",
+    "toolace": "p3_toolace",
+    "faithdial": "p3_faithdial",
+    "faithdial_det_twin": "p3_faithdial",
+    "halueval_qa": "p3_halueval",
+    "halueval_qa_det_twin": "p3_halueval",
+    "wanli": "p3_wanli",
+    "wanli_det_twin": "p3_wanli",
+    "nebius_n2_tool_gatekeeping": "p3_nebius_n2",
+    "nebius_n2_rubric_scoring_0_4": "p3_nebius_n2",
+    "nebius_n2_multi_format_decision": "p3_nebius_n2",
+    "nebius_n2_counterfactual_idk": "p5_idk",
+    "aegis_safety_2": "p5_aegis",
+    "salad_data": "p5_salad",
+    "salad_benign_pair": "p5_salad",
+    "student_self_calibrated_idk": "p5_idk",
+    "gold_dropped_idk": "p5_gold_idk",
+    "procedural_typed_decisions": "p2_procedural",
+    "openr1_math": "p2_math",
+    "if_multi_constraints": "p2_if",
+    "taco_verified": "p2_taco",
+    "taco_verified_mutated_fail": "p2_taco",
+    "glue_stsb": "p4_stsb",
+    "multipico": "p4_multipico",
+    "measuring_hate_speech": "p4_mhs",
+    "civil_comments": "p4_civil_comments",
 }
 
 STAGE2_REPLAY_QUOTAS: dict[str, int] = {
-    "p1_tasksource_jev": 13500, "p1_deciformer": 2500,
-    "p3_helpsteer3": 2500, "p3_helpsteer2": 2000, "p3_ultrafeedback": 2500,
-    "p3_glaive": 1600, "p3_toolace": 1200, "p3_faithdial": 1300,
-    "p3_halueval": 1300, "p3_wanli": 600, "p3_nebius_n2": 1000,
-    "p5_aegis": 1600, "p5_salad": 1600, "p5_idk": 1200, "p5_gold_idk": 600,
-    "p2_procedural": 900, "p2_math": 900, "p2_if": 850, "p2_taco": 850,
-    "p4_stsb": 550, "p4_multipico": 450, "p4_mhs": 250, "p4_civil_comments": 250,
+    "p1_tasksource_jev": 13500,
+    "p1_deciformer": 2500,
+    "p3_helpsteer3": 2500,
+    "p3_helpsteer2": 2000,
+    "p3_ultrafeedback": 2500,
+    "p3_glaive": 1600,
+    "p3_toolace": 1200,
+    "p3_faithdial": 1300,
+    "p3_halueval": 1300,
+    "p3_wanli": 600,
+    "p3_nebius_n2": 1000,
+    "p5_aegis": 1600,
+    "p5_salad": 1600,
+    "p5_idk": 1200,
+    "p5_gold_idk": 600,
+    "p2_procedural": 900,
+    "p2_math": 900,
+    "p2_if": 850,
+    "p2_taco": 850,
+    "p4_stsb": 550,
+    "p4_multipico": 450,
+    "p4_mhs": 250,
+    "p4_civil_comments": 250,
 }
 
 
@@ -149,7 +183,14 @@ def assemble_stage1(data_root: Path, output: Path) -> dict[str, Any]:
         ),
     )
     leakage = verify_zero_leakage(output, excluded)
-    return {"stage": "stage1", "output": str(output), "written": written, "dropped": dict(dropped), "leakage": leakage, "sources": dict(sorted(counts.items()))}
+    return {
+        "stage": "stage1",
+        "output": str(output),
+        "written": written,
+        "dropped": dict(dropped),
+        "leakage": leakage,
+        "sources": dict(sorted(counts.items())),
+    }
 
 
 def assemble_stage2(data_root: Path, stage1_parquet: Path, output: Path, *, seed: int = 2026) -> dict[str, Any]:
@@ -215,7 +256,13 @@ def assemble_stage2(data_root: Path, stage1_parquet: Path, output: Path, *, seed
     rng.shuffle(rows)
     written = write_parquet(output, rows)
     leakage = verify_zero_leakage(output, excluded)
-    return {"stage": "stage2", "output": str(output), "written": written, "components": dict(sorted(comp_counts.items())), "leakage": leakage}
+    return {
+        "stage": "stage2",
+        "output": str(output),
+        "written": written,
+        "components": dict(sorted(comp_counts.items())),
+        "leakage": leakage,
+    }
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -238,7 +285,7 @@ def main(argv: list[str] | None = None) -> int:
     else:
         s1 = args.stage1_parquet or (args.data_root / "stage1_train_final.parquet")
         res = assemble_stage2(args.data_root, s1, args.output, seed=args.seed)
-    print(json.dumps(res, indent=2))
+    sys.stdout.write(json.dumps(res, indent=2) + "\n")
     return 0
 
 

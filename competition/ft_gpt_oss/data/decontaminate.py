@@ -8,6 +8,7 @@ import hashlib
 import json
 import pickle
 import re
+import sys
 from collections import defaultdict
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
@@ -28,42 +29,126 @@ _WORD_RE = re.compile(r"[a-z0-9]+")
 # Canonical Decision Index 0.4.1 benchmark names + held-out eval suites.
 DECISION_INDEX_TASK_BLOCKLIST: frozenset[str] = frozenset(
     {
-        "mmlu_pro", "mmlu-pro", "mmlupro",
-        "bbh", "big_bench_hard", "big-bench-hard", "bigbench_hard", "bigbenchhard",
-        "gpqa", "hle", "humanitys_last_exam", "humanity_last_exam",
-        "gsm8k", "winogrande", "anli", "hellaswag", "boolq",
-        "banking77", "clinc150", "clinc_oos", "clinc-oos",
-        "bright", "ragtruth", "hover",
-        "bfcl", "berkeley_function_calling", "api_bank", "api-bank", "apibank", "toolret", "when2call",
-        "new_yorker", "new-yorker", "newyorker",
-        "phishnchips", "phish_n_chips", "phish-n-chips",
-        "opendecisions", "jevbench", "decision_pivot", "decisionpivot", "decision_index", "decision-index",
-        "ifbench", "halubench", "mcjudgebench",
+        "mmlu_pro",
+        "mmlu-pro",
+        "mmlupro",
+        "bbh",
+        "big_bench_hard",
+        "big-bench-hard",
+        "bigbench_hard",
+        "bigbenchhard",
+        "gpqa",
+        "hle",
+        "humanitys_last_exam",
+        "humanity_last_exam",
+        "gsm8k",
+        "winogrande",
+        "anli",
+        "hellaswag",
+        "boolq",
+        "banking77",
+        "clinc150",
+        "clinc_oos",
+        "clinc-oos",
+        "bright",
+        "ragtruth",
+        "hover",
+        "bfcl",
+        "berkeley_function_calling",
+        "api_bank",
+        "api-bank",
+        "apibank",
+        "toolret",
+        "when2call",
+        "new_yorker",
+        "new-yorker",
+        "newyorker",
+        "phishnchips",
+        "phish_n_chips",
+        "phish-n-chips",
+        "opendecisions",
+        "jevbench",
+        "decision_pivot",
+        "decisionpivot",
+        "decision_index",
+        "decision-index",
+        "ifbench",
+        "halubench",
+        "mcjudgebench",
+        "theoremqa",
+        "theorem_qa",
+        "theorem-qa",
+        "scibench",
+        "contractnli",
+        "contract_nli",
+        "contract-nli",
+        "cruxeval",
+        "crux_eval",
+        "crux-eval",
+        "cladder",
     }
 )
 
 # All 58 IFBench OOD constraint IDs excluded from training datasets.
 IFBENCH_OOD_IDS: frozenset[str] = frozenset(
     {
-        "count:conjunctions", "count:numbers", "count:person_names", "count:pronouns",
-        "count:punctuation", "count:unique_word_count", "count:word_count_range",
-        "format:emoji", "format:line_indent", "format:list", "format:newline",
-        "format:no_bullets", "format:no_whitespace", "format:output_template",
-        "format:parentheses", "format:quote_unquote", "format:sub-bullets",
-        "format:thesis", "format:title_case",
-        "ratio:overlap", "ratio:sentence_balance", "ratio:sentence_type",
-        "ratio:sentence_words", "ratio:stop_words",
-        "repeat:repeat_change", "repeat:repeat_simple", "repeat:repeat_span",
-        "sentence:alliteration_increment", "sentence:increment", "sentence:keyword",
-        "words:alphabet", "words:consonants", "words:keywords_specific_position",
-        "words:last_first", "words:no_consecutive", "words:odd_even_syllables",
-        "words:palindrome", "words:paragraph_last_first", "words:prime_lengths",
-        "words:repeats", "words:start_verb", "words:vowel",
-        "count:capital_letters", "count:sentences_range", "count:paragraphs_range",
-        "format:bold_text", "format:italic_text", "format:markdown_table",
-        "format:numbered_list", "format:code_block", "format:blockquote",
-        "sentence:ends_with", "sentence:starts_with", "sentence:word_count",
-        "words:alliteration", "words:forbidden_letter", "words:min_word_length",
+        "count:conjunctions",
+        "count:numbers",
+        "count:person_names",
+        "count:pronouns",
+        "count:punctuation",
+        "count:unique_word_count",
+        "count:word_count_range",
+        "format:emoji",
+        "format:line_indent",
+        "format:list",
+        "format:newline",
+        "format:no_bullets",
+        "format:no_whitespace",
+        "format:output_template",
+        "format:parentheses",
+        "format:quote_unquote",
+        "format:sub-bullets",
+        "format:thesis",
+        "format:title_case",
+        "ratio:overlap",
+        "ratio:sentence_balance",
+        "ratio:sentence_type",
+        "ratio:sentence_words",
+        "ratio:stop_words",
+        "repeat:repeat_change",
+        "repeat:repeat_simple",
+        "repeat:repeat_span",
+        "sentence:alliteration_increment",
+        "sentence:increment",
+        "sentence:keyword",
+        "words:alphabet",
+        "words:consonants",
+        "words:keywords_specific_position",
+        "words:last_first",
+        "words:no_consecutive",
+        "words:odd_even_syllables",
+        "words:palindrome",
+        "words:paragraph_last_first",
+        "words:prime_lengths",
+        "words:repeats",
+        "words:start_verb",
+        "words:vowel",
+        "count:capital_letters",
+        "count:sentences_range",
+        "count:paragraphs_range",
+        "format:bold_text",
+        "format:italic_text",
+        "format:markdown_table",
+        "format:numbered_list",
+        "format:code_block",
+        "format:blockquote",
+        "sentence:ends_with",
+        "sentence:starts_with",
+        "sentence:word_count",
+        "words:alliteration",
+        "words:forbidden_letter",
+        "words:min_word_length",
         "words:max_word_length",
     }
 )
@@ -188,19 +273,75 @@ class ForbiddenIndex:
         return obj
 
 
+def _extract_option_texts(raw_opts: Any) -> list[str]:
+    if not isinstance(raw_opts, Sequence) or isinstance(raw_opts, (str, bytes)):
+        return []
+    parts: list[str] = []
+    for item in raw_opts:
+        if isinstance(item, str) and item.strip():
+            parts.append(item)
+        elif isinstance(item, Mapping):
+            val = item.get("text") or item.get("content") or item.get("option") or item.get("label")
+            if val:
+                parts.append(str(val))
+        elif isinstance(item, Sequence) and not isinstance(item, (str, bytes)):
+            parts.extend(_extract_option_texts(item))
+    if not parts:
+        return []
+    out = list(parts)
+    if len(parts) > 1:
+        out.append(" ".join(parts))
+    return out
+
+
+def _extract_question_texts(q: Any) -> list[str]:
+    if isinstance(q, str):
+        return [q] if q.strip() else []
+    if not isinstance(q, Mapping):
+        return []
+    texts: list[str] = []
+    for key in ("instructions", "instruction", "prompt", "question", "text"):
+        val = q.get(key)
+        if isinstance(val, str) and val.strip():
+            texts.append(val)
+        elif isinstance(val, Sequence) and not isinstance(val, (str, bytes)):
+            for item in val:
+                texts.extend(_extract_question_texts(item))
+    for opt_key in ("options", "choices"):
+        if opt_key in q:
+            texts.extend(_extract_option_texts(q[opt_key]))
+    for key, val in q.items():
+        if key in ("instructions", "instruction", "prompt", "question", "text", "options", "choices"):
+            continue
+        if isinstance(val, Mapping):
+            texts.extend(_extract_question_texts(val))
+    return texts
+
+
 def _row_texts(row: Mapping[str, Any]) -> list[str]:
     texts: list[str] = []
-    state = row.get("state") or row.get("context") or row.get("input")
-    if state:
-        texts.append(state if isinstance(state, str) else json.dumps(state, ensure_ascii=False))
+    for key in ("state", "context", "input", "question", "prompt", "text", "instruction", "instructions"):
+        val = row.get(key)
+        if not val:
+            continue
+        if isinstance(val, str):
+            texts.append(val)
+        elif isinstance(val, (Mapping, list)):
+            texts.append(json.dumps(val, ensure_ascii=False))
+        else:
+            texts.append(str(val))
+    for opt_key in ("options", "choices"):
+        if opt_key in row:
+            texts.extend(_extract_option_texts(row[opt_key]))
     qs = row.get("questions")
     if isinstance(qs, list):
         for q in qs:
-            if isinstance(q, Mapping):
-                instr = q.get("instructions") or q.get("instruction") or q.get("prompt")
-                if instr:
-                    texts.append(str(instr))
-    return texts
+            texts.extend(_extract_question_texts(q))
+    elif isinstance(qs, Mapping):
+        texts.extend(_extract_question_texts(qs))
+    elif isinstance(qs, str) and qs.strip():
+        texts.append(qs)
+    return list(dict.fromkeys(texts))
 
 
 def build_forbidden_index(
@@ -210,17 +351,30 @@ def build_forbidden_index(
 ) -> ForbiddenIndex:
     index = ForbiddenIndex(ngram_words=ngram_words)
     for suite_name, hf_candidates, splits in DEFAULT_HF_EVAL_SOURCES:
+        loaded = False
+        last_err: Exception | None = None
         for hf_id, subset in hf_candidates:
             try:
                 ds_dict = load_dataset(hf_id, subset)
+                before = index.suite_counts.get(suite_name, 0)
                 for split in splits:
                     if split in ds_dict:
                         for row in ds_dict[split]:
                             for text in _row_texts(row):
                                 index.add_text(text, suite=suite_name)
-                break
-            except Exception:
-                continue
+                if index.suite_counts.get(suite_name, 0) > before:
+                    loaded = True
+                    break
+                last_err = RuntimeError(
+                    f"Loaded {hf_id!r} (subset={subset!r}) but extracted 0 indexable texts for suite {suite_name!r}."
+                )
+            except Exception as exc:
+                last_err = exc
+        if not loaded or index.suite_counts.get(suite_name, 0) <= 0:
+            raise RuntimeError(
+                f"Failed to populate decontamination suite {suite_name!r} from {hf_candidates}: {last_err}"
+            ) from last_err
+        assert index.suite_counts.get(suite_name, 0) > 0
     for extra in extra_jsonl_files:
         for row in iter_jsonl(extra):
             for text in _row_texts(row):
@@ -236,8 +390,12 @@ def scrub_records(
     stats: dict[str, int] = defaultdict(int)
     for rec in records:
         stats["total"] += 1
-        task_name = str(rec.get("task") or rec.get("source") or "")
-        blocked = is_blocked_task_name(task_name)
+        blocked: str | None = None
+        for candidate in (rec.get("task"), rec.get("source")):
+            if candidate:
+                blocked = is_blocked_task_name(str(candidate))
+                if blocked is not None:
+                    break
         if blocked is not None:
             stats[f"dropped_task_blocklist:{blocked}"] += 1
             continue
@@ -272,13 +430,13 @@ def main(argv: list[str] | None = None) -> int:
     if args.cmd == "build":
         idx = build_forbidden_index(extra_jsonl_files=args.extra_jsonl, ngram_words=args.ngram_words)
         idx.save(args.output)
-        print(json.dumps({"output": str(args.output), "suite_counts": idx.suite_counts}, indent=2))
+        sys.stdout.write(json.dumps({"output": str(args.output), "suite_counts": idx.suite_counts}, indent=2) + "\n")
         return 0
 
     idx = ForbiddenIndex.load(args.index)
     kept, stats = scrub_records(iter_jsonl(args.input), idx)
     write_jsonl(args.output, kept)
-    print(json.dumps(stats, indent=2))
+    sys.stdout.write(json.dumps(stats, indent=2) + "\n")
     return 0
 
 

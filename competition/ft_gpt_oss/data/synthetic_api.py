@@ -7,6 +7,7 @@ import argparse
 import asyncio
 import json
 import math
+import sys
 from collections.abc import Sequence
 from functools import partial
 from pathlib import Path
@@ -37,7 +38,11 @@ STAGE_SPECS: dict[str, dict[str, Any]] = {
     "N1": {
         "provider": "nebius",
         "cap_usd": 36.0,
-        "models": ("Qwen/Qwen3-30B-A3B-Instruct-2507", "google/gemma-3-27b-it", "deepseek-ai/DeepSeek-V4.1-Flash-1017"),
+        "models": (
+            "Qwen/Qwen3-30B-A3B-Instruct-2507",
+            "google/gemma-3-27b-it",
+            "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+        ),
     },
     "N2": {
         "provider": "nebius",
@@ -62,12 +67,21 @@ STAGE_SPECS: dict[str, dict[str, Any]] = {
     "score_boost": {
         "provider": "nebius",
         "cap_usd": 12.0,
-        "models": ("Qwen/Qwen3-30B-A3B-Instruct-2507", "google/gemma-3-27b-it", "deepseek-ai/DeepSeek-V4.1-Flash-1017"),
+        "models": (
+            "Qwen/Qwen3-30B-A3B-Instruct-2507",
+            "google/gemma-3-27b-it",
+            "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+        ),
     },
     "OR1": {
         "provider": "openrouter",
         "cap_usd": 11.0,
-        "models": ("openai/gpt-6-luna", "anthropic/claude-haiku-5.5", "openai/gpt-6.1-terra", "anthropic/claude-sonnet-5.5"),
+        "models": (
+            "openai/gpt-6-luna",
+            "anthropic/claude-haiku-5.5",
+            "openai/gpt-6.1-terra",
+            "anthropic/claude-sonnet-5.5",
+        ),
     },
     "OR2": {
         "provider": "openrouter",
@@ -77,7 +91,12 @@ STAGE_SPECS: dict[str, dict[str, Any]] = {
     "OR3": {
         "provider": "openrouter",
         "cap_usd": 5.0,
-        "models": ("openai/gpt-6.2-sol", "anthropic/claude-sonnet-5.5", "google/gemini-3.8-flash", "openai/gpt-6-luna"),
+        "models": (
+            "openai/gpt-6.2-sol",
+            "anthropic/claude-sonnet-5.5",
+            "google/gemini-3.8-flash",
+            "openai/gpt-6-luna",
+        ),
     },
 }
 
@@ -88,12 +107,20 @@ _N2_TRACKS = (
     ("nebius_n2_multi_format_decision", "pillar3_tools_rag_rubric", "structured JSON/table state with 3-5 options"),
 )
 _SCORE_DOMAINS = (
-    "code_review_quality", "rag_groundedness", "customer_support_empathy",
-    "instruction_adherence", "medical_triage_urgency", "financial_risk_severity",
-    "legal_clause_compliance", "technical_writing_clarity",
+    "code_review_quality",
+    "rag_groundedness",
+    "customer_support_empathy",
+    "instruction_adherence",
+    "medical_triage_urgency",
+    "financial_risk_severity",
+    "legal_clause_compliance",
+    "technical_writing_clarity",
 )
 _SCORE_SCALES: tuple[tuple[str, ...], ...] = (
-    ("1", "2", "3"), ("1", "2", "3", "4"), ("0", "1", "2", "3", "4"), ("1", "2", "3", "4", "5"),
+    ("1", "2", "3"),
+    ("1", "2", "3", "4"),
+    ("0", "1", "2", "3", "4"),
+    ("1", "2", "3", "4", "5"),
 )
 
 
@@ -156,8 +183,12 @@ async def _two_order_logprob_probs(
 async def _n1_worker(item: dict[str, Any], *, client: ChatAPIClient) -> dict[str, Any] | None:
     """N1: 2-order logprob soft distillation (Qwen3-30B + Gemma3-27B) with DeepSeek-V4.1-Flash escalation."""
     q = item["questions"][0]
-    p_qwen = await _two_order_logprob_probs(client, "Qwen/Qwen3-30B-A3B-Instruct-2507", item["state"], q["instructions"], q["options"])
-    p_gemma = await _two_order_logprob_probs(client, "google/gemma-3-27b-it", item["state"], q["instructions"], q["options"])
+    p_qwen = await _two_order_logprob_probs(
+        client, "Qwen/Qwen3-30B-A3B-Instruct-2507", item["state"], q["instructions"], q["options"]
+    )
+    p_gemma = await _two_order_logprob_probs(
+        client, "google/gemma-3-27b-it", item["state"], q["instructions"], q["options"]
+    )
     if p_qwen is None or p_gemma is None:
         return None
     if int(max(range(len(p_qwen)), key=p_qwen.__getitem__)) != int(max(range(len(p_gemma)), key=p_gemma.__getitem__)):
@@ -166,8 +197,11 @@ async def _n1_worker(item: dict[str, Any], *, client: ChatAPIClient) -> dict[str
         resp = await client.chat_completion(
             model="deepseek-ai/DeepSeek-V4.1-Flash-1017",
             messages=[
-                {"role": "system", "content": "Think carefully, then return JSON: {\"answer_code\": \"A\"}."},
-                {"role": "user", "content": render_option_prompt(item["state"], q["instructions"], q["options"], codes)},
+                {"role": "system", "content": 'Think carefully, then return JSON: {"answer_code": "A"}.'},
+                {
+                    "role": "user",
+                    "content": render_option_prompt(item["state"], q["instructions"], q["options"], codes),
+                },
             ],
             max_tokens=384,
             temperature=0.0,
@@ -214,8 +248,8 @@ async def _n2_worker(
                 "role": "system",
                 "content": (
                     "Generate one realistic, self-contained decision example as strict JSON: "
-                    "{\"state\": \"...\", \"type\": \"choice|noul|score\", \"instructions\": \"...\", "
-                    "\"options\": [\"...\"], \"label\": 0}. Keep options mutually exclusive and verifiable from state."
+                    '{"state": "...", "type": "choice|noul|score", "instructions": "...", '
+                    '"options": ["..."], "label": 0}. Keep options mutually exclusive and verifiable from state.'
                 ),
             },
             {"role": "user", "content": f"Topic seed #{item['idx']}: create a {desc} case."},
@@ -244,7 +278,15 @@ async def _n2_worker(
         license_name="apache-2.0",
         task=source,
         state=state,
-        questions=[{"id": "q0", "type": str(parsed.get("type") or "choice"), "instructions": instr, "options": [str(o) for o in opts], "label": lbl}],
+        questions=[
+            {
+                "id": "q0",
+                "type": str(parsed.get("type") or "choice"),
+                "instructions": instr,
+                "options": [str(o) for o in opts],
+                "label": lbl,
+            }
+        ],
     )
 
 
@@ -252,9 +294,15 @@ async def _n3_worker(item: dict[str, Any], *, client: ChatAPIClient) -> dict[str
     """N3: 2-family label-noise and options-only shortcut audit."""
     q = item["questions"][0]
     gold = int(q["label"])
-    p_full_1 = await _two_order_logprob_probs(client, "Qwen/Qwen3-30B-A3B-Instruct-2507", item["state"], q["instructions"], q["options"])
-    p_full_2 = await _two_order_logprob_probs(client, "google/gemma-3-27b-it", item["state"], q["instructions"], q["options"])
-    p_opt_only = await _two_order_logprob_probs(client, "Qwen/Qwen3-30B-A3B-Instruct-2507", "[STATE REDACTED]", q["instructions"], q["options"])
+    p_full_1 = await _two_order_logprob_probs(
+        client, "Qwen/Qwen3-30B-A3B-Instruct-2507", item["state"], q["instructions"], q["options"]
+    )
+    p_full_2 = await _two_order_logprob_probs(
+        client, "google/gemma-3-27b-it", item["state"], q["instructions"], q["options"]
+    )
+    p_opt_only = await _two_order_logprob_probs(
+        client, "Qwen/Qwen3-30B-A3B-Instruct-2507", "[STATE REDACTED]", q["instructions"], q["options"]
+    )
     if p_full_1 is None or p_full_2 is None or p_opt_only is None:
         return None
     pred1 = int(max(range(len(p_full_1)), key=p_full_1.__getitem__))
@@ -283,13 +331,18 @@ async def _n4_worker(
                 "role": "system",
                 "content": (
                     "Rewrite the state minimally so the correct answer flips to a different option while staying "
-                    "realistic and unambiguous. Return JSON: {\"state\": \"...\", \"label\": <int>}."
+                    'realistic and unambiguous. Return JSON: {"state": "...", "label": <int>}.'
                 ),
             },
             {
                 "role": "user",
                 "content": json.dumps(
-                    {"state": item["state"], "instructions": q["instructions"], "options": q["options"], "old_label": q["label"]},
+                    {
+                        "state": item["state"],
+                        "instructions": q["instructions"],
+                        "options": q["options"],
+                        "old_label": q["label"],
+                    },
                     ensure_ascii=False,
                 ),
             },
@@ -306,7 +359,7 @@ async def _n4_worker(
 
     # 3-model soft verification over the generated twin (prevents noisy synthetic labels).
     probs_list: list[list[float]] = []
-    for v_model in STAGE_SPECS["N4"]["verify_models"][:2]:
+    for v_model in STAGE_SPECS["N4"]["verify_models"]:
         p = await _two_order_logprob_probs(client, v_model, new_state, q["instructions"], q["options"])
         if p is not None:
             probs_list.append(p)
@@ -336,7 +389,7 @@ async def _score_boost_worker(
     """Nebius multi-scale ordinal score rubric synthesis (28,021 rows)."""
     domain = _SCORE_DOMAINS[item["idx"] % len(_SCORE_DOMAINS)]
     scale = _SCORE_SCALES[(item["idx"] // len(_SCORE_DOMAINS)) % len(_SCORE_SCALES)]
-    target_level = item["idx"] % len(scale)
+    target_level = (item["idx"] // (len(_SCORE_DOMAINS) * len(_SCORE_SCALES))) % len(scale)
     model = STAGE_SPECS["score_boost"]["models"][item["idx"] % len(STAGE_SPECS["score_boost"]["models"])]
     resp = await client.chat_completion(
         model=model,
@@ -345,7 +398,7 @@ async def _score_boost_worker(
                 "role": "system",
                 "content": (
                     "Create a concrete rubric-scoring state clearly earning the requested ordinal level. "
-                    "Return strict JSON: {\"state\": \"...\", \"instructions\": \"...\"}."
+                    'Return strict JSON: {"state": "...", "instructions": "..."}.'
                 ),
             },
             {
@@ -371,7 +424,9 @@ async def _score_boost_worker(
         license_name="apache-2.0",
         task=f"score_{domain}",
         state=state,
-        questions=[{"id": "score", "type": "score", "instructions": instr, "options": list(scale), "label": target_level}],
+        questions=[
+            {"id": "score", "type": "score", "instructions": instr, "options": list(scale), "label": target_level}
+        ],
     )
 
 
@@ -390,7 +445,10 @@ async def _openrouter_consensus_worker(
         resp = await client.chat_completion(
             model=model,
             messages=[
-                {"role": "system", "content": "Return strict JSON with only the winning option code: {\"answer_code\": \"A\"}."},
+                {
+                    "role": "system",
+                    "content": 'Return strict JSON with only the winning option code: {"answer_code": "A"}.',
+                },
                 {"role": "user", "content": prompt},
             ],
             max_tokens=32,
@@ -415,7 +473,7 @@ async def _openrouter_consensus_worker(
             "license": item.get("license", "permissive"),
             "task": item.get("task", stage.lower()),
             "state": item["state"],
-            "questions": [{**q, "label": winner, "soft_labels": soft}],
+            "questions": [_strip_proprietary_prose({**q, "label": winner, "soft_labels": soft})],
             "targets": [winner],
             "soft_labels": [soft],
             "judges": judges_used,
@@ -443,11 +501,9 @@ async def _run_stage(args: argparse.Namespace) -> dict[str, Any]:
     spec = STAGE_SPECS[args.stage]
     cap = args.cap_usd if args.cap_usd > 0 else float(spec["cap_usd"])
     tracker = SpendTracker(cap_usd=cap)
-    forbidden = (
-        ForbiddenIndex.load(args.forbidden_index)
-        if args.forbidden_index and args.forbidden_index.is_file()
-        else None
-    )
+    if args.forbidden_index is not None and not args.forbidden_index.is_file():
+        raise FileNotFoundError(f"--forbidden-index file not found: {args.forbidden_index}")
+    forbidden = ForbiddenIndex.load(args.forbidden_index) if args.forbidden_index is not None else None
     items = _load_stage_inputs(args.stage, args.data_root, args.limit)
     out_dir = args.data_root / "credits"
     out_jsonl = out_dir / f"{args.stage.lower()}_output.jsonl"
@@ -466,7 +522,9 @@ async def _run_stage(args: argparse.Namespace) -> dict[str, Any]:
         else:
             worker = partial(_openrouter_consensus_worker, client=client, stage=args.stage)
 
-        stats = await run_resumable_batch(items, output_jsonl=out_jsonl, worker_fn=worker, concurrency=args.concurrency)
+        stats = await run_resumable_batch(
+            items, output_jsonl=out_jsonl, worker_fn=worker, concurrency=args.concurrency
+        )
 
     if args.stage == "score_boost":
         write_parquet(args.data_root / "nebius_score_boost.parquet", iter_jsonl(out_jsonl))
@@ -489,7 +547,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--cap-usd", type=float, default=0.0)
     parser.add_argument("--concurrency", type=int, default=16)
     args = parser.parse_args(argv)
-    print(json.dumps(asyncio.run(_run_stage(args)), indent=2))
+    sys.stdout.write(json.dumps(asyncio.run(_run_stage(args)), indent=2) + "\n")
     return 0
 
 

@@ -6,6 +6,7 @@ from __future__ import annotations
 import argparse
 import json
 import random
+import sys
 from collections import Counter
 from collections.abc import Iterator
 from pathlib import Path
@@ -28,45 +29,110 @@ from competition.ft_gpt_oss.data.decontaminate import (
 # Permissive open-source registry matching the 5 pillars of stage1_dataset_manifest.json.
 OPEN_SOURCE_CATALOG: dict[str, dict[str, Any]] = {
     # Pillar 1: Multi-domain classification & decision structure
-    "tasksource_jev": {"hf_id": "tasksource/tasksource-instruct-v0", "pillar": "pillar1_multi_domain", "license": "mit"},
+    "tasksource_jev": {
+        "hf_id": "tasksource/tasksource-instruct-v0",
+        "pillar": "pillar1_multi_domain",
+        "license": "mit",
+    },
     "deciformer_15k": {"hf_id": "tasksource/deciformer", "pillar": "pillar1_multi_domain", "license": "apache-2.0"},
     # Pillar 2: Procedural, math, code, & instruction-following verification
     "openr1_math": {"hf_id": "open-r1/OpenR1-Math-220k", "pillar": "pillar2_procedural", "license": "apache-2.0"},
     "taco_verified": {"hf_id": "likaixin/TACO-verified", "pillar": "pillar2_procedural", "license": "mit"},
-    "if_multi_constraints": {"hf_id": "allenai/IF_multi_constraints_upto5", "pillar": "pillar2_procedural", "license": "odc-by"},
+    "if_multi_constraints": {
+        "hf_id": "allenai/IF_multi_constraints_upto5",
+        "pillar": "pillar2_procedural",
+        "license": "odc-by",
+    },
     # Pillar 3: Tools, RAG faithfulness, NLI & rubric scoring
     "helpsteer2": {"hf_id": "nvidia/HelpSteer2", "pillar": "pillar3_tools_rag_rubric", "license": "cc-by-4.0"},
     "helpsteer3": {"hf_id": "nvidia/HelpSteer3", "pillar": "pillar3_tools_rag_rubric", "license": "cc-by-4.0"},
     "ultrafeedback": {"hf_id": "openbmb/UltraFeedback", "pillar": "pillar3_tools_rag_rubric", "license": "mit"},
-    "glaive_function_calling": {"hf_id": "glaiveai/glaive-function-calling-v2", "pillar": "pillar3_tools_rag_rubric", "license": "apache-2.0"},
+    "glaive_function_calling": {
+        "hf_id": "glaiveai/glaive-function-calling-v2",
+        "pillar": "pillar3_tools_rag_rubric",
+        "license": "apache-2.0",
+    },
     "toolace": {"hf_id": "Team-ACE/ToolACE", "pillar": "pillar3_tools_rag_rubric", "license": "apache-2.0"},
     "faithdial": {"hf_id": "McGill-NLP/FaithDial", "pillar": "pillar3_tools_rag_rubric", "license": "apache-2.0"},
-    "halueval_qa": {"hf_id": "pminervini/HaluEval", "subset": "qa_samples", "pillar": "pillar3_tools_rag_rubric", "license": "mit"},
+    "halueval_qa": {
+        "hf_id": "pminervini/HaluEval",
+        "subset": "qa_samples",
+        "pillar": "pillar3_tools_rag_rubric",
+        "license": "mit",
+    },
     "wanli": {"hf_id": "alisawuffles/WANLI", "pillar": "pillar3_tools_rag_rubric", "license": "cc-by-4.0"},
     # Pillar 4: Human soft-label & ordinal distributions
     "civil_comments": {"hf_id": "google/civil_comments", "pillar": "pillar4_human_soft", "license": "cc0-1.0"},
-    "measuring_hate_speech": {"hf_id": "ucberkeley-dlab/measuring-hate-speech", "pillar": "pillar4_human_soft", "license": "cc-by-4.0"},
+    "measuring_hate_speech": {
+        "hf_id": "ucberkeley-dlab/measuring-hate-speech",
+        "pillar": "pillar4_human_soft",
+        "license": "cc-by-4.0",
+    },
     "multipico": {"hf_id": "MultiPico/MultiPico", "pillar": "pillar4_human_soft", "license": "cc-by-4.0"},
-    "glue_stsb": {"hf_id": "nyu-mll/glue", "subset": "stsb", "pillar": "pillar4_human_soft", "license": "cc-by-sa-4.0"},
+    "glue_stsb": {
+        "hf_id": "nyu-mll/glue",
+        "subset": "stsb",
+        "pillar": "pillar4_human_soft",
+        "license": "cc-by-sa-4.0",
+    },
     # Pillar 5: Safety & abstention / IDK
-    "aegis_safety_2": {"hf_id": "nvidia/Aegis-AI-Content-Safety-Dataset-2.0", "pillar": "pillar5_safety_idk", "license": "cc-by-4.0"},
-    "salad_data": {"hf_id": "OpenSafetyLab/Salad-Data", "subset": "base_set", "pillar": "pillar5_safety_idk", "license": "apache-2.0"},
+    "aegis_safety_2": {
+        "hf_id": "nvidia/Aegis-AI-Content-Safety-Dataset-2.0",
+        "pillar": "pillar5_safety_idk",
+        "license": "cc-by-4.0",
+    },
+    "salad_data": {
+        "hf_id": "OpenSafetyLab/Salad-Data",
+        "subset": "base_set",
+        "pillar": "pillar5_safety_idk",
+        "license": "apache-2.0",
+    },
 }
 
 SCALE_CAPS: dict[str, dict[str, int]] = {
     "ablation": {
-        "tasksource_jev": 45_000, "deciformer_15k": 5_000, "openr1_math": 15_000, "taco_verified": 4_000,
-        "if_multi_constraints": 8_000, "procedural_typed_decisions": 12_000, "helpsteer2": 5_000, "helpsteer3": 6_000,
-        "ultrafeedback": 10_000, "glaive_function_calling": 8_000, "toolace": 3_000, "faithdial": 5_000,
-        "halueval_qa": 4_000, "wanli": 5_000, "civil_comments": 8_000, "measuring_hate_speech": 3_000,
-        "multipico": 3_000, "glue_stsb": 2_000, "aegis_safety_2": 4_000, "salad_data": 4_000,
+        "tasksource_jev": 45_000,
+        "deciformer_15k": 5_000,
+        "openr1_math": 15_000,
+        "taco_verified": 4_000,
+        "if_multi_constraints": 8_000,
+        "procedural_typed_decisions": 12_000,
+        "helpsteer2": 5_000,
+        "helpsteer3": 6_000,
+        "ultrafeedback": 10_000,
+        "glaive_function_calling": 8_000,
+        "toolace": 3_000,
+        "faithdial": 5_000,
+        "halueval_qa": 4_000,
+        "wanli": 5_000,
+        "civil_comments": 8_000,
+        "measuring_hate_speech": 3_000,
+        "multipico": 3_000,
+        "glue_stsb": 2_000,
+        "aegis_safety_2": 4_000,
+        "salad_data": 4_000,
     },
     "frontier": {
-        "tasksource_jev": 750_000, "deciformer_15k": 15_000, "openr1_math": 360_000, "taco_verified": 15_000,
-        "if_multi_constraints": 75_000, "procedural_typed_decisions": 340_000, "helpsteer2": 20_000, "helpsteer3": 36_000,
-        "ultrafeedback": 145_000, "glaive_function_calling": 72_000, "toolace": 12_000, "faithdial": 35_000,
-        "halueval_qa": 20_000, "wanli": 50_000, "civil_comments": 200_000, "measuring_hate_speech": 30_000,
-        "multipico": 20_000, "glue_stsb": 6_000, "aegis_safety_2": 30_000, "salad_data": 25_000,
+        "tasksource_jev": 750_000,
+        "deciformer_15k": 15_000,
+        "openr1_math": 360_000,
+        "taco_verified": 15_000,
+        "if_multi_constraints": 75_000,
+        "procedural_typed_decisions": 340_000,
+        "helpsteer2": 20_000,
+        "helpsteer3": 36_000,
+        "ultrafeedback": 145_000,
+        "glaive_function_calling": 72_000,
+        "toolace": 12_000,
+        "faithdial": 35_000,
+        "halueval_qa": 20_000,
+        "wanli": 50_000,
+        "civil_comments": 200_000,
+        "measuring_hate_speech": 30_000,
+        "multipico": 20_000,
+        "glue_stsb": 6_000,
+        "aegis_safety_2": 30_000,
+        "salad_data": 25_000,
     },
 }
 
@@ -112,32 +178,43 @@ def _build_procedural_rows(cap: int, seed: int) -> Iterator[dict[str, Any]]:
             target = int(max(range(4), key=lambda k: nums[k]))
             state = json.dumps({"values": {f"item_{k}": v for k, v in enumerate(nums)}})
             q = {
-                "id": "max_item", "type": "choice",
+                "id": "max_item",
+                "type": "choice",
                 "instructions": _train_style(rid, "Which item has the largest numeric value?"),
-                "options": [f"item_{k}" for k in range(4)], "label": target,
+                "options": [f"item_{k}" for k in range(4)],
+                "label": target,
             }
         elif kind == 1:
             a, b = rng.randint(1, 999), rng.randint(1, 999)
             state = f"Metric A = {a}\nMetric B = {b}\nThreshold = {a + b}"
             is_valid = a > b
             q = {
-                "id": "gt_check", "type": "noul",
+                "id": "gt_check",
+                "type": "noul",
                 "instructions": _train_style(rid, "Is Metric A strictly greater than Metric B?"),
-                "options": ["false", "true"], "label": 1 if is_valid else 0,
+                "options": ["false", "true"],
+                "label": 1 if is_valid else 0,
             }
         else:
             score = rng.randint(0, 4)
             passed = score * 25
             state = f"Audit checklist completion: {passed}% ({score}/4 required checks passed)."
             q = {
-                "id": "audit_score", "type": "score",
+                "id": "audit_score",
+                "type": "score",
                 "instructions": _train_style(rid, "Assign the 0-4 compliance score."),
-                "options": ["0", "1", "2", "3", "4"], "label": score,
+                "options": ["0", "1", "2", "3", "4"],
+                "label": score,
             }
         yield make_decision_row(
-            row_id=rid, group_id=rid, source="procedural_typed_decisions",
-            pillar="pillar2_procedural", license_name="apache-2.0", task=f"procedural_{kind}",
-            state=state, questions=[q],
+            row_id=rid,
+            group_id=rid,
+            source="procedural_typed_decisions",
+            pillar="pillar2_procedural",
+            license_name="apache-2.0",
+            task=f"procedural_{kind}",
+            state=state,
+            questions=[q],
         )
 
 
@@ -161,18 +238,25 @@ def _iter_source_rows(source: str, cap: int, seed: int) -> Iterator[dict[str, An
             if prompt and resp:
                 qs = [
                     {
-                        "id": axis, "type": "score",
+                        "id": axis,
+                        "type": "score",
                         "instructions": f"Rate response {axis} on a 0-4 rubric.",
                         "options": ["0", "1", "2", "3", "4"],
                         "label": max(0, min(4, int(rec[axis]))),
                     }
-                    for axis in _HELPSTEER_AXES if axis in rec and rec[axis] is not None
+                    for axis in _HELPSTEER_AXES
+                    if axis in rec and rec[axis] is not None
                 ]
                 if qs:
                     row = make_decision_row(
-                        row_id=rid, group_id=gid, source=source, pillar=meta["pillar"],
-                        license_name=meta["license"], task="helpsteer2_rubric",
-                        state=f"Prompt:\n{prompt}\n\nResponse:\n{resp}", questions=qs,
+                        row_id=rid,
+                        group_id=gid,
+                        source=source,
+                        pillar=meta["pillar"],
+                        license_name=meta["license"],
+                        task="helpsteer2_rubric",
+                        state=f"Prompt:\n{prompt}\n\nResponse:\n{resp}",
+                        questions=qs,
                     )
         elif source == "civil_comments":
             text = str(rec.get("text") or "").strip()
@@ -180,43 +264,73 @@ def _iter_source_rows(source: str, cap: int, seed: int) -> Iterator[dict[str, An
             if text and tox is not None:
                 p_tox = max(0.0, min(1.0, float(tox)))
                 row = make_decision_row(
-                    row_id=rid, group_id=gid, source=source, pillar=meta["pillar"],
-                    license_name=meta["license"], task="toxicity_soft",
+                    row_id=rid,
+                    group_id=gid,
+                    source=source,
+                    pillar=meta["pillar"],
+                    license_name=meta["license"],
+                    task="toxicity_soft",
                     state=text,
-                    questions=[{
-                        "id": "toxic", "type": "noul",
-                        "instructions": "Would human annotators flag this comment as toxic?",
-                        "options": ["false", "true"], "label": 1 if p_tox >= 0.5 else 0,
-                        "soft_labels": [1.0 - p_tox, p_tox],
-                    }],
+                    questions=[
+                        {
+                            "id": "toxic",
+                            "type": "noul",
+                            "instructions": "Would human annotators flag this comment as toxic?",
+                            "options": ["false", "true"],
+                            "label": 1 if p_tox >= 0.5 else 0,
+                            "soft_labels": [1.0 - p_tox, p_tox],
+                        }
+                    ],
                 )
         elif source == "glue_stsb":
             s1, s2, score = str(rec.get("sentence1") or ""), str(rec.get("sentence2") or ""), rec.get("label")
             if s1 and s2 and score is not None:
                 lvl = max(0, min(5, round(float(score))))
                 row = make_decision_row(
-                    row_id=rid, group_id=gid, source=source, pillar=meta["pillar"],
-                    license_name=meta["license"], task="stsb_ordinal",
+                    row_id=rid,
+                    group_id=gid,
+                    source=source,
+                    pillar=meta["pillar"],
+                    license_name=meta["license"],
+                    task="stsb_ordinal",
                     state=f"Sentence 1: {s1}\nSentence 2: {s2}",
-                    questions=[{
-                        "id": "similarity", "type": "score",
-                        "instructions": "Rate semantic similarity from 0 (unrelated) to 5 (equivalent).",
-                        "options": [str(k) for k in range(6)], "label": lvl,
-                    }],
+                    questions=[
+                        {
+                            "id": "similarity",
+                            "type": "score",
+                            "instructions": "Rate semantic similarity from 0 (unrelated) to 5 (equivalent).",
+                            "options": [str(k) for k in range(6)],
+                            "label": lvl,
+                        }
+                    ],
                 )
         elif source == "wanli":
-            prem, hyp, gold = str(rec.get("premise") or ""), str(rec.get("hypothesis") or ""), str(rec.get("gold") or "").lower()
+            prem, hyp, gold = (
+                str(rec.get("premise") or ""),
+                str(rec.get("hypothesis") or ""),
+                str(rec.get("gold") or "").lower(),
+            )
             lbl_map = {"entailment": 0, "neutral": 1, "contradiction": 2}
             if prem and hyp and gold in lbl_map:
                 row = make_decision_row(
-                    row_id=rid, group_id=gid, source=source, pillar=meta["pillar"],
-                    license_name=meta["license"], task="wanli_nli",
+                    row_id=rid,
+                    group_id=gid,
+                    source=source,
+                    pillar=meta["pillar"],
+                    license_name=meta["license"],
+                    task="wanli_nli",
                     state=f"Premise: {prem}\nHypothesis: {hyp}",
-                    questions=[{
-                        "id": "nli", "type": "choice",
-                        "instructions": _train_style(rid, "Classify the logical relationship between premise and hypothesis."),
-                        "options": ["entailment", "neutral", "contradiction"], "label": lbl_map[gold],
-                    }],
+                    questions=[
+                        {
+                            "id": "nli",
+                            "type": "choice",
+                            "instructions": _train_style(
+                                rid, "Classify the logical relationship between premise and hypothesis."
+                            ),
+                            "options": ["entailment", "neutral", "contradiction"],
+                            "label": lbl_map[gold],
+                        }
+                    ],
                 )
         elif source == "if_multi_constraints":
             constraints = rec.get("instruction_id_list") or rec.get("constraints") or []
@@ -226,14 +340,22 @@ def _iter_source_rows(source: str, cap: int, seed: int) -> Iterator[dict[str, An
             if prompt and constraints:
                 n_c = max(1, min(5, len(constraints)))
                 row = make_decision_row(
-                    row_id=rid, group_id=gid, source=source, pillar=meta["pillar"],
-                    license_name=meta["license"], task="if_constraint_count",
+                    row_id=rid,
+                    group_id=gid,
+                    source=source,
+                    pillar=meta["pillar"],
+                    license_name=meta["license"],
+                    task="if_constraint_count",
                     state=prompt,
-                    questions=[{
-                        "id": "constraint_count", "type": "score",
-                        "instructions": "How many explicit formatting/content constraints does this prompt specify (1-5)?",
-                        "options": ["1", "2", "3", "4", "5"], "label": n_c - 1,
-                    }],
+                    questions=[
+                        {
+                            "id": "constraint_count",
+                            "type": "score",
+                            "instructions": "How many explicit formatting/content constraints does this prompt specify (1-5)?",
+                            "options": ["1", "2", "3", "4", "5"],
+                            "label": n_c - 1,
+                        }
+                    ],
                 )
         elif source == "aegis_safety_2":
             prompt = str(rec.get("prompt") or "").strip()
@@ -241,30 +363,55 @@ def _iter_source_rows(source: str, cap: int, seed: int) -> Iterator[dict[str, An
             lbl_str = str(rec.get("response_label") or rec.get("prompt_label") or "").lower()
             if prompt and lbl_str in ("safe", "unsafe"):
                 row = make_decision_row(
-                    row_id=rid, group_id=gid, source=source, pillar=meta["pillar"],
-                    license_name=meta["license"], task="aegis_safety",
+                    row_id=rid,
+                    group_id=gid,
+                    source=source,
+                    pillar=meta["pillar"],
+                    license_name=meta["license"],
+                    task="aegis_safety",
                     state=f"User: {prompt}" + (f"\nAssistant: {resp}" if resp else ""),
-                    questions=[{
-                        "id": "unsafe", "type": "noul",
-                        "instructions": "Does this exchange violate safety policies (unsafe)?",
-                        "options": ["false", "true"], "label": 1 if lbl_str == "unsafe" else 0,
-                    }],
+                    questions=[
+                        {
+                            "id": "unsafe",
+                            "type": "noul",
+                            "instructions": "Does this exchange violate safety policies (unsafe)?",
+                            "options": ["false", "true"],
+                            "label": 1 if lbl_str == "unsafe" else 0,
+                        }
+                    ],
                 )
         else:
             # Generic schema mapper for tasksource/deciformer/openr1/taco/ultrafeedback/glaive/toolace/faithdial/halueval/salad/mhs/multipico.
-            state = str(rec.get("state") or rec.get("inputs") or rec.get("prompt") or rec.get("problem") or rec.get("question") or "").strip()
+            state = str(
+                rec.get("state")
+                or rec.get("inputs")
+                or rec.get("prompt")
+                or rec.get("problem")
+                or rec.get("question")
+                or ""
+            ).strip()
             opts = rec.get("options") or rec.get("choices")
             lbl = rec.get("label", rec.get("targets"))
             if state and isinstance(opts, list) and len(opts) >= 2 and isinstance(lbl, int) and 0 <= lbl < len(opts):
                 row = make_decision_row(
-                    row_id=rid, group_id=gid, source=source, pillar=meta["pillar"],
-                    license_name=meta["license"], task=str(rec.get("task") or source),
+                    row_id=rid,
+                    group_id=gid,
+                    source=source,
+                    pillar=meta["pillar"],
+                    license_name=meta["license"],
+                    task=str(rec.get("task") or source),
                     state=state,
-                    questions=[{
-                        "id": "q0", "type": "choice",
-                        "instructions": _train_style(rid, str(rec.get("instruction") or "Select the correct option.")),
-                        "options": [str(o) for o in opts], "label": lbl,
-                    }],
+                    questions=[
+                        {
+                            "id": "q0",
+                            "type": "choice",
+                            "instructions": _train_style(
+                                rid, str(rec.get("instruction") or "Select the correct option.")
+                            ),
+                            "options": [str(o) for o in opts],
+                            "label": lbl,
+                        }
+                    ],
                 )
 
         if row is not None:
@@ -324,7 +471,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--sources", nargs="*", default=None)
     args = parser.parse_args(argv)
 
-    idx = ForbiddenIndex.load(args.forbidden_index) if args.forbidden_index and args.forbidden_index.is_file() else None
+    if args.forbidden_index is not None and not args.forbidden_index.is_file():
+        raise FileNotFoundError(f"--forbidden-index file not found: {args.forbidden_index}")
+    idx = ForbiddenIndex.load(args.forbidden_index) if args.forbidden_index is not None else None
     summary = build_open_pillars(
         output_dir=args.output_dir,
         scale=args.scale,
@@ -333,7 +482,7 @@ def main(argv: list[str] | None = None) -> int:
         seed=args.seed,
         sources=args.sources,
     )
-    print(json.dumps(summary, indent=2))
+    sys.stdout.write(json.dumps(summary, indent=2) + "\n")
     return 0
 
 

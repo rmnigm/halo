@@ -1,13 +1,20 @@
 """The flex-sliding backend reads head widths per layer, in the resolver's wide-head check and the warm-up's calls.
 A heterogeneous ``config.head_dim`` raises a ``RuntimeError``, which ``getattr(..., None)`` does not catch."""
 
+from types import SimpleNamespace
+from unittest.mock import patch
+
 import pytest
+import torch
 from transformers import Gemma4ForCausalLM, Gemma4TextConfig, MistralConfig
 from transformers.models.gemma4.modeling_gemma4 import Gemma4TextAttention
 
+from halo.models.attention import sdpa_flex_sliding
 from halo.models.attention.layout import AttentionCall
 from halo.models.attention.sdpa_flex_sliding import flex_attention_calls
 from halo.models.attention.selection import FLASH_MAX_HEAD_DIM, has_head_dim_beyond_flash
+from tests.common.attention_stubs import causal_attention
+from tests.common.fake_cuda import CudaLike
 from tests.common.models import TINY_GEMMA4_WIDE_HEAD_CONFIG
 
 
@@ -47,6 +54,34 @@ def test_the_warmup_compiles_what_the_sliding_layers_call_with():
     sliding = [m for m in model.modules() if isinstance(m, Gemma4TextAttention) and m.sliding_window]
     assert {m.scaling for m in sliding} == {1.0}  # not the default head_dim ** -0.5
     assert flex_attention_calls(model) == {AttentionCall(4, 2, 256, 256, 32, 1.0, None)}
+
+
+@pytest.mark.parametrize(
+    ("smem_bytes", "head_dim", "expected"),
+    [
+        # SM120 / RTX PRO 6000 (99 KB opt-in SMEM): d=256 OOMs FlexAttention -> fall back to SDPA, d=128 stays on Flex.
+        (101_376, 256, False),
+        (101_376, 128, True),
+        # SM80 A100 (163 KB), SM90 H100/H200 & SM100/SM103 B200/B300 (227 KB): d=256 stays on Flex.
+        (166_912, 256, True),
+        (232_448, 256, True),
+    ],
+)
+def test_flex_smem_guard_routes_wide_heads_off_low_smem_gpus(smem_bytes, head_dim, expected):
+    """GPUs with <150 KB opt-in SMEM (e.g. SM120) must route d=256 FlexAttention calls cleanly to SDPA instead of
+    crashing Inductor with Triton shared-memory OOM, while B200/B300 and H100/H200 stay untouched."""
+    q = torch.zeros(1, 4, 300, head_dim).as_subclass(CudaLike)
+    k = torch.zeros(1, 2, 300, head_dim).as_subclass(CudaLike)
+    mask = torch.ones(1, 1, 300, 300, dtype=torch.bool).as_subclass(CudaLike)
+    module = causal_attention(heads=4, kv_heads=2, head_dim=head_dim, scaling=1.0, sliding_window=64)
+    props = SimpleNamespace(shared_memory_per_block_optin=smem_bytes)
+    with (
+        patch.object(torch.cuda, "is_available", return_value=True),
+        patch.object(torch.cuda, "current_device", return_value=0),
+        patch.object(torch.cuda, "get_device_properties", return_value=props),
+    ):
+        assert sdpa_flex_sliding._flex_smem_supports(head_dim, head_dim, torch.device("cuda", 0)) is expected
+        assert sdpa_flex_sliding._flex_serves(module, q, k, k, mask, 64, 1.0) is expected
 
 
 if __name__ == "__main__":

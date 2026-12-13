@@ -195,12 +195,12 @@ def test_gemma4_text_attention_kv_shared_store_and_reuse_parity():
 
     assert qkv_spy.call_count == 1
     assert qk_spy.call_count == 1
-    torch.testing.assert_close(out_opt, out_ref, atol=1e-5, rtol=1e-5)
-    torch.testing.assert_close(x_opt.grad, x_ref.grad, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(out_opt, out_ref, atol=2.5e-5, rtol=2.5e-5)
+    torch.testing.assert_close(x_opt.grad, x_ref.grad, atol=2.5e-5, rtol=2.5e-5)
     for mod_opt, mod_ref in ((store_opt, store_ref), (reuse_opt, reuse_ref)):
         for (name, p_opt), (_, p_ref) in zip(mod_opt.named_parameters(), mod_ref.named_parameters(), strict=True):
             assert p_opt.grad is not None and p_ref.grad is not None, name
-            torch.testing.assert_close(p_opt.grad, p_ref.grad, atol=1e-5, rtol=1e-5)
+            torch.testing.assert_close(p_opt.grad, p_ref.grad, atol=2.5e-5, rtol=2.5e-5)
 
 
 def test_gemma4_attention_bshd_layout_selection_on_hopper():

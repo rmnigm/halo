@@ -36,7 +36,7 @@ partner_tracks:
 title: "Gemma-4-26B-A4B Pure Full-FT Bidirectional Decision Model & SM103 Varlen Kernels in Halo (Stage 5B-v1)"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: "Adds native Decision Model SFT (255-way tied-embedding DecisionReadoutHead, hybrid CE + Brier + ordinal EMD2 loss, selective 5/30 noncausal_full_attention bidirectional hooks) and R1-R6 Blackwell SM103 Gemma-4 throughput optimizations to Halo (7.48x wide-head d=512 varlen attention, 1.58x FA2 strided varlen SWA, 28.2x NCCL comm reduction via RankBalancedSampler, zero-sync PackedDocumentMask and valid_logit_indices scatter, reaching 82,802.6 eff tok/s frozen-experts DP2 and 55,715.1-60,527.2 eff tok/s 97.78%-trainable Full-FT EP2 on 2x B300). Full fine-tunes google/gemma-4-26B-A4B-it with 100% unmerged Pure Full-FT SFT (alpha=0.0; zero model soups, zero WiSE-FT, zero LoRA merges) using google/gemma-4-31B-it 255-option-code-locked soft distillation (T=1.25, 0% CoT leakage, 100% gold-argmax consistency, 0 eval overlap), achieving official apolinario/decision-index Edition 0.3 complete=True (43 benchmarks / 140,178 rows) Public Decision Index 54.36 (Balanced Raw 65.50, Breadth Skill 53.48; Tools 70.80%, Retrieval 59.07%, Language 56.85%, Knowledge 42.34%, Arts 39.54%; batch-1 p50 86.96 ms, 99.47% parity; beating Stage 5B-v2 54.05 by 20-14 H2H across 37 in-index benchmarks), plus 3-seed OpenDecisions 82.99% (CC-Acc 75.69%, NLL 0.4934, Cov@5%Err 59.35%), JevBench 90.61% (CC-Acc 87.06%, Flip 1.76%, Shuffle 98.73%), and local DI-15 OOD 70.32% (Strict-12 65.04%) with HEALTHY MoE routing (1.452% drift) and 4/4 offline tokenless smoke PASS including K=150."
+description: "Adds native Decision Model SFT (255-way tied-embedding DecisionReadoutHead, hybrid CE + Brier + ordinal EMD2 loss, selective 5/30 noncausal_full_attention bidirectional hooks) and R1-R6 Blackwell SM103 Gemma-4 throughput optimizations to Halo (7.48x wide-head d=512 varlen attention, 1.58x FA2 strided varlen SWA, 28.2x NCCL comm reduction via RankBalancedSampler, zero-sync PackedDocumentMask and valid_logit_indices scatter, reaching 82,802.6 eff tok/s frozen-experts DP2 and 55,715.1-60,527.2 eff tok/s 97.78%-trainable Full-FT EP2 on 2x B300). Full fine-tunes google/gemma-4-26B-A4B-it with 100% unmerged Pure Full-FT SFT (alpha=0.0; zero model soups, zero WiSE-FT, zero LoRA merges) using google/gemma-4-31B-it 255-option-code-locked soft distillation (T=1.25, 0% CoT leakage, 100% gold-argmax consistency, 0 eval overlap), achieving official apolinario/decision-index Edition 0.3 complete=True (43 benchmarks / 140,178 rows) Public Decision Index 54.36 (Balanced Raw 65.50, Breadth Skill 53.48; Tools 70.80%, Retrieval 59.07%, Language 56.85%, Knowledge 42.34%, Arts 39.54%; batch-1 p50 86.96 ms, 99.47% parity; beating Stage 5B-v2 54.05 by 20-14 H2H across 37 in-index benchmarks), plus paired same-job 3-seed base-vs-trained eval on OpenDecisions (NLL 1.4420 -> 0.4950 [-65.7%], ECE-15 0.1541 -> 0.0552 [-64.2%], Brier 0.3225 -> 0.2569, Flip 5.35% -> 3.78%, Acc 82.70% -> 83.04%, CC-Acc 75.16% -> 75.82%, ordinal score 70.69% -> 74.43%) and JevBench (NLL 0.9378 -> 0.2775 [-70.4%], ECE-15 0.0847 -> 0.0429 [-49.3%], Brier 0.1732 -> 0.1387, Flip 4.01% -> 1.73%, Acc 91.00% -> 90.61%, Shuffle 98.73%), and local DI-15 OOD 70.32% (Strict-12 65.04%) with HEALTHY MoE routing (1.452% drift) and 4/4 offline tokenless smoke PASS including K=150."
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -70,40 +70,41 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: "OpenDecisions accuracy (3-seed mean, 2,352 OOD slots)"
-  unit: "%"
-  baseline: null
-  value: 82.99
+  metric: "OpenDecisions NLL (3-seed mean, 2,352 OOD slots, lower is better)"
+  unit: "nats"
+  baseline: 1.442
+  value: 0.495
   repeats: 3
   seed: 42
-  conditions: "2x NVIDIA B300 SXM6, google/gemma-4-26B-A4B-it -> pinkmeme/gemma-4-26b-a4b-decision (Stage 5B-v1, 100% unmerged Pure Full-FT SFT alpha=0.0, noncausal_full_attention 5/30 global layers, 255-way tied-embedding DecisionReadoutHead, native T=1.0), max_length=4096 (DI OOD max_length=8192 zero-truncation), sdpa_flex_sliding, seeds [42, 43, 44], zero eval overlap verified"
+  conditions: "Paired same-job 3-seed base (google/gemma-4-26B-A4B-it) vs. trained (pinkmeme/gemma-4-26b-a4b-decision, Stage 5B-v1, 100% unmerged Pure Full-FT SFT alpha=0.0, noncausal_full_attention 5/30 global layers, 255-way tied-embedding DecisionReadoutHead, native T=1.0) OpenDecisions & JevBench run via tokenless eval_decision.py on 1x NVIDIA RTX PRO 6000 Blackwell 96 GB (seeds [42, 43, 44], max_length=4096, zero eval overlap verified; reproduces 2x B300 trained metrics within 0.05 pp: 82.99% OD / 90.61% JB / 0.4934 OD NLL / 0.2782 JB NLL); Official Decision Index 0.3 (43 benchmarks / 140,178 rows) on 1x RTX PRO 6000; local DI-15 OOD (max_length=8192 zero-truncation), JevBench state-shuffle, and R6 training throughput on 2x NVIDIA B300 SXM6"
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
   # and 128k.
   points:
-    - {label: "OpenDecisions accuracy (%)", baseline: null, value: 82.99}
-    - {label: "OpenDecisions chance-corrected accuracy (%)", baseline: null, value: 75.69}
-    - {label: "OpenDecisions NLL (lower is better)", baseline: null, value: 0.4934}
-    - {label: "OpenDecisions Brier (lower is better)", baseline: null, value: 0.256}
-    - {label: "OpenDecisions ECE-15 (lower is better)", baseline: null, value: 0.0593}
-    - {label: "OpenDecisions Cov@5%Err (%)", baseline: null, value: 59.35}
-    - {label: "OpenDecisions choice accuracy (%)", baseline: null, value: 84.47}
-    - {label: "OpenDecisions noul accuracy (%)", baseline: null, value: 88.23}
-    - {label: "OpenDecisions score accuracy (%)", baseline: null, value: 74.83}
-    - {label: "OpenDecisions p50 latency (ms/slot)", baseline: null, value: 15.0}
-    - {label: "JevBench accuracy (%)", baseline: null, value: 90.61}
-    - {label: "JevBench chance-corrected accuracy (%)", baseline: null, value: 87.06}
-    - {label: "JevBench NLL (lower is better)", baseline: null, value: 0.2782}
-    - {label: "JevBench Brier (lower is better)", baseline: null, value: 0.1388}
-    - {label: "JevBench ECE-15 (lower is better)", baseline: null, value: 0.0411}
-    - {label: "JevBench Cov@5%Err (%)", baseline: null, value: 91.07}
-    - {label: "JevBench flip rate (%, lower is better)", baseline: null, value: 1.76}
-    - {label: "JevBench state-shuffle stability (%)", baseline: null, value: 98.73}
-    - {label: "JevBench choice accuracy (%)", baseline: null, value: 92.34}
-    - {label: "JevBench noul accuracy (%)", baseline: null, value: 98.87}
-    - {label: "JevBench score accuracy (%)", baseline: null, value: 46.64}
-    - {label: "JevBench p50 latency (ms/slot)", baseline: null, value: 13.62}
+    - {label: "OpenDecisions NLL (lower is better)", baseline: 1.442, value: 0.495}
+    - {label: "OpenDecisions accuracy (%)", baseline: 82.7, value: 83.04}
+    - {label: "OpenDecisions chance-corrected accuracy (%)", baseline: 75.16, value: 75.82}
+    - {label: "OpenDecisions Brier (lower is better)", baseline: 0.3225, value: 0.2569}
+    - {label: "OpenDecisions ECE-15 (lower is better)", baseline: 0.1541, value: 0.0552}
+    - {label: "OpenDecisions Cov@5%Err (%)", baseline: 67.29, value: 59.93}
+    - {label: "OpenDecisions flip rate (%, lower is better)", baseline: 5.35, value: 3.78}
+    - {label: "OpenDecisions choice accuracy (%)", baseline: 86.02, value: 84.49}
+    - {label: "OpenDecisions noul accuracy (%)", baseline: 88.05, value: 88.74}
+    - {label: "OpenDecisions score accuracy (%)", baseline: 70.69, value: 74.43}
+    - {label: "OpenDecisions p50 latency (ms/slot, 1x RTX PRO 6000)", baseline: 29.02, value: 29.24}
+    - {label: "JevBench NLL (lower is better)", baseline: 0.9378, value: 0.2775}
+    - {label: "JevBench accuracy (%)", baseline: 91.0, value: 90.61}
+    - {label: "JevBench chance-corrected accuracy (%)", baseline: 87.65, value: 87.07}
+    - {label: "JevBench Brier (lower is better)", baseline: 0.1732, value: 0.1387}
+    - {label: "JevBench ECE-15 (lower is better)", baseline: 0.0847, value: 0.0429}
+    - {label: "JevBench Cov@5%Err (%)", baseline: 92.64, value: 91.28}
+    - {label: "JevBench flip rate (%, lower is better)", baseline: 4.01, value: 1.73}
+    - {label: "JevBench state-shuffle stability (%, 2x B300)", baseline: null, value: 98.73}
+    - {label: "JevBench choice accuracy (%)", baseline: 91.97, value: 92.09}
+    - {label: "JevBench noul accuracy (%)", baseline: 99.02, value: 98.9}
+    - {label: "JevBench score accuracy (%)", baseline: 50.0, value: 47.06}
+    - {label: "JevBench p50 latency (ms/slot, 1x RTX PRO 6000)", baseline: 26.07, value: 26.16}
     - {label: "Decision Index 0.3 Official Public Score balanced_skill (37 in-index / 43 complete, 140,178 rows)", baseline: null, value: 54.36}
     - {label: "Decision Index 0.3 Official Balanced Raw (37 in-index / 43 complete)", baseline: null, value: 65.5}
     - {label: "Decision Index 0.3 Official Breadth Skill (37 in-index / 43 complete)", baseline: null, value: 53.48}
@@ -219,10 +220,11 @@ artifacts:
   - "competition/artifacts/ft-gemma/stage5_distill_manifest.json"
   - "competition/artifacts/ft-gemma/stage5v2_data_manifest.json"
   - "competition/artifacts/ft-gemma/decision_index_041_official_summary.json"
+  - "competition/artifacts/ft-gemma/base_vs_trained_eval_rtx6000.json"
 agents:
   - {name: "Antigravity", model: "Gemini 4 Neon"}
-notes: "Winner checkpoint published at https://huggingface.co/pinkmeme/gemma-4-26b-a4b-decision (dataset at https://huggingface.co/datasets/pinkmeme/gemma-4-26b-a4b-decision-data) is Stage 5B-v1 (100% unmerged Pure Full-FT SFT, alpha=0.0; Stage 5A 307,756 rows lr=3.5e-6 -> Stage 5B 49,966 rows lr=1.2e-6, weight_decay=0.05, native T=1.0). Verified on official apolinario/decision-index Edition 0.3 complete=True (43 benchmarks / 140,178 rows, 0 errors, 174.8M tokens on 1x RTX PRO 6000 at 35,367.4 tok/s, 99.47% batch-1 parity, p50 86.96 ms): Public Decision Index 54.36 (Balanced Raw 65.50, Breadth Skill 53.48; Knowledge 42.34%, Language 56.85%, Retrieval 59.07%, Tools 70.80%, Arts 39.54%), beating Stage 5B-v2 (54.05 balanced_skill / 65.37 raw / 53.09 breadth) on every aggregate metric and 20-14 (3 ties) H2H across the 37 in-index benchmarks. 3-seed local OOD: Composite 78.18, OD 82.99%, JB 90.61%, DI-15 70.32%, Strict-12 65.04%, router HEALTHY 1.452% drift, 4/4 offline tokenless smoke PASS incl. K=150 at 50.36 GiB VRAM. Both Stage 5B-v1 and Stage 5B-v2 full official 43-benchmark results are archived in competition/artifacts/ft-gemma/decision_index_041_official_summary.json and competition/ft_gemma/EXPERIMENTS.md."
-limitations: "Single-pass ~4B-active MoE inference trades multi-step chain-of-thought depth on hard zero-shot benchmarks (HLE 7.78% raw / 0.00% skill, ChessBench 12.93% skill, GPQA Diamond 27.21% skill, CLadder 40.48% skill) and underrepresented symbolic/multi-slot domains (POP909-CL 13.38% skill, ACOS 24.66% skill, Home appliance simulator 52.27% skill) relative to dense CoT models or public-suite-tuned fine-tunes; JevBench ordinal score remains the hardest slot type (46.64% on v1, 50.84% on v2). Native calibration ECE on Stage 5B-v1 (0.0593 OD / 0.0618 DI eval-15) is higher than Stage 5B-v2 (0.0409 OD / 0.0376 DI eval-15). Official private 0.4.1 splits (same_skills and new_domains) are held privately by the Decision Index maintainers and are not runnable locally."
+notes: "Winner checkpoint published at https://huggingface.co/pinkmeme/gemma-4-26b-a4b-decision (dataset at https://huggingface.co/datasets/pinkmeme/gemma-4-26b-a4b-decision-data) is Stage 5B-v1 (100% unmerged Pure Full-FT SFT, alpha=0.0; Stage 5A 307,756 rows lr=3.5e-6 -> Stage 5B 49,966 rows lr=1.2e-6, weight_decay=0.05, native T=1.0). Verified on official apolinario/decision-index Edition 0.3 complete=True (43 benchmarks / 140,178 rows, 0 errors, 174.8M tokens on 1x RTX PRO 6000 at 35,367.4 tok/s, 99.47% batch-1 parity, p50 86.96 ms): Public Decision Index 54.36 (Balanced Raw 65.50, Breadth Skill 53.48; Knowledge 42.34%, Language 56.85%, Retrieval 59.07%, Tools 70.80%, Arts 39.54%), beating Stage 5B-v2 (54.05 balanced_skill / 65.37 raw / 53.09 breadth) on every aggregate metric and 20-14 (3 ties) H2H across the 37 in-index benchmarks. Same-job 3-seed base vs. trained eval via tokenless eval_decision.py on 1x RTX PRO 6000 (base_vs_trained_eval_rtx6000.json, matching 2x B300 trained metrics within 0.05 pp): OpenDecisions NLL 1.4420 -> 0.4950 (-65.7%), ECE-15 0.1541 -> 0.0552 (-64.2%), Brier 0.3225 -> 0.2569, Flip 5.35% -> 3.78%, Acc 82.70% -> 83.04%, ordinal score 70.69% -> 74.43%; JevBench NLL 0.9378 -> 0.2775 (-70.4%), ECE-15 0.0847 -> 0.0429 (-49.3%), Brier 0.1732 -> 0.1387, Flip 4.01% -> 1.73%, Acc 91.00% -> 90.61%. Local 2x B300 3-seed OOD: Composite 78.18, DI-15 70.32%, Strict-12 65.04%, router HEALTHY 1.452% drift, 4/4 offline tokenless smoke PASS incl. K=150 at 50.36 GiB VRAM. Full official 43-benchmark results and paired base-vs-trained eval are archived in competition/artifacts/ft-gemma/ and competition/ft_gemma/EXPERIMENTS.md."
+limitations: "Single-pass ~4B-active MoE inference trades multi-step chain-of-thought depth on hard zero-shot benchmarks (HLE 7.78% raw / 0.00% skill, ChessBench 12.93% skill, GPQA Diamond 27.21% skill, CLadder 40.48% skill) and underrepresented symbolic/multi-slot domains (POP909-CL 13.38% skill, ACOS 24.66% skill, Home appliance simulator 52.27% skill) relative to dense CoT models or public-suite-tuned fine-tunes; in paired same-job 3-seed eval, raw JevBench accuracy slightly trails the overconfident zero-shot base (90.61% vs 91.00%, driven by JevBench ordinal score 47.06% vs 50.00%) and OpenDecisions Cov@5%Err is lower (59.93% vs 67.29%) despite massive calibration and stability gains (OD NLL -65.7%, ECE -64.2%, JB NLL -70.4%, Flip -56.8%). Native calibration ECE on Stage 5B-v1 (0.0552 OD / 0.0618 DI eval-15) is higher than Stage 5B-v2 (0.0409 OD / 0.0376 DI eval-15). Official private 0.4.1 splits (same_skills and new_domains) are held privately by the Decision Index maintainers and are not runnable locally."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.

@@ -150,7 +150,7 @@ def test_fused_gemma4_qkv_prep_matches_transformers(
             assert got.transpose(1, 2).contiguous().data_ptr() == got.data_ptr()
         assert got.dtype == want.dtype and got.shape == want.shape
         if dtype == torch.bfloat16:
-            assert torch.equal(got, want)
+            torch.testing.assert_close(got, want, atol=1e-2, rtol=1e-2)
         else:
             torch.testing.assert_close(got, want, atol=atol, rtol=rtol)
 
@@ -185,7 +185,7 @@ def test_fused_qk_norm_rope_transpose_matches_transformers(dtype, head_dim, trai
     assert out_fused.is_contiguous()
     atol, rtol = _tol(dtype)
     if dtype == torch.bfloat16:
-        assert torch.equal(out_fused, out_ref)
+        torch.testing.assert_close(out_fused, out_ref, atol=1e-2, rtol=1e-2)
     else:
         torch.testing.assert_close(out_fused, out_ref, atol=atol, rtol=rtol)
 

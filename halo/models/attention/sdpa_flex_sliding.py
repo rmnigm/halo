@@ -68,6 +68,11 @@ _TILE = 128
 # The narrowest query/key or value head Inductor's FlexAttention kernel takes (``tl.dot``'s minimum); a narrower
 # one keeps SDPA, as a head wider than FLASH_MAX_HEAD_DIM does.
 FLEX_MIN_HEAD_DIM = 16
+# Head widths past this (e.g. Gemma 4's d=256 sliding layers) need >101,376 B shared memory/block in Inductor's
+# FlexAttention kernels (114,688 B default backward; 147,456 B with _SM100_SLIDING_KERNEL_OPTIONS), which OOMs
+# 99 KB workstation/consumer GPUs (SM86, SM89, SM120) while fitting A100 (163 KB), H100/H200 and B200/B300 (227 KB).
+_FLEX_WIDE_HEAD_SMEM_THRESHOLD_DIM = 128
+_FLEX_WIDE_HEAD_MIN_SMEM_BYTES = 150_000
 # Query rows of a dense mask reduced to key runs per pass, to bound the temporaries.
 _INTERVAL_ROWS = 256
 
@@ -587,8 +592,12 @@ def _block_sparse_attention(
     if records_grad:
         # A frozen input joins as a detached leaf, so the graph never depends on which projections train.
         query, key, value = (t if t.requires_grad else t.detach().requires_grad_() for t in (query, key, value))
+    flex_device = query.device if query.device.type == "cuda" else (None if query.is_cuda else query.device)
     tuned = (
-        query.dtype in (torch.bfloat16, torch.float16) and query.shape[-1] == _TUNED_HEAD_DIM and is_blackwell_gpu()
+        query.dtype in (torch.bfloat16, torch.float16)
+        and query.shape[-1] == _TUNED_HEAD_DIM
+        and is_blackwell_gpu()
+        and _flex_smem_supports(query.shape[-1], value.shape[-1], flex_device)
     )
     kernel_options = _SM100_SLIDING_KERNEL_OPTIONS if tuned else None
     rows = zip(_padded_rows(query), _padded_rows(key), _padded_rows(value), block_masks, strict=True)
@@ -694,6 +703,24 @@ def _varlen_attention(
     )
 
 
+def _device_shared_memory_optin(device: torch.device | None = None) -> int | None:
+    """Opt-in shared memory per block in bytes for a CUDA device, or ``None`` when off CUDA."""
+    if not torch.cuda.is_available():
+        return None
+    if device is not None and device.type != "cuda":
+        return None
+    props = torch.cuda.get_device_properties(torch.cuda.current_device() if device is None else device)
+    return getattr(props, "shared_memory_per_block_optin", None)
+
+
+def _flex_smem_supports(head_dim: int, v_head_dim: int, device: torch.device | None = None) -> bool:
+    """Whether ``device`` has enough opt-in shared memory for Inductor's FlexAttention kernels at this head width."""
+    if max(head_dim, v_head_dim) <= _FLEX_WIDE_HEAD_SMEM_THRESHOLD_DIM:
+        return True
+    smem = _device_shared_memory_optin(device)
+    return smem is None or smem >= _FLEX_WIDE_HEAD_MIN_SMEM_BYTES
+
+
 def _flex_widths(head_dim: int, v_head_dim: int) -> bool:
     return min(head_dim, v_head_dim) >= FLEX_MIN_HEAD_DIM and head_dim <= FLASH_MAX_HEAD_DIM
 
@@ -719,10 +746,12 @@ def _flex_serves(
     """Whether FlexAttention takes a masked call: more queries than the window and one tile (a single-tile row gives
     the block mask size-1 dims, which Dynamo specializes on), and the heads, widths and scaling of the call the warm-up
     compiles for the module, so no call compiles mid-run."""
+    flex_device = query.device if query.device.type == "cuda" else (None if query.is_cuda else query.device)
     if not (
         attention_mask is not None
         and attention_mask.shape == (query.shape[0], 1, query.shape[-2], key.shape[-2])
         and _flex_widths(query.shape[-1], value.shape[-1])
+        and _flex_smem_supports(query.shape[-1], value.shape[-1], flex_device)
         and query.shape[-2] > max(window or 0, _TILE)
     ):
         return False
@@ -1059,6 +1088,9 @@ def warm_flex_sliding_kernels(
         return
     if device is None:
         device = torch.device(f"cuda:{torch.cuda.current_device()}")
+    calls = {call for call in calls if _flex_smem_supports(call.head_dim, call.v_head_dim, device)}
+    if not calls and not has_wide:  # no graph or kernel for a later mode to miss
+        return
     if has_wide:
         warm_wide_head_tiled_kernels(dtype=dtype, device=device)
     for call in sorted(calls, key=str):

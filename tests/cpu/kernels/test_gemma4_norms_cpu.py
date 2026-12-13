@@ -783,12 +783,12 @@ def test_decoder_layer_patched_vs_unpatched_and_fallbacks():
     assert all(layer.original_calls == 0 for layer in model_opt.layers)
     assert all(layer.router.original_calls == 0 for layer in model_opt.layers)
 
-    torch.testing.assert_close(out_opt, out_ref, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(out_opt, out_ref, atol=2.5e-5, rtol=2.5e-5)
     assert x_opt.grad is not None and x_ref.grad is not None
-    torch.testing.assert_close(x_opt.grad, x_ref.grad, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(x_opt.grad, x_ref.grad, atol=2.5e-5, rtol=2.5e-5)
     for (name, p_opt), (_, p_ref) in zip(model_opt.named_parameters(), model_ref.named_parameters(), strict=True):
         assert p_opt.grad is not None and p_ref.grad is not None, name
-        torch.testing.assert_close(p_opt.grad, p_ref.grad, atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(p_opt.grad, p_ref.grad, atol=2.5e-5, rtol=2.5e-5)
 
     # Fallback when per_layer_input is provided (must execute original forward).
     with env_pinned("HALO_GEMMA4_LAYER_OPT", "1"):

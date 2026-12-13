@@ -17,7 +17,6 @@ from halo.data.collators.decision import DECISION_BATCH_KEYS, DecisionDataCollat
 from halo.data.decision_protocol import QUESTION_TYPE_CHOICE, QUESTION_TYPE_NOUL, QUESTION_TYPE_SCORE
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.model_loading.decision import attach_decision_head, init_readout_from_lm_head
-from halo.models.attention import sdpa_flex_sliding
 from halo.models.attention.bidirectional import apply_bidirectional_attention
 from halo.models.decision.readout import (
     DecisionModel,
@@ -34,8 +33,6 @@ from halo.trainers.decision.adapters import forward_decision_option_logits
 from halo.trainers.decision.loss import DecisionLoss
 from halo.trainers.decision.trainer import DecisionTrainer
 from halo.trainers.hidden_state_forward import HiddenStateForwardMixin
-from tests.common.attention_stubs import causal_attention
-from tests.common.flex_sliding import flex_sliding_on_cpu
 
 
 def _tiny_llama(*, attn_implementation: str = "eager", tie_word_embeddings: bool = False) -> LlamaForCausalLM:
@@ -228,116 +225,6 @@ def test_apply_bidirectional_attention_hybrid_selective_and_mode_transition():
 
     with pytest.raises(ValueError, match="Unsupported attention_mode"):
         apply_bidirectional_attention(model, attn_implementation="eager", attention_mode="invalid")  # type: ignore[arg-type]
-
-
-def _eager_noncausal_attention(
-    query: torch.Tensor,
-    key: torch.Tensor,
-    value: torch.Tensor,
-    attention_mask: torch.Tensor | None,
-    *,
-    scaling: float,
-) -> torch.Tensor:
-    """Reference eager GQA attention matching HF Transformers' ``eager_attention_forward``."""
-    group = query.shape[1] // key.shape[1]
-    k_rep = key.repeat_interleave(group, dim=1)
-    v_rep = value.repeat_interleave(group, dim=1)
-    scores = torch.matmul(query, k_rep.transpose(-1, -2)) * scaling
-    if attention_mask is not None:
-        mask = attention_mask[:, :, :, : key.shape[-2]]
-        if mask.dtype == torch.bool:
-            scores = scores.masked_fill(~mask, torch.finfo(scores.dtype).min)
-        else:
-            scores = scores + mask.to(scores.dtype)
-    weights = torch.softmax(scores, dim=-1, dtype=torch.float32).to(query.dtype)
-    return torch.matmul(weights, v_rep).transpose(1, 2).contiguous()
-
-
-@pytest.mark.parametrize(
-    "mask_kind",
-    ["none", "bool_pad_4d", "bool_full_4d", "additive_pad_4d"],
-)
-def test_sdpa_flex_sliding_noncausal_wide_head_matches_eager(mask_kind: str):
-    """Non-causal wide-head global calls (e.g. Gemma 4 ``head_dim=512`` under ``noncausal_full_attention``) hit
-    ``_matmul_global_attention`` and match eager attention forward and backward to ``atol=1e-4``."""
-    batch, heads, kv_heads, seq, dim = 2, 8, 2, 12, 512
-    scaling = 1.0
-    gen = torch.Generator().manual_seed(17)
-    q_base = torch.randn(batch, heads, seq, dim, generator=gen) * 0.1
-    k_base = torch.randn(batch, kv_heads, seq, dim, generator=gen) * 0.1
-    v_base = torch.randn(batch, kv_heads, seq, dim, generator=gen) * 0.1
-    grad_out = torch.randn(batch, seq, heads, dim, generator=gen) * 0.1
-
-    pad_2d = torch.tensor([[1] * seq, [1] * 8 + [0] * (seq - 8)], dtype=torch.bool)
-    if mask_kind == "none":
-        mask = None
-    elif mask_kind == "bool_pad_4d":
-        mask = pad_2d[:, None, None, :]
-    elif mask_kind == "bool_full_4d":
-        mask = pad_2d[:, None, None, :].expand(batch, 1, seq, seq).clone()
-    else:
-        mask = torch.zeros(batch, 1, 1, seq, dtype=torch.float32).masked_fill(
-            ~pad_2d[:, None, None, :], torch.finfo(torch.float32).min
-        )
-
-    module = causal_attention(heads=heads, kv_heads=kv_heads, head_dim=dim, scaling=scaling, sliding_window=None)
-    module.is_causal = False
-
-    q_got, k_got, v_got = (t.clone().requires_grad_(True) for t in (q_base, k_base, v_base))
-    q_ref, k_ref, v_ref = (t.clone().requires_grad_(True) for t in (q_base, k_base, v_base))
-
-    calls: list[int] = []
-    real_matmul = sdpa_flex_sliding._matmul_global_attention
-
-    def spy(*args, **kwargs):
-        calls.append(1)
-        return real_matmul(*args, **kwargs)
-
-    with patch.object(sdpa_flex_sliding, "_matmul_global_attention", spy):
-        out_got, _ = flex_sliding_on_cpu(module, q_got, k_got, v_got, mask, scaling=scaling)
-    out_got.backward(grad_out)
-
-    out_ref = _eager_noncausal_attention(q_ref, k_ref, v_ref, mask, scaling=scaling)
-    out_ref.backward(grad_out)
-
-    assert calls == [1], f"expected _matmul_global_attention to serve non-causal wide-head call ({mask_kind})"
-    torch.testing.assert_close(out_got, out_ref, atol=1e-4, rtol=1e-4)
-    torch.testing.assert_close(q_got.grad, q_ref.grad, atol=1e-4, rtol=1e-4)
-    torch.testing.assert_close(k_got.grad, k_ref.grad, atol=1e-4, rtol=1e-4)
-    torch.testing.assert_close(v_got.grad, v_ref.grad, atol=1e-4, rtol=1e-4)
-
-    # Padded keys must stay strictly isolated from real query outputs.
-    if mask is not None:
-        k_pert = k_base.clone()
-        v_pert = v_base.clone()
-        k_pert[1, :, 8:] = 9.0
-        v_pert[1, :, 8:] = -7.0
-        with torch.no_grad():
-            out_pert, _ = flex_sliding_on_cpu(module, q_base, k_pert, v_pert, mask, scaling=scaling)
-        torch.testing.assert_close(out_pert[1, :8], out_got.detach()[1, :8], atol=1e-5, rtol=1e-5)
-
-
-def test_sdpa_flex_sliding_noncausal_narrow_head_keeps_sdpa():
-    """Narrow-head non-causal modules (e.g. Gemma 4 vision tower, ``head_dim=72``) stay on SDPA even when flash SDPA
-    is disabled process-wide."""
-    module = causal_attention(heads=4, kv_heads=4, head_dim=72, scaling=1.0, sliding_window=None)
-    module.is_causal = False
-    q = torch.randn(1, 4, 16, 72)
-    k = torch.randn(1, 4, 16, 72)
-    v = torch.randn(1, 4, 16, 72)
-    calls: list[int] = []
-    real_matmul = sdpa_flex_sliding._matmul_global_attention
-
-    with (
-        patch.object(torch.backends.cuda, "flash_sdp_enabled", lambda: False),
-        patch.object(
-            sdpa_flex_sliding, "_matmul_global_attention", lambda *a, **k: calls.append(1) or real_matmul(*a, **k)
-        ),
-    ):
-        out, _ = flex_sliding_on_cpu(module, q, k, v, None, scaling=1.0)
-    assert calls == []
-    expected = _eager_noncausal_attention(q, k, v, None, scaling=1.0)
-    torch.testing.assert_close(out, expected, atol=1e-4, rtol=1e-4)
 
 
 class _ReadoutSyncGuard(TorchDispatchMode):

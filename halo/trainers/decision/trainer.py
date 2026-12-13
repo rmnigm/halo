@@ -4,14 +4,14 @@ import dataclasses
 import logging
 import math
 import os
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from typing import Any
 
 import torch
 import torch.nn as nn
 from datasets import Dataset
 from safetensors.torch import load_file
-from torch.utils.data import DataLoader, Subset
+from torch.utils.data import DataLoader, IterableDataset, Subset
 from transformers import DataCollator, PreTrainedModel, PreTrainedTokenizerBase, Trainer
 from transformers.trainer_callback import TrainerCallback
 from transformers.trainer_utils import EvalPrediction
@@ -30,7 +30,6 @@ from halo.configs.decision import DecisionConfig
 from halo.data.collators.collator_rules import reject_multi_document_rows
 from halo.data.collators.decision import DecisionDataCollator
 from halo.data.decision_protocol import QUESTION_TYPE_IDS
-from halo.data.rank_balanced_sampler import RankBalancedSampler, extract_sequence_lengths
 from halo.distributed.fsdp import reshard_fsdp2_modules
 from halo.distributed.parallelism_config import ParallelismConfig
 from halo.model_loading.dtype import resolve_training_dtype
@@ -63,7 +62,6 @@ from halo.trainers.decision.metrics import (
 from halo.trainers.decision.rules import reject_unsupported_decision_args
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from halo.trainers.hidden_state_forward import HiddenStateForwardMixin
-from halo.trainers.loop.dataloaders import resolve_data_seed
 
 logger = logging.getLogger(__name__)
 
@@ -76,6 +74,26 @@ def _read_decision_config_file(path: str) -> dict[str, Any] | None:
 
 def _ranks_checkpoints_on_metric(args: Any, metric_name: str) -> bool:
     return (getattr(args, "metric_for_best_model", None) or "").removeprefix("eval_") == metric_name
+
+
+def _extract_sequence_lengths(dataset: Any) -> list[int] | None:
+    """Return per-row ``input_ids`` lengths for map-style datasets, or ``None`` if unavailable."""
+    if isinstance(dataset, (IterableDataset, Mapping)):
+        return None
+    if isinstance(dataset, Dataset):
+        if "input_ids" not in dataset.column_names:
+            return None
+        return [len(ids) for ids in dataset["input_ids"]]
+    try:
+        size = len(dataset)
+    except TypeError:
+        return None
+    if size == 0:
+        return []
+    first = dataset[0]
+    if not isinstance(first, Mapping) or "input_ids" not in first:
+        return None
+    return [len(dataset[idx]["input_ids"]) for idx in range(size)]
 
 
 def _split_optimizer_readout_lr(optimizer: torch.optim.Optimizer, readout_ids: set[int], readout_lr: float) -> None:
@@ -310,7 +328,7 @@ class DecisionTrainer(HiddenStateForwardMixin, DistributedTrainerMixin, Trainer)
         else:
             raw_dataset = eval_dataset if eval_dataset is not None else self.eval_dataset
 
-        lengths = extract_sequence_lengths(raw_dataset)
+        lengths = _extract_sequence_lengths(raw_dataset)
         if not lengths:
             return super().get_eval_dataloader(eval_dataset=eval_dataset)
 
@@ -321,27 +339,6 @@ class DecisionTrainer(HiddenStateForwardMixin, DistributedTrainerMixin, Trainer)
             else Subset(raw_dataset, sorted_indices)
         )
         return super().get_eval_dataloader(eval_dataset=sorted_dataset)
-
-    def _get_train_sampler(self, train_dataset=None):
-        """Use :class:`RankBalancedSampler` when ``balance_rank_loads=True`` to eliminate cross-rank load skew."""
-        if not getattr(self.args, "balance_rank_loads", False):
-            return super()._get_train_sampler(train_dataset)
-        dataset = self.train_dataset if train_dataset is None else train_dataset
-        if dataset is None:
-            return None
-        lengths = extract_sequence_lengths(dataset)
-        if lengths is None:
-            raise ValueError(
-                "balance_rank_loads=True requires a map-style training dataset with an 'input_ids' column so "
-                "sequence lengths can be balanced across data-parallel ranks."
-            )
-        dp_size, _ = self.dp_shard_geometry()
-        return RankBalancedSampler(
-            lengths,
-            batch_size=self._train_loader_batch_size(),
-            dp_size=dp_size,
-            seed=resolve_data_seed(self.args),
-        )
 
     def prediction_step(
         self,

@@ -5,7 +5,7 @@ import pytest
 import torch
 import torch.nn.functional
 
-from halo.kernels.grouped_mm import grouped_mm, grouped_mm_grads
+from halo.kernels.grouped_mm import grouped_mm
 
 
 def _reference_grouped_mm(mat_a, mat_b, offs=None):
@@ -44,14 +44,6 @@ def test_int64_offsets_are_normalized_and_grads_keep_input_dtype():
     out.float().sum().backward()
     assert mat_a.grad is not None and mat_a.grad.dtype == torch.bfloat16
     assert mat_b.grad is not None and mat_b.grad.dtype == torch.bfloat16
-
-
-def test_grouped_mm_grads_casts_int64_offsets():
-    mat_a, mat_b, offs = _inputs()
-    grad_out = torch.randn(6, 4, dtype=torch.bfloat16)
-    grad_a, grad_b = grouped_mm_grads(mat_a.detach(), mat_b.detach(), grad_out, offs, True, True)
-    assert grad_a is not None and grad_a.shape == mat_a.shape and grad_a.dtype == torch.bfloat16
-    assert grad_b is not None and grad_b.shape == mat_b.shape and grad_b.dtype == torch.bfloat16
 
 
 if __name__ == "__main__":

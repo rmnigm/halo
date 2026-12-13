@@ -374,11 +374,8 @@ def _query_tp_shard_size(module: torch.nn.Module) -> int:
     return 1
 
 
-def attention_call(module: torch.nn.Module, *, include_non_causal: bool = False) -> AttentionCall | None:
-    is_causal = getattr(module, "is_causal", None)
-    if not hasattr(module, "num_key_value_groups"):
-        return None
-    if not is_causal and not (include_non_causal and is_causal is False):
+def attention_call(module: torch.nn.Module) -> AttentionCall | None:
+    if not getattr(module, "is_causal", False) or not hasattr(module, "num_key_value_groups"):
         return None
     heads = _module_heads(module) // _query_tp_shard_size(module)
     head_dim = getattr(module, "qk_head_dim", None) or module.head_dim
@@ -390,7 +387,6 @@ def attention_call(module: torch.nn.Module, *, include_non_causal: bool = False)
         window=_module_window(module),
         scaling=getattr(module, "scaling", None),
         softcap=getattr(module, "attn_logit_softcapping", None) or None,
-        is_causal=bool(is_causal),
     )
 
 
@@ -402,14 +398,14 @@ def _cp_shards_map(modules: list[torch.nn.Module]) -> dict[int, int]:
     }
 
 
-def attention_calls(model: torch.nn.Module, *, include_non_causal: bool = False) -> set[AttentionCall]:
+def attention_calls(model: torch.nn.Module) -> set[AttentionCall]:
     """Read per module, so a pipeline stage reports its own layers. A Ulysses wrapper makes the call of the module it
     wraps over its rank's share of the heads, which FA4's backward keys on once it packs them."""
     modules = list(model.modules())
     cp_shards = _cp_shards_map(modules)
     calls = set()
     for module in modules:
-        call = attention_call(module, include_non_causal=include_non_causal)
+        call = attention_call(module)
         if call is not None:
             shards = cp_shards.get(id(module), 1)
             calls.add(call._replace(heads=call.heads // shards, kv_heads=call.kv_heads // shards))

@@ -13,21 +13,12 @@ import torch
 import torch.nn as nn
 from transformers.masking_utils import (
     ALL_MASK_ATTENTION_FUNCTIONS,
-    and_masks,
     create_bidirectional_mask,
     create_recurrent_attention_mask,
     create_sliding_window_causal_mask,
-    find_packed_sequence_indices,
-    packed_sequence_mask_function,
 )
 
 from halo.models.attention.layout import LAYER_TYPE_KINDS, LINEAR_ATTENTION_LAYER_TYPE, AttentionKind
-from halo.models.attention.sdpa_flex_sliding import (
-    SDPA_FLEX_SLIDING,
-    PackedDocumentMask,
-    build_packed_document_bounds,
-    build_packed_document_mask,
-)
 from halo.models.attention.selection import effective_attn_implementation, is_flash_attn_implementation
 from halo.models.introspection.config_access import get_config_field, text_config
 from halo.models.introspection.module_tree import backbone_with_layers, input_embedding_backbone
@@ -153,11 +144,6 @@ def _always_true_mask(
     return torch.ones_like(q_idx, dtype=torch.bool)
 
 
-def _packed_full_mask(documents: torch.Tensor) -> torch.Tensor:
-    """Each token of a padding-free row sees every token of its own document: ``[B, 1, S, S]`` from ``[B, S]`` ids."""
-    return (documents[:, :, None] == documents[:, None, :])[:, None]
-
-
 def _full_bidirectional_mask(
     *,
     mask_cfg: Any,
@@ -165,11 +151,8 @@ def _full_bidirectional_mask(
     embeddings: torch.Tensor,
     attention_mask: torch.Tensor | None,
     padding: torch.Tensor,
-    documents: torch.Tensor | None,
 ) -> Any:
     """Return a non-``None`` bidirectional mask so Transformers never falls back to ``create_causal_mask``."""
-    if documents is not None:
-        return _packed_full_mask(documents)
     if impl in _SDPA_LIKE_ATTN_IMPLS:
         return padding[:, None, None, :].bool()
     mask = create_bidirectional_mask(config=mask_cfg, inputs_embeds=embeddings, attention_mask=attention_mask)
@@ -199,11 +182,8 @@ def _build_layer_type_mask(
     attention_mask: torch.Tensor | None,
     padding: torch.Tensor,
     position_ids: torch.Tensor | None,
-    documents: torch.Tensor | None,
     full_attention_only: bool,
 ) -> Any:
-    """``documents`` holds a padding-free row's per-token document ids (SDPA-like impls only); each layer type then
-    keeps its attention inside the token's document."""
     kind = LAYER_TYPE_KINDS.get(layer_type)
     if kind is None:
         raise ValueError(
@@ -221,11 +201,9 @@ def _build_layer_type_mask(
             embeddings=embeddings,
             attention_mask=attention_mask,
             padding=padding,
-            documents=documents,
         )
     if kind is AttentionKind.WINDOW:
         if full_attention_only:
-            # Transformers isolates a padding-free row's documents itself, off its restarting position_ids.
             return create_sliding_window_causal_mask(
                 config=mask_cfg,
                 inputs_embeds=embeddings,
@@ -237,60 +215,11 @@ def _build_layer_type_mask(
         and_fn: Callable[..., torch.Tensor] | None = (
             _BidirectionalWindowOverlay(raw_window) if isinstance(raw_window, int) and raw_window > 0 else None
         )
-        if documents is not None:
-            in_document = packed_sequence_mask_function(documents)
-            and_fn = in_document if and_fn is None else and_masks(and_fn, in_document)
         return create_bidirectional_mask(
             config=mask_cfg,
             inputs_embeds=embeddings,
             attention_mask=attention_mask,
             and_mask_function=and_fn,
-        )
-    raise ValueError(
-        f"Bidirectional attention mask construction does not support layer_type={layer_type!r} (kind={kind.value!r})."
-    )
-
-
-def _build_packed_layer_type_mask(
-    layer_type: str,
-    *,
-    text_cfg: Any,
-    doc_start: torch.Tensor,
-    doc_end: torch.Tensor,
-    cu_seqlens: torch.Tensor | None,
-    max_len: int | None,
-    embeddings: torch.Tensor,
-    padding: torch.Tensor,
-    full_attention_only: bool,
-) -> Any:
-    """Compact ``O(B * S)`` per-document mask per layer type for ``sdpa_flex_sliding``, with zero ``[S, S]``
-    allocation and zero host syncs."""
-    kind = LAYER_TYPE_KINDS.get(layer_type)
-    if kind is None:
-        raise ValueError(
-            f"Unsupported layer_type={layer_type!r} for bidirectional attention mask construction; "
-            f"known types: {sorted(LAYER_TYPE_KINDS)}."
-        )
-    if kind is AttentionKind.NONE:
-        if layer_type == LINEAR_ATTENTION_LAYER_TYPE:
-            return create_recurrent_attention_mask(config=text_cfg, inputs_embeds=embeddings, attention_mask=padding)
-        return padding
-    if kind is AttentionKind.FULL:
-        return build_packed_document_mask(
-            doc_start, doc_end, causal=False, sliding_window=None, cu_seqlens=cu_seqlens, max_len=max_len
-        )
-    if kind is AttentionKind.WINDOW:
-        raw_window = getattr(text_cfg, "sliding_window", None) if text_cfg is not None else None
-        window = raw_window if isinstance(raw_window, int) and raw_window > 0 else None
-        if full_attention_only and window is None:
-            raise ValueError("Could not find a positive sliding_window in config for sliding-window attention mask.")
-        return build_packed_document_mask(
-            doc_start,
-            doc_end,
-            causal=full_attention_only,
-            sliding_window=window,
-            cu_seqlens=cu_seqlens,
-            max_len=max_len,
         )
     raise ValueError(
         f"Bidirectional attention mask construction does not support layer_type={layer_type!r} (kind={kind.value!r})."
@@ -328,7 +257,7 @@ class _BidirectionalMaskHook:
     ) -> tuple[tuple[Any, ...], dict[str, Any]] | None:
         positional = len(args) > self._mask_param_idx and "attention_mask" not in kwargs
         attention_mask = args[self._mask_param_idx] if positional else kwargs.get("attention_mask")
-        if isinstance(attention_mask, (dict, PackedDocumentMask)):
+        if isinstance(attention_mask, dict):
             return None
         if attention_mask is not None and attention_mask.ndim == 4:
             return None
@@ -340,96 +269,20 @@ class _BidirectionalMaskHook:
         layer_types = tuple(dict.fromkeys(str(lt) for lt in raw_layer_types)) if raw_layer_types else ()
         uses_dict = self._uses_mask_dict and bool(layer_types)
 
-        position_ids = (
-            args[self._pos_param_idx]
-            if self._pos_param_idx is not None and len(args) > self._pos_param_idx and "position_ids" not in kwargs
-            else kwargs.get("position_ids")
-        )
-        cu_seq_lens_q = kwargs.get("cu_seq_lens_q")
-        max_length_q = kwargs.get("max_length_q")
-        if cu_seq_lens_q is not None:
+        if kwargs.get("cu_seq_lens_q") is not None:
+            if not is_flash_attn_implementation(impl):
+                raise ValueError(
+                    f"Bidirectional mask hook cannot isolate packed cu_seq_lens_q on non-flash backend {impl!r}. "
+                    "Use flash_attention_2, flash_attention_3 or flash_attention_4, or disable padding_free."
+                )
             if attention_mask is not None:
                 raise ValueError(
                     "Bidirectional varlen forward received both cu_seq_lens_q and a dense attention_mask; omit "
-                    "attention_mask under padding_free so the kernels isolate documents."
+                    "attention_mask under padding_free so FlashAttention isolates documents via cu_seq_lens_q/k."
                 )
-            if is_flash_attn_implementation(impl):
-                if uses_dict:
-                    return self._replace_mask(
-                        args, kwargs, positional=positional, mask_value=dict.fromkeys(layer_types)
-                    )
-                return None
-            if impl not in _SDPA_LIKE_ATTN_IMPLS or position_ids is None:
-                raise ValueError(
-                    f"Bidirectional mask hook cannot isolate packed cu_seq_lens_q on backend {impl!r} "
-                    f"(position_ids given: {position_ids is not None}). Use flash_attention_2/3/4, or "
-                    f"{sorted(_SDPA_LIKE_ATTN_IMPLS)} with the row's restarting position_ids, or disable padding_free."
-                )
-
-        # On sdpa_flex_sliding without a dense 2-D padding mask, build O(B * S) document bounds directly with zero
-        # [S, S] allocation and zero host syncs (skipping transformers' find_packed_sequence_indices .all() sync).
-        if (
-            attention_mask is None
-            and impl == SDPA_FLEX_SLIDING
-            and not getattr(text_cfg, "num_kv_shared_layers", 0)
-            and (cu_seq_lens_q is not None or (position_ids is not None and position_ids.ndim == 2))
-        ):
-            ref = args[0] if args else kwargs.get("input_ids")
-            if ref is None:
-                ref = kwargs.get("inputs_embeds")
-            if ref is None or ref.ndim < 2:
-                raise ValueError(
-                    "Bidirectional mask hook requires input_ids or inputs_embeds when attention_mask is None."
-                )
-            batch_size, seq_len = ref.shape[0], ref.shape[1]
-            doc_start, doc_end = build_packed_document_bounds(
-                position_ids,
-                batch_size=batch_size,
-                seq_len=seq_len,
-                device=ref.device,
-                cu_seqlens=cu_seq_lens_q,
-            )
-            if not uses_dict:
-                mask = build_packed_document_mask(
-                    doc_start,
-                    doc_end,
-                    causal=False,
-                    sliding_window=None,
-                    cu_seqlens=cu_seq_lens_q,
-                    max_len=max_length_q,
-                )
-                return self._replace_mask(args, kwargs, positional=positional, mask_value=mask)
-            needs_padding = any(LAYER_TYPE_KINDS.get(lt) is AttentionKind.NONE for lt in layer_types)
-            padding = torch.ones((batch_size, seq_len), dtype=torch.long, device=ref.device) if needs_padding else None
-            embeddings = (
-                _reference_embeddings(module, padding, kwargs.get("inputs_embeds")) if padding is not None else None
-            )
-            mask_dict = {
-                lt: _build_packed_layer_type_mask(
-                    lt,
-                    text_cfg=text_cfg,
-                    doc_start=doc_start,
-                    doc_end=doc_end,
-                    cu_seqlens=cu_seq_lens_q,
-                    max_len=max_length_q,
-                    embeddings=embeddings,
-                    padding=padding,
-                    full_attention_only=self._full_attention_only,
-                )
-                for lt in layer_types
-            }
-            return self._replace_mask(args, kwargs, positional=positional, mask_value=mask_dict)
-
-        # A row whose position_ids restart holds several documents; the dense masks keep each token inside its own, as
-        # transformers' causal masks do off the same position_ids.
-        documents = (
-            find_packed_sequence_indices(position_ids)
-            if attention_mask is None
-            and impl in _SDPA_LIKE_ATTN_IMPLS
-            and position_ids is not None
-            and position_ids.ndim == 2
-            else None
-        )
+            if uses_dict:
+                return self._replace_mask(args, kwargs, positional=positional, mask_value=dict.fromkeys(layer_types))
+            return None
 
         if attention_mask is None:
             if is_flash_attn_implementation(impl):
@@ -478,10 +331,14 @@ class _BidirectionalMaskHook:
                 embeddings=embeddings,
                 attention_mask=attention_mask,
                 padding=padding,
-                documents=documents,
             )
             return self._replace_mask(args, kwargs, positional=positional, mask_value=mask)
 
+        position_ids = (
+            args[self._pos_param_idx]
+            if self._pos_param_idx is not None and len(args) > self._pos_param_idx and "position_ids" not in kwargs
+            else kwargs.get("position_ids")
+        )
         mask_dict = {
             lt: _build_layer_type_mask(
                 lt,
@@ -492,7 +349,6 @@ class _BidirectionalMaskHook:
                 attention_mask=attention_mask,
                 padding=padding,
                 position_ids=position_ids,
-                documents=documents,
                 full_attention_only=self._full_attention_only,
             )
             for lt in layer_types

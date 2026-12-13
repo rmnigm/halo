@@ -86,7 +86,11 @@ def backbone_with_layers(model: torch.nn.Module) -> torch.nn.Module | None:
     seen: set[int] = set()
     while candidate is not None and id(candidate) not in seen:
         seen.add(id(candidate))
-        if not is_peft_model(candidate) and not isinstance(candidate, BaseTuner) and decoder_layers(candidate) is not None:
+        if (
+            not is_peft_model(candidate)
+            and not isinstance(candidate, BaseTuner)
+            and decoder_layers(candidate) is not None
+        ):
             return candidate
         candidate = (
             getattr(candidate, "language_model", None)

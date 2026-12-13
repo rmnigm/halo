@@ -43,26 +43,6 @@ logger = logging.getLogger(__name__)
 
 _SLERP_DOT_THRESHOLD = 0.9995  # above this the vectors are ~colinear → lerp (slerp is unstable)
 _DECISION_COMPAT_KEYS = ("mode", "num_options", "bias", "bidirectional_attention", "attention_mode", "codes")
-_DECISION_LM_HEAD_KEYS: tuple[str, ...] = (
-    "lm_head.weight",
-    "language_model.lm_head.weight",
-    "model.language_model.embed_tokens.weight",
-    "language_model.embed_tokens.weight",
-    "model.embed_tokens.weight",
-    "embed_tokens.weight",
-)
-_DECISION_EXCUSED_HEAD_KEYS: frozenset[str] = frozenset({"lm_head.weight", "language_model.lm_head.weight"})
-_DECISION_EXCUSED_MEDIA_ROOTS: frozenset[str] = frozenset(
-    {
-        "vision_tower",
-        "embed_vision",
-        "multi_modal_projector",
-        "mm_projector",
-        "visual",
-        "audio_tower",
-        "embed_audio",
-    }
-)
 
 # Outside these ranges the ops merge something else without raising: a density outside (0, 1] keeps every delta, a t
 # outside [0, 1] extrapolates past both models, and a non-finite value writes non-finite weights.
@@ -99,25 +79,17 @@ class _TensorReader:
     def keys(self) -> set[str]:
         return set(self.weight_map)
 
-    def remap_keys(self, alias_to_raw: dict[str, str]) -> None:
-        """Expose raw shard keys under canonical reference names (e.g. ``model.layers.*`` → ``layers.*``)."""
-        self.weight_map = {alias: self.weight_map[raw] for alias, raw in alias_to_raw.items()}
-        self._raw_by_alias = dict(alias_to_raw)
-
-    def _raw(self, key: str) -> str:
-        return getattr(self, "_raw_by_alias", {}).get(key, key)
-
     def get(self, key: str) -> torch.Tensor:
-        return self._handle(key).get_tensor(self._raw(key))
+        return self._handle(key).get_tensor(key)
 
     def nbytes(self, key: str) -> int:
-        return header_nbytes(self._handle(key).get_slice(self._raw(key)))
+        return header_nbytes(self._handle(key).get_slice(key))
 
     def numel(self, key: str) -> int:
-        return header_numel(self._handle(key).get_slice(self._raw(key)))
+        return header_numel(self._handle(key).get_slice(key))
 
     def shape(self, key: str) -> tuple[int, ...]:
-        return tuple(self._handle(key).get_slice(self._raw(key)).get_shape())
+        return tuple(self._handle(key).get_slice(key).get_shape())
 
     def _handle(self, key: str):
         path = self.weight_map[key]
@@ -433,145 +405,31 @@ def _validate_decision_configs(paths: list[str]) -> None:
                 )
 
 
-def _decision_base_lm_head_key(reader: _TensorReader) -> str | None:
-    """Return the LM-head (or tied input embedding) weight key in a CausalLM or composite VLM contributor."""
-    for cand in _DECISION_LM_HEAD_KEYS:
-        if cand in reader.weight_map:
-            return cand
-    return None
-
-
-def _is_excused_decision_causal_key(key: str) -> bool:
-    """True for an untied LM head or a composite VLM vision/audio/projector key absent from a DecisionModel."""
-    if key in _DECISION_EXCUSED_HEAD_KEYS:
-        return True
-    return key.removeprefix("model.").partition(".")[0] in _DECISION_EXCUSED_MEDIA_ROOTS
-
-
-def _map_decision_causal_keys(ref_keys: set[str], raw_keys: set[str]) -> dict[str, str] | None:
-    """Map every ``ref_keys`` entry 1-to-1 onto a CausalLM or composite VLM contributor's ``raw_keys``."""
-    alias_to_raw: dict[str, str] = {}
-    used_raw: set[str] = set()
-    for key in ref_keys:
-        matched: str | None = None
-        for cand in (key, f"model.{key}", f"model.language_model.{key}", f"language_model.{key}"):
-            if cand in raw_keys:
-                matched = cand
-                break
-        if matched is None or matched in used_raw:
-            return None
-        alias_to_raw[key] = matched
-        used_raw.add(matched)
-    return alias_to_raw
-
-
-def _align_decision_causal_contributors(
-    paths: list[str],
-    readers: list[_TensorReader],
-    base_reader: _TensorReader | None,
-) -> dict[str, str]:
-    """When merging a ``linear_readout`` DecisionModel (``layers.*`` or ``language_model.*`` + ``readout.safetensors``)
-    with a pretrained CausalLM or composite VLM checkpoint (``model.layers.*`` / ``model.language_model.*`` + head or
-    tied embeddings), remap the base's backbone keys 1-to-1 to the DecisionModel's layout and return
-    ``{model_dir: lm_head_key}`` for joint readout projection."""
-    if not os.path.isfile(os.path.join(paths[0], DECISION_READOUT_FILE)):
-        return {}
-    ref_keys = readers[0].keys()
-    causal_lm_keys: dict[str, str] = {}
-    targets: list[tuple[str, _TensorReader]] = [
-        (p, r)
-        for p, r in zip(paths[1:], readers[1:], strict=True)
-        if not os.path.isfile(os.path.join(p, DECISION_READOUT_FILE))
-    ]
-    if base_reader is not None and not os.path.isfile(os.path.join(base_reader.model_dir, DECISION_READOUT_FILE)):
-        targets.append((base_reader.model_dir, base_reader))
-    for model_dir, reader in targets:
-        # A directory with decision_config.json (minus readout.safetensors) is a DecisionModel backbone, not a CausalLM.
-        if os.path.isfile(os.path.join(model_dir, DECISION_CONFIG_FILE)):
-            continue
-        raw_keys = reader.keys()
-        lm_key = _decision_base_lm_head_key(reader)
-        if lm_key is None:
-            continue
-        alias_to_raw = _map_decision_causal_keys(ref_keys, raw_keys)
-        if alias_to_raw is None:
-            continue
-        unmapped = raw_keys - set(alias_to_raw.values())
-        unexpected = sorted(key for key in unmapped if not _is_excused_decision_causal_key(key))
-        if unexpected:
-            raise ValueError(
-                f"{model_dir} carries {len(unexpected)} unexpected tensor(s) {unexpected[:5]} beyond the aligned "
-                f"DecisionModel backbone, LM head and composite media towers; refusing to silently drop them."
-            )
-        causal_lm_keys[model_dir] = lm_key
-        # Keep the raw lm_head key accessible for readout projection before remapping backbone keys.
-        reader._decision_lm_head_shard = reader.weight_map[lm_key]
-        reader._decision_lm_head_key = lm_key
-        reader.remap_keys(alias_to_raw)
-    return causal_lm_keys
-
-
 def _plan_decision_readout_sidecar(
     paths: list[str],
-    readers: list[_TensorReader],
     base_model: str | None,
-    base_reader: _TensorReader | None,
     *,
     method: str,
     weights: list[float],
-    causal_lm_keys: dict[str, str] | None = None,
-    preserve_readout_norm: bool = False,
 ) -> tuple[str, ...]:
     """Verify ``readout.safetensors`` presence, key sets, shapes and metadata compatibility before writing."""
     _validate_decision_configs(paths)
-    causal_dirs = set(causal_lm_keys or ())
     present = [p for p in paths if os.path.isfile(os.path.join(p, DECISION_READOUT_FILE))]
     if not present:
-        if preserve_readout_norm:
-            raise ValueError("--preserve_readout_norm requires DecisionModel checkpoints with readout.safetensors.")
         return ()
-    missing = [p for p in paths if p not in present and p not in causal_dirs]
-    if missing:
+    if len(present) != len(paths):
+        missing = [p for p in paths if p not in present]
         raise ValueError(
             f"Only {len(present)}/{len(paths)} merged checkpoints contain {DECISION_READOUT_FILE} "
-            f"(missing in {missing}). Merge checkpoints that share the same decision readout layout, or pass a "
-            f"same-architecture CausalLM base checkpoint for joint lm_head readout interpolation."
+            f"(missing in {missing}). Merge checkpoints that share the same decision readout layout."
         )
-    if causal_dirs:
-        ref_cfg = read_decision_config(paths[0]) or {}
-        token_ids = [int(t) for t in (ref_cfg.get("token_ids") or ref_cfg.get("option_token_ids") or [])]
-        if not token_ids:
-            raise ValueError(
-                f"Joint readout merge with CausalLM checkpoint(s) {sorted(causal_dirs)} requires 'token_ids' in "
-                f"{os.path.join(paths[0], DECISION_CONFIG_FILE)}."
-            )
-        with safe_open(os.path.join(paths[0], DECISION_READOUT_FILE), framework="pt", device="cpu") as fh0:
-            ref_shape = tuple(fh0.get_slice("weight").get_shape())
-        reader_by_dir = dict(zip(paths, readers, strict=True))
-        if base_model and base_reader is not None:
-            reader_by_dir[base_model] = base_reader
-        for cdir in sorted(causal_dirs):
-            creader = reader_by_dir[cdir]
-            with safe_open(creader._decision_lm_head_shard, framework="pt", device="cpu") as cfh:
-                lm_shape = tuple(cfh.get_slice(creader._decision_lm_head_key).get_shape())
-            if len(lm_shape) != 2 or lm_shape[1] != ref_shape[1]:
-                raise ValueError(
-                    f"CausalLM head {creader._decision_lm_head_key!r} shape {lm_shape} in {cdir} is incompatible "
-                    f"with readout weight shape {ref_shape}."
-                )
-            if any(tid < 0 or tid >= lm_shape[0] for tid in token_ids[: ref_shape[0]]):
-                raise ValueError(
-                    f"token_ids in {os.path.join(paths[0], DECISION_CONFIG_FILE)} exceed vocab size {lm_shape[0]} "
-                    f"in {cdir}."
-                )
     base_has_sidecar = bool(base_model and os.path.isfile(os.path.join(base_model, DECISION_READOUT_FILE)))
-    base_is_causal = bool(base_model and base_model in causal_dirs)
-    if base_model is not None and not base_has_sidecar and not base_is_causal and sum(weights) == 0.0:
+    if base_model is not None and not base_has_sidecar and sum(weights) == 0.0:
         raise ValueError(
             f"{base_model} has no {DECISION_READOUT_FILE}, so {DECISION_READOUT_FILE} falls back to linear averaging "
             f"across contributors, which requires non-zero weight sum (got weights={weights} under method={method!r})."
         )
-    contributors = [*present, *([base_model] if base_has_sidecar and base_model is not None else [])]
+    contributors = [*paths, *([base_model] if base_has_sidecar and base_model is not None else [])]
     ref_keys: set[str] | None = None
     shapes_by_key: dict[str, dict[str, tuple[int, ...]]] = {}
     for model_dir in contributors:
@@ -592,67 +450,22 @@ def _plan_decision_readout_sidecar(
             raise ValueError(
                 f"shape mismatch for {DECISION_READOUT_FILE} tensor {key!r} across merged checkpoints: {shapes}"
             )
-    if (
-        base_is_causal
-        and not base_has_sidecar
-        and ref_keys is not None
-        and "base" in MERGE_METHODS[method].tensor_args
-    ):
-        unsupported = sorted(ref_keys - {"weight", "bias"})
-        if unsupported:
-            raise ValueError(
-                f"Cannot merge {DECISION_READOUT_FILE} tensor(s) {unsupported} under method={method!r}: "
-                f"CausalLM/VLM base_model {base_model!r} only projects 'weight' and zero-initialized 'bias'."
-            )
     return (DECISION_READOUT_FILE,)
-
-
-def _project_causal_lm_head_to_readout(
-    reader: _TensorReader,
-    ref_weight: torch.Tensor,
-    token_ids: list[int],
-) -> torch.Tensor:
-    """Slice ``lm_head.weight[token_ids]`` from a CausalLM contributor into the ``DecisionReadoutHead`` weight layout."""
-    shard_path = reader._decision_lm_head_shard
-    lm_key = reader._decision_lm_head_key
-    with safe_open(shard_path, framework="pt", device="cpu") as fh:
-        lm_w = fh.get_tensor(lm_key)
-    n_init = min(len(token_ids), ref_weight.shape[0])
-    if lm_w.ndim != 2 or lm_w.shape[1] != ref_weight.shape[1]:
-        raise ValueError(
-            f"CausalLM head {lm_key!r} shape {tuple(lm_w.shape)} in {reader.model_dir} is incompatible with "
-            f"readout weight shape {tuple(ref_weight.shape)}."
-        )
-    idx = torch.tensor(token_ids[:n_init], dtype=torch.long)
-    out = ref_weight.float().clone()
-    out[:n_init] = lm_w.index_select(0, idx).float()
-    return out.to(ref_weight.dtype)
 
 
 def _merge_decision_readout_sidecar(
     paths: list[str],
-    readers: list[_TensorReader],
     base_model: str | None,
-    base_reader: _TensorReader | None,
     output_dir: str,
     method: str,
     weights: list[float],
     knob_values: dict[str, float],
     verbose: bool,
-    *,
-    causal_lm_keys: dict[str, str] | None = None,
-    preserve_readout_norm: bool = False,
 ) -> None:
-    """Merge ``readout.safetensors`` across ``paths`` (projecting ``lm_head[token_ids]`` for CausalLM base
-    contributors), preserving each tensor's native stored dtype and optionally restoring per-row L2 norms."""
-    causal_dirs = set(causal_lm_keys or ())
-    ref_cfg = read_decision_config(paths[0]) or {}
-    token_ids = [int(t) for t in (ref_cfg.get("token_ids") or ref_cfg.get("option_token_ids") or [])]
-
+    """Merge ``readout.safetensors`` across ``paths``, preserving each tensor's native stored dtype."""
     base_path = os.path.join(base_model, DECISION_READOUT_FILE) if base_model else ""
-    has_base_sidecar = bool(base_path and os.path.isfile(base_path))
-    has_base_causal = bool(base_model and base_model in causal_dirs and base_reader is not None)
-    if base_model is not None and not has_base_sidecar and not has_base_causal:
+    has_base = bool(base_path and os.path.isfile(base_path))
+    if base_model is not None and not has_base:
         sidecar_method = "linear"
         logger.info(
             f"{base_model} has no {DECISION_READOUT_FILE}; linearly averaging {DECISION_READOUT_FILE} "
@@ -664,58 +477,23 @@ def _merge_decision_readout_sidecar(
     merged: dict[str, torch.Tensor] = {}
     with contextlib.ExitStack() as stack:
         handles = [
-            (
-                stack.enter_context(safe_open(os.path.join(p, DECISION_READOUT_FILE), framework="pt", device="cpu"))
-                if os.path.isfile(os.path.join(p, DECISION_READOUT_FILE))
-                else None
-            )
+            stack.enter_context(safe_open(os.path.join(p, DECISION_READOUT_FILE), framework="pt", device="cpu"))
             for p in paths
         ]
-        base_handle = (
-            stack.enter_context(safe_open(base_path, framework="pt", device="cpu")) if has_base_sidecar else None
-        )
-        assert handles[0] is not None
+        base_handle = stack.enter_context(safe_open(base_path, framework="pt", device="cpu")) if has_base else None
         for key in sorted(handles[0].keys()):
-            ref_tensor = handles[0].get_tensor(key)
-            tensors: list[torch.Tensor] = []
-            for p, reader, handle in zip(paths, readers, handles, strict=True):
-                if handle is not None:
-                    tensors.append(handle.get_tensor(key))
-                elif key == "weight" and p in causal_dirs:
-                    tensors.append(_project_causal_lm_head_to_readout(reader, ref_tensor, token_ids))
-                elif key == "bias" and p in causal_dirs:
-                    tensors.append(torch.zeros_like(ref_tensor))
-                else:
-                    tensors.append(ref_tensor)
-            if base_handle is not None:
-                base_tensor = base_handle.get_tensor(key)
-            elif has_base_causal and base_reader is not None and key == "weight":
-                base_tensor = _project_causal_lm_head_to_readout(base_reader, ref_tensor, token_ids)
-            elif has_base_causal and base_reader is not None and key == "bias":
-                base_tensor = torch.zeros_like(ref_tensor)
-            else:
-                base_tensor = None
-            if base_tensor is None and "base" in MERGE_METHODS[sidecar_method].tensor_args:
-                raise ValueError(
-                    f"Cannot merge {DECISION_READOUT_FILE} tensor {key!r} under method={sidecar_method!r}: "
-                    f"base_model {base_model!r} provides no base tensor for {key!r}."
-                )
-            native_dtype = ref_tensor.dtype
-            merged_t = _merge_single_tensor(
+            tensors = [handle.get_tensor(key) for handle in handles]
+            base_tensor = base_handle.get_tensor(key) if base_handle is not None else None
+            native_dtype = tensors[0].dtype
+            merged[key] = _merge_single_tensor(
                 key, tensors, base_tensor, sidecar_method, weights, knob_values, native_dtype
-            )
-            if preserve_readout_norm and key == "weight" and merged_t.ndim == 2:
-                ref_norms = ref_tensor.float().norm(dim=-1, keepdim=True).clamp(min=1e-8)
-                cur_norms = merged_t.float().norm(dim=-1, keepdim=True).clamp(min=1e-8)
-                merged_t = (merged_t.float() * (ref_norms / cur_norms)).to(native_dtype)
-            merged[key] = merged_t.contiguous()
+            ).contiguous()
 
     out_path = os.path.join(output_dir, DECISION_READOUT_FILE)
     save_safetensors_file(merged, out_path, metadata=SAFETENSORS_METADATA)
     if verbose:
         logger.info(
-            f"  merged {DECISION_READOUT_FILE} ({len(merged)} tensor(s)) via '{sidecar_method}' "
-            f"(preserve_readout_norm={preserve_readout_norm}) → {output_dir}"
+            f"  merged {DECISION_READOUT_FILE} ({len(merged)} tensor(s)) via '{sidecar_method}' → {output_dir}"
         )
 
 
@@ -785,7 +563,6 @@ def merge_models(
     max_shard_size: str = DEFAULT_MAX_SHARD_SIZE,
     allow_missing_tokenizer: bool = False,
     trust_remote_code: bool = True,
-    preserve_readout_norm: bool = False,
     verbose: bool = True,
 ) -> None:
     """Merge ``model_specs`` into ``output_dir``; a knob the chosen method does not read is refused."""
@@ -797,27 +574,15 @@ def merge_models(
             reject_in_place_conversion(source, output_dir)
     readers = [_TensorReader(p) for p in paths]
     base_reader = _TensorReader(base_model) if base_model else None
-    causal_lm_keys = _align_decision_causal_contributors(paths, readers, base_reader)
     contributors = [*readers, *([base_reader] if base_reader is not None else [])]
 
     # Minus the base keys the shipped model rebuilds or drops at load; every contributor must provide exactly these.
-    aux_source = (
-        tokenizer_source or (paths[0] if (base_model and base_model in causal_lm_keys) else base_model) or paths[0]
-    )
+    aux_source = tokenizer_source or base_model or paths[0]
     ref_keys = _reference_keys(readers, base_reader)
     excused = _excused_base_keys(ref_keys, readers, aux_source, trust_remote_code=trust_remote_code)
     ref_keys = [key for key in ref_keys if key not in excused]
     _check_key_coverage(set(ref_keys), contributors, excused)
-    merged_sidecars = _plan_decision_readout_sidecar(
-        paths,
-        readers,
-        base_model,
-        base_reader,
-        method=method,
-        weights=weights,
-        causal_lm_keys=causal_lm_keys,
-        preserve_readout_norm=preserve_readout_norm,
-    )
+    merged_sidecars = _plan_decision_readout_sidecar(paths, base_model, method=method, weights=weights)
 
     # Created past the last input gate, so a refused merge leaves no directory behind.
     os.makedirs(output_dir, exist_ok=True)
@@ -866,16 +631,12 @@ def merge_models(
     if merged_sidecars:
         _merge_decision_readout_sidecar(
             paths,
-            readers,
             base_model,
-            base_reader,
             output_dir,
             method,
             weights,
             knob_values,
             verbose,
-            causal_lm_keys=causal_lm_keys,
-            preserve_readout_norm=preserve_readout_norm,
         )
     _reset_merged_decision_calibration(output_dir)
     logger.info(f"✓ Merged model saved to {output_dir}")

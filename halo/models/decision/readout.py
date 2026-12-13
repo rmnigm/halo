@@ -263,8 +263,8 @@ def resolve_decision_readout_spec(
     )
 
     mode: ResolvedReadoutMode
-    if readout_mode in RESOLVED_READOUT_MODES:
-        mode = readout_mode  # type: ignore[assignment]
+    if readout_mode == "lm_head" or readout_mode == "linear_readout":
+        mode = readout_mode
     elif decision_meta.get("mode") in RESOLVED_READOUT_MODES:
         mode = decision_meta["mode"]
     elif has_readout_file:
@@ -291,12 +291,13 @@ def resolve_decision_readout_spec(
     attention_mode: BidirectionalAttentionMode | None = None
     if raw_attn_mode is not None:
         attn_mode_str = str(raw_attn_mode)
-        if attn_mode_str not in BIDIRECTIONAL_ATTENTION_MODES:
+        if attn_mode_str == "bidirectional" or attn_mode_str == "noncausal_full_attention":
+            attention_mode = attn_mode_str
+        else:
             raise ValueError(
                 f"Unsupported attention_mode={attn_mode_str!r} in {DECISION_CONFIG_FILE}; "
                 f"expected one of {BIDIRECTIONAL_ATTENTION_MODES}."
             )
-        attention_mode = attn_mode_str  # type: ignore[assignment]
 
     raw_temp = decision_meta.get("calibration_temperature", decision_meta.get("temperature", 1.0))
     calibration_temperature = float(raw_temp)

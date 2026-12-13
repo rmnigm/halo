@@ -1043,9 +1043,10 @@ def main(argv: list[str] | None = None) -> int:
     args.output_dir.mkdir(parents=True, exist_ok=True)
     json_path = args.output_dir / "eval_report.json"
     md_path = args.output_dir / "eval_report.md"
+    md_text = render_markdown(report) + "\n"
     json_path.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    md_path.write_text(render_markdown(report) + "\n", encoding="utf-8")
-    sys.stdout.write(render_markdown(report) + "\n")
+    md_path.write_text(md_text, encoding="utf-8")
+    sys.stdout.write(md_text)
     return 0
 
 

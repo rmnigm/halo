@@ -70,7 +70,7 @@ def _load_prefill_model(
     if "gpt-oss" in model_name.lower() and DEFAULT_GPT_OSS_TEMPLATE.is_file():
         tok.chat_template = DEFAULT_GPT_OSS_TEMPLATE.read_text(encoding="utf-8")
 
-    model_config = resolve_build_config(model_name)
+    model_config = resolve_build_config(model_name, revision=None, trust_remote_code=False)
     requested_attn = None if not attn_implementation or attn_implementation == "auto" else attn_implementation
     selected_attn = resolve_attn_implementation(
         model_config, requested_attn, torch.bfloat16, sinks_policy=SinksPolicy.LIVE

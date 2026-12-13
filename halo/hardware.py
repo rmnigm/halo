@@ -1,7 +1,6 @@
 """Host and accelerator facts. Kernel predicates read compute capability; the FLOPS table is keyed by SKU name, because
 peaks differ within one architecture."""
 
-import functools
 import logging
 import math
 import os
@@ -19,35 +18,6 @@ _CGROUP_ROOT = "/sys/fs/cgroup"
 # One `<id>:<controllers>:<path>` line per hierarchy (v2's has no controllers).
 _PROC_SELF_CGROUP = "/proc/self/cgroup"
 
-_ORIG_CUDA_IS_AVAILABLE = torch.cuda.is_available
-_ORIG_CUDA_CURRENT_DEVICE = torch.cuda.current_device
-_ORIG_CUDA_GET_DEVICE_CAPABILITY = torch.cuda.get_device_capability
-_ORIG_CUDA_GET_DEVICE_PROPERTIES = torch.cuda.get_device_properties
-_ORIG_CUDA_GET_DEVICE_NAME = torch.cuda.get_device_name
-_ORIG_SUBPROCESS_RUN = subprocess.run
-
-
-@functools.cache
-def _cached_device_capability(device_index: int) -> tuple[int, int]:
-    return _ORIG_CUDA_GET_DEVICE_CAPABILITY(device_index)
-
-
-def _device_capability() -> tuple[int, int] | None:
-    if not torch.cuda.is_available():
-        return None
-    if (
-        torch.cuda.is_available is _ORIG_CUDA_IS_AVAILABLE
-        and torch.cuda.current_device is _ORIG_CUDA_CURRENT_DEVICE
-        and torch.cuda.get_device_capability is _ORIG_CUDA_GET_DEVICE_CAPABILITY
-    ):
-        return _cached_device_capability(_ORIG_CUDA_CURRENT_DEVICE())
-    return torch.cuda.get_device_capability()
-
-
-@functools.cache
-def _cached_device_total_bytes(device_index: int) -> int:
-    return int(_ORIG_CUDA_GET_DEVICE_PROPERTIES(device_index).total_memory)
-
 
 def current_device() -> torch.device:
     return torch.device("cuda", torch.cuda.current_device()) if torch.cuda.is_available() else torch.device("cpu")
@@ -58,47 +28,30 @@ def device_total_bytes(device: str) -> int | None:
     device or without CUDA."""
     if not device.startswith("cuda") or not torch.cuda.is_available():
         return None
-    dev = torch.device(device)
-    if (
-        torch.cuda.is_available is _ORIG_CUDA_IS_AVAILABLE
-        and torch.cuda.get_device_properties is _ORIG_CUDA_GET_DEVICE_PROPERTIES
-    ):
-        idx = dev.index if dev.index is not None else torch.cuda.current_device()
-        return _cached_device_total_bytes(idx)
-    return torch.cuda.get_device_properties(dev).total_memory
+    return torch.cuda.get_device_properties(torch.device(device)).total_memory
 
 
 def is_blackwell_gpu() -> bool:
     """Data-center Blackwell (SM100+), the FA4 architecture; open-ended so a later SM keeps FA4."""
-    cap = _device_capability()
-    return cap is not None and cap[0] >= 10
-
-
-def is_sm120_gpu() -> bool:
-    """Workstation/consumer Blackwell (SM120, e.g. RTX PRO 6000), where CUTLASS grouped_mm lacks native kernels."""
-    cap = _device_capability()
-    return cap is not None and cap[0] == 12
+    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 10
 
 
 def is_hopper_gpu() -> bool:
     """Hopper (SM90), the FA3 architecture."""
-    cap = _device_capability()
-    return cap is not None and cap[0] == 9
+    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] == 9
 
 
 def supports_flash_attention() -> bool:
     """Ampere (SM80) or newer, the floor of every FlashAttention build."""
-    cap = _device_capability()
-    return cap is not None and cap[0] >= 8
+    return torch.cuda.is_available() and torch.cuda.get_device_capability()[0] >= 8
 
 
 def supports_grouped_mm() -> bool:
     """SM90+ compute capability. A failing read propagates: the answer picks the expert weight layout, and a rank
     answering differently from its peers would hang the expert all-gather."""
-    cap = _device_capability()
-    if cap is None:
+    if not torch.cuda.is_available():
         return False
-    major, minor = cap
+    major, minor = torch.cuda.get_device_capability()
     return (major * 10 + minor) >= 90
 
 
@@ -202,7 +155,7 @@ def _classify_gpu_name(gpu_name_upper: str) -> str | None:
     return next((key for key, tokens in candidates if reported.issuperset(tokens)), None)
 
 
-def _detect_gpu_model_uncached() -> str | None:
+def detect_gpu_model() -> str | None:
     if not torch.cuda.is_available():
         return None
 
@@ -221,21 +174,6 @@ def _detect_gpu_model_uncached() -> str | None:
     except Exception:
         logger.debug("GPU model detection failed", exc_info=True)
         return None
-
-
-@functools.cache
-def _cached_detect_gpu_model() -> str | None:
-    return _detect_gpu_model_uncached()
-
-
-def detect_gpu_model() -> str | None:
-    if (
-        torch.cuda.is_available is _ORIG_CUDA_IS_AVAILABLE
-        and torch.cuda.get_device_name is _ORIG_CUDA_GET_DEVICE_NAME
-        and subprocess.run is _ORIG_SUBPROCESS_RUN
-    ):
-        return _cached_detect_gpu_model()
-    return _detect_gpu_model_uncached()
 
 
 def get_gpu_peak_flops(gpu_model: str, precision: str) -> float | None:

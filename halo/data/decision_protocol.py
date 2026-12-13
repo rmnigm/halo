@@ -139,7 +139,9 @@ def resolve_option_tokens(
         return spec.codes, spec.token_ids if needs_ids else ()
 
     if needs_ids:
-        target_count = spec.num_options if spec.mode == "linear_readout" else min(spec.num_options, _DEFAULT_LM_HEAD_OPTION_COUNT)
+        target_count = (
+            spec.num_options if spec.mode == "linear_readout" else min(spec.num_options, _DEFAULT_LM_HEAD_OPTION_COUNT)
+        )
         discovered_codes, discovered_ids = discover_single_token_codes(tokenizer, max_options=target_count)
         if not discovered_codes:
             raise ValueError(
@@ -476,7 +478,9 @@ def encode_decision_rows(
         else:
             effective_codes = option_keys
 
-        question_text = render_question_text(question, effective_codes, escapes, option_descriptions=option_descriptions)
+        question_text = render_question_text(
+            question, effective_codes, escapes, option_descriptions=option_descriptions
+        )
         prompt_text = _apply_decision_chat_template(tokenizer, f"State:\n{safe_state}\n\n{question_text}")
         input_ids = [int(tid) for tid in tokenizer.encode(prompt_text, add_special_tokens=False)]
         if not input_ids or (max_length > 0 and len(input_ids) > max_length):

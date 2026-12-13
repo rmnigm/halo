@@ -9,7 +9,7 @@ import random
 import sys
 import time
 from collections import defaultdict
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import asdict
 from datetime import UTC, datetime
 from pathlib import Path
@@ -251,6 +251,18 @@ def _assemble_v1(
     return stage5a_rows, stage5b_rows, comp
 
 
+def _iter_stage1_raw(stage1_path: Path | None, repo_id: str) -> Iterable[Mapping[str, Any]]:
+    if stage1_path is not None and stage1_path.is_file():
+        pf = pq.ParquetFile(str(stage1_path))
+        for rg_idx in range(pf.num_row_groups):
+            tbl = pf.read_row_group(rg_idx, columns=DECISION_SCHEMA.names)
+            cols = {c: tbl[c].to_pylist() for c in DECISION_SCHEMA.names}
+            for i in range(tbl.num_rows):
+                yield {c: cols[c][i] for c in DECISION_SCHEMA.names}
+    else:
+        yield from load_dataset(repo_id, split="stage1_train_final", streaming=True)
+
+
 def _stream_stage1_fill(
     stage1_path: Path | None,
     *,
@@ -266,39 +278,19 @@ def _stream_stage1_fill(
     by_src: dict[str, list[dict[str, Any]]] = defaultdict(list)
     max_per_source = max(15_000, int(0.22 * fill_needed))
 
-    if stage1_path is not None and stage1_path.is_file():
-        pf = pq.ParquetFile(str(stage1_path))
-        for rg_idx in range(pf.num_row_groups):
-            tbl = pf.read_row_group(rg_idx, columns=DECISION_SCHEMA.names)
-            cols = {c: tbl[c].to_pylist() for c in DECISION_SCHEMA.names}
-            for i in range(tbl.num_rows):
-                raw = {c: cols[c][i] for c in DECISION_SCHEMA.names}
-                rid = str(raw["id"])
-                if rid in seen_ids:
-                    continue
-                dk = row_dedup_key(raw)
-                if dk in seen_keys:
-                    continue
-                san = sanitize_replay_row(raw)
-                if san is None or row_contamination_reason(san, index) is not None:
-                    continue
-                seen_ids.add(rid)
-                seen_keys.add(dk)
-                by_src[san["source"]].append(san)
-    else:
-        for raw in load_dataset(repo_id, split="stage1_train_final", streaming=True):
-            rid = str(raw["id"])
-            if rid in seen_ids:
-                continue
-            dk = row_dedup_key(raw)
-            if dk in seen_keys:
-                continue
-            san = sanitize_replay_row(raw)
-            if san is None or row_contamination_reason(san, index) is not None:
-                continue
-            seen_ids.add(rid)
-            seen_keys.add(dk)
-            by_src[san["source"]].append(san)
+    for raw in _iter_stage1_raw(stage1_path, repo_id):
+        rid = str(raw["id"])
+        if rid in seen_ids:
+            continue
+        dk = row_dedup_key(raw)
+        if dk in seen_keys:
+            continue
+        san = sanitize_replay_row(raw)
+        if san is None or row_contamination_reason(san, index) is not None:
+            continue
+        seen_ids.add(rid)
+        seen_keys.add(dk)
+        by_src[san["source"]].append(san)
 
     candidates: list[tuple[dict[str, Any], float, bool]] = []
     for src in sorted(by_src):

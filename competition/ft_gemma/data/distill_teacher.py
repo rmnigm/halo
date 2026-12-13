@@ -6,6 +6,7 @@ import argparse
 import json
 import logging
 import math
+import os
 import sys
 from collections import Counter, defaultdict
 from collections.abc import Mapping, Sequence
@@ -17,7 +18,7 @@ import numpy as np
 import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
-from transformers import AutoModelForCausalLM, AutoTokenizer
+from transformers import AutoTokenizer
 
 from halo.data.decision_protocol import (
     DECISION_SYSTEM_PROMPT,
@@ -28,6 +29,15 @@ from halo.data.decision_protocol import (
     normalize_question_options,
     render_question_text,
 )
+from halo.model_loading.dtype import configure_float32_matmul_precision
+from halo.model_loading.finalization import finalize_loaded_model
+from halo.model_loading.model_preparation import (
+    apply_family_patches,
+    auto_load_model,
+    resolve_build_config,
+)
+from halo.models.attention.gpt_oss_sinks import SinksPolicy
+from halo.models.attention.selection import resolve_attn_implementation
 
 from .sources import canonicalize_row, is_strict_gold_argmax, read_parquet_rows, write_parquet_atomic
 
@@ -70,20 +80,6 @@ class OptionCodeLock:
             "token_ids": list(self.student_token_ids),
         }
         path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
-
-    @classmethod
-    def load(cls, path: Path) -> OptionCodeLock:
-        """Load and validate a frozen 255-option-code JSON lockfile."""
-        data = json.loads(path.read_text(encoding="utf-8"))
-        raw_codes = data.get("codes") or data.get("option_codes")
-        raw_ids = data.get("token_ids") or data.get("option_token_ids") or []
-        if not isinstance(raw_codes, list) or len(raw_codes) != len(set(raw_codes)) or not raw_codes:
-            raise ValueError(f"Invalid option codes in {path}.")
-        return cls(
-            student_model=str(data.get("model_id") or DEFAULT_STUDENT_MODEL),
-            codes=tuple(str(c) for c in raw_codes),
-            student_token_ids=tuple(int(i) for i in raw_ids),
-        )
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -577,14 +573,19 @@ def distill_candidates(
         teacher_tok.pad_token = teacher_tok.eos_token
     teacher_option_ids = assert_single_token_roundtrip(teacher_tok, lock.codes, label=config.teacher_model)
 
+    configure_float32_matmul_precision()
     device = torch.device(config.device)
     dtype = torch.bfloat16 if device.type == "cuda" else torch.float32
-    model = AutoModelForCausalLM.from_pretrained(
-        config.teacher_model,
-        dtype=dtype,
-        attn_implementation=config.attn_implementation,
-        low_cpu_mem_usage=True,
-    ).to(device)
+    model_config = resolve_build_config(config.teacher_model, revision=None, trust_remote_code=False)
+    selected_attn = resolve_attn_implementation(
+        model_config, config.attn_implementation, dtype, sinks_policy=SinksPolicy.LIVE
+    )
+    effective_attn = apply_family_patches(model_config, selected_attn)
+    load_kwargs: dict[str, Any] = {"dtype": dtype}
+    if effective_attn is not None:
+        load_kwargs["attn_implementation"] = effective_attn
+    model = auto_load_model(config.teacher_model, **load_kwargs).to(device)
+    finalize_loaded_model(model, weights_dir=config.teacher_model if os.path.isdir(config.teacher_model) else None)
     model.eval()
 
     parity = verify_last_token_logit_parity(model, teacher_tok, device)

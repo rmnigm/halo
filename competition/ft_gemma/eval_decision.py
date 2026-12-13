@@ -8,8 +8,8 @@ import gc
 import json
 import logging
 import math
+import os
 import random
-import string
 import sys
 import time
 from collections import defaultdict
@@ -22,24 +22,44 @@ from typing import Any
 import numpy as np
 import torch
 from datasets import load_dataset
-from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from halo.checkpoint.format import DECISION_CONFIG_FILE, DECISION_READOUT_FILE
-from halo.data.collators.decision import DecisionDataCollator
-from halo.data.decision_protocol import build_default_option_codes, encode_decision_rows, resolve_option_tokens
-from halo.model_loading.decision import download_decision_sidecars, load_decision_model
-from halo.models.decision.readout import DecisionModel, DecisionReadoutSpec, resolve_readout_backbone
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
 
-log = logging.getLogger(__name__)
+from halo.checkpoint.format import DECISION_CONFIG_FILE, DECISION_READOUT_FILE  # noqa: E402
+from halo.data.collators.decision import DecisionDataCollator  # noqa: E402
+from halo.data.decision_protocol import (  # noqa: E402
+    build_default_option_codes,
+    discover_single_token_codes,
+    encode_decision_rows,
+    resolve_option_tokens,
+)
+from halo.model_loading.decision import download_decision_sidecars, load_decision_model  # noqa: E402
+from halo.model_loading.dtype import configure_float32_matmul_precision  # noqa: E402
+from halo.model_loading.finalization import finalize_loaded_model  # noqa: E402
+from halo.model_loading.model_preparation import (  # noqa: E402
+    apply_family_patches,
+    auto_load_model,
+    resolve_build_config,
+)
+from halo.model_loading.tokenizer_setup import load_processing_class, resolve_tokenizer  # noqa: E402
+from halo.models.attention.gpt_oss_sinks import SinksPolicy  # noqa: E402
+from halo.models.attention.selection import resolve_attn_implementation  # noqa: E402
+from halo.models.decision.readout import (  # noqa: E402
+    DECISION_MAX_OPTIONS,
+    DecisionModel,
+    DecisionReadoutSpec,
+    resolve_readout_backbone,
+)
 
 DEFAULT_HF_SUITES: dict[str, tuple[tuple[str, str | None], ...]] = {
     "opendecisions": (("jgeuter/OpenDecisions", None),),
     "jevbench": (("JevBench/jevbench", "questions"), ("JevBench/jevbench", None), ("tasksource/jevbench", None)),
 }
 QUESTION_TYPES: tuple[str, ...] = ("choice", "noul", "score")
-OPTION_LETTERS: tuple[str, ...] = tuple(string.ascii_uppercase)
 ZERO_SHOT_SYSTEM_PROMPT = (
-    "Read the state and answer the question by outputting ONLY the single uppercase option letter."
+    "Read the state and answer the question by outputting ONLY the single option code with no explanation."
 )
 
 
@@ -61,7 +81,8 @@ class LoadedCausalModel:
 
     model: Any
     tokenizer: Any
-    letter_tensor: torch.Tensor
+    codes: tuple[str, ...]
+    code_tensor: torch.Tensor
     device: torch.device
 
 
@@ -103,13 +124,17 @@ def compute_macro_f1(y_true: Sequence[int], y_pred: Sequence[int]) -> float:
     return float(np.mean(f1s))
 
 
-def compute_aurc(confidences: np.ndarray, correctness: np.ndarray) -> float:
-    """Compute area under the risk-coverage curve sorted by descending confidence."""
+def compute_risk_metrics(
+    confidences: np.ndarray, correctness: np.ndarray, *, target_risk: float = 0.05
+) -> tuple[float, float]:
+    """Return ``(aurc, cov_at_target_risk)`` sorted by descending confidence."""
     if confidences.size == 0:
-        return 0.0
+        return 0.0, 0.0
     order = np.argsort(-confidences, kind="mergesort")
     risks = np.cumsum(1.0 - correctness[order]) / np.arange(1, confidences.size + 1, dtype=np.float64)
-    return float(np.mean(risks))
+    valid = np.flatnonzero(risks <= target_risk)
+    cov = float((int(valid[-1]) + 1) / confidences.size) if valid.size else 0.0
+    return float(np.mean(risks)), cov
 
 
 def slot_temperature(q_type: str, spec: DecisionReadoutSpec | None, *, override: float | None = None) -> float:
@@ -162,6 +187,7 @@ def compute_suite_metrics(
 
     conf_arr = np.asarray(confs, dtype=np.float64)
     corr_arr = np.asarray(corrects, dtype=np.float64)
+    aurc, cov5 = compute_risk_metrics(conf_arr, corr_arr, target_risk=0.05)
     out: dict[str, Any] = {
         "n_slots": len(slot_records),
         "accuracy": float(np.mean(corrects)),
@@ -170,7 +196,8 @@ def compute_suite_metrics(
         "nll": float(np.mean(nlls)),
         "brier": float(np.mean(briers)),
         "ece_15": compute_ece(conf_arr, corr_arr, num_bins=15),
-        "aurc": compute_aurc(conf_arr, corr_arr),
+        "aurc": aurc,
+        "cov_at_5pct_err": cov5,
     }
     for q_type in QUESTION_TYPES:
         pairs = by_type.get(q_type, [])
@@ -380,7 +407,6 @@ def load_eval_suite(suite_name: str, *, jsonl_path: Path | None = None, limit: i
                 {
                     "id": q_id,
                     "type": q_type,
-                    "instruction": instr.strip(),
                     "instructions": instr.strip(),
                     "options": opts,
                     "label": label,
@@ -408,7 +434,7 @@ def permute_choice_rows(rows: Sequence[dict[str, Any]], *, seed: int) -> list[di
                 perm = list(range(len(opts)))
                 rng.shuffle(perm)
                 new_lbl = perm.index(lbl)
-                new_qs.append({**q, "options": [opts[i] for i in perm], "label": new_lbl})
+                new_qs.append({**q, "options": [opts[i] for i in perm], "label": new_lbl, "orig_indices": perm})
                 new_ts.append(new_lbl)
             else:
                 new_qs.append(q)
@@ -421,12 +447,7 @@ def _is_halo_decision_checkpoint(checkpoint: str) -> bool:
     local = Path(checkpoint)
     if local.is_dir():
         return (local / DECISION_READOUT_FILE).is_file() or (local / DECISION_CONFIG_FILE).is_file()
-    sidecar_dir = download_decision_sidecars(checkpoint)
-    if not sidecar_dir:
-        return False
-    return (Path(sidecar_dir) / DECISION_READOUT_FILE).is_file() or (
-        Path(sidecar_dir) / DECISION_CONFIG_FILE
-    ).is_file()
+    return bool(download_decision_sidecars(checkpoint))
 
 
 def load_halo_decision(checkpoint: str, *, device: str, attn_implementation: str) -> LoadedDecisionModel:
@@ -453,30 +474,40 @@ def load_halo_decision(checkpoint: str, *, device: str, attn_implementation: str
 
 
 def load_base_causal(checkpoint: str, *, device: str, attn_implementation: str) -> LoadedCausalModel:
-    """Load a base causal checkpoint for zero-shot baseline evaluation."""
+    """Load a base checkpoint through Halo's family patches and attention selection for zero-shot evaluation."""
+    configure_float32_matmul_precision()
     t_dev = torch.device(device)
     dtype = torch.bfloat16 if t_dev.type == "cuda" else torch.float32
-    tok = AutoTokenizer.from_pretrained(checkpoint)
+    attn = None if attn_implementation == "auto" else attn_implementation
+
+    model_config = resolve_build_config(checkpoint, revision=None, trust_remote_code=False)
+    selected_attn = resolve_attn_implementation(model_config, attn, dtype, sinks_policy=SinksPolicy.LIVE)
+    effective_attn = apply_family_patches(model_config, selected_attn)
+
+    load_kwargs: dict[str, Any] = {"dtype": dtype}
+    if effective_attn is not None:
+        load_kwargs["attn_implementation"] = effective_attn
+    model = auto_load_model(checkpoint, **load_kwargs).to(t_dev)
+    finalize_loaded_model(model, weights_dir=checkpoint if os.path.isdir(checkpoint) else None)
+    model.eval()
+
+    processing = load_processing_class(checkpoint)
+    tok = None if processing is None else resolve_tokenizer(processing)
+    if tok is None:
+        raise ValueError(f"Could not load a tokenizer from {checkpoint!r}.")
     tok.padding_side = "left"
+    tok.truncation_side = "left"
     if tok.pad_token_id is None:
         tok.pad_token = tok.eos_token
-    load_kwargs: dict[str, Any] = {"dtype": dtype}
-    if attn_implementation != "auto":
-        load_kwargs["attn_implementation"] = attn_implementation
-    model = AutoModelForCausalLM.from_pretrained(checkpoint, **load_kwargs).to(t_dev)
-    model.eval()
-    letter_ids: list[int] = []
-    for letter in OPTION_LETTERS:
-        enc = tok.encode(letter, add_special_tokens=False)
-        if len(enc) != 1:
-            enc = tok.encode(f" {letter}", add_special_tokens=False)
-        if len(enc) != 1:
-            raise ValueError(f"Tokenizer does not map {letter!r} to a single token.")
-        letter_ids.append(int(enc[0]))
+
+    codes, code_ids = discover_single_token_codes(tok, max_options=DECISION_MAX_OPTIONS)
+    if not codes:
+        raise ValueError(f"Could not discover single-token option codes from {checkpoint!r}.")
     return LoadedCausalModel(
         model=model,
         tokenizer=tok,
-        letter_tensor=torch.tensor(letter_ids, dtype=torch.long, device=t_dev),
+        codes=tuple(codes),
+        code_tensor=torch.tensor(code_ids, dtype=torch.long, device=t_dev),
         device=t_dev,
     )
 
@@ -492,7 +523,7 @@ def score_suite_halo(
     """Score decision rows in a single forward pass per slot using Halo's exact encoder."""
     opt_ids = loaded.code_token_ids if loaded.spec.mode == "lm_head" else None
     features: list[dict[str, Any]] = []
-    meta: list[tuple[str, str, str, int]] = []
+    meta: list[tuple[str, str, str, int, list[int] | None]] = []
     for idx, row in enumerate(rows):
         for q, lbl in zip(row["questions"], row["targets"], strict=True):
             encoded = encode_decision_rows(
@@ -508,7 +539,7 @@ def score_suite_halo(
             )
             if encoded:
                 features.append(encoded[0])
-                meta.append((row["id"], q["id"], q["type"], int(encoded[0]["labels"][0])))
+                meta.append((row["id"], q["id"], q["type"], int(encoded[0]["labels"][0]), q.get("orig_indices")))
 
     collator = DecisionDataCollator(loaded.tokenizer, pad_to_multiple_of=8, padding_side="right")
     model = loaded.model
@@ -539,11 +570,19 @@ def score_suite_halo(
             torch.cuda.synchronize()
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         latencies_ms.extend([elapsed_ms / max(len(chunk), 1)] * len(chunk))
-        for b_idx, (row_id, q_id, q_type, label) in enumerate(chunk_meta):
+        for b_idx, (row_id, q_id, q_type, label, orig_indices) in enumerate(chunk_meta):
             k = int(batch["option_mask"][b_idx, 0].sum().item())
             idx_t = batch["option_ids"][b_idx, 0, :k].to(loaded.device)
             slot_logits = raw_logits[b_idx].index_select(0, idx_t).cpu().tolist()
-            slot_records.append({"key": (row_id, q_id), "q_type": q_type, "label": label, "logits": slot_logits})
+            slot_records.append(
+                {
+                    "key": (row_id, q_id),
+                    "q_type": q_type,
+                    "label": label,
+                    "logits": slot_logits,
+                    "orig_indices": orig_indices,
+                }
+            )
 
     p50 = float(np.median(latencies_ms)) if latencies_ms else 0.0
     p95 = float(np.percentile(latencies_ms, 95)) if latencies_ms else 0.0
@@ -559,18 +598,18 @@ def score_suite_causal(
     batch_size: int,
     max_length: int,
 ) -> tuple[list[dict[str, Any]], float, float, float]:
-    """Score zero-shot option letters on a base causal LM."""
+    """Score zero-shot option codes on a base causal LM."""
     prompts: list[str] = []
-    meta: list[tuple[str, str, str, int, int]] = []
+    meta: list[tuple[str, str, str, int, int, list[int] | None]] = []
     for row in rows:
         for q, lbl in zip(row["questions"], row["targets"], strict=True):
             opts = list(q["options"])
-            if len(opts) > len(OPTION_LETTERS):
-                continue
-            opt_lines = "\n".join(f"{OPTION_LETTERS[i]}. {opt}" for i, opt in enumerate(opts))
+            if len(opts) > len(loaded.codes):
+                raise ValueError(f"Question {q['id']!r} has {len(opts)} options, exceeding {len(loaded.codes)} codes.")
+            opt_lines = "\n".join(f"{loaded.codes[i]}. {opt}" for i, opt in enumerate(opts))
             user_body = (
-                f"State:\n{row['state']}\n\nQuestion:\n{q['instruction']}\n\nOptions:\n{opt_lines}\n\n"
-                "Respond with ONLY the single uppercase option letter."
+                f"State:\n{row['state']}\n\nQuestion:\n{q['instructions']}\n\nOptions:\n{opt_lines}\n\n"
+                "Respond with ONLY the single option code."
             )
             prompt = loaded.tokenizer.apply_chat_template(
                 [{"role": "system", "content": ZERO_SHOT_SYSTEM_PROMPT}, {"role": "user", "content": user_body}],
@@ -579,7 +618,7 @@ def score_suite_causal(
                 enable_thinking=False,
             )
             prompts.append(str(prompt))
-            meta.append((row["id"], q["id"], q["type"], int(lbl), len(opts)))
+            meta.append((row["id"], q["id"], q["type"], int(lbl), len(opts), q.get("orig_indices")))
 
     if loaded.device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(loaded.device)
@@ -599,14 +638,20 @@ def score_suite_causal(
         logits_last = loaded.model(
             input_ids=input_ids, attention_mask=attention_mask, use_cache=False, logits_to_keep=1
         ).logits[:, -1, :]
-        picked = logits_last.index_select(-1, loaded.letter_tensor).float().cpu().tolist()
+        picked = logits_last.index_select(-1, loaded.code_tensor).float().cpu().tolist()
         if loaded.device.type == "cuda":
             torch.cuda.synchronize()
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
         latencies_ms.extend([elapsed_ms / max(len(chunk), 1)] * len(chunk))
-        for vec, (row_id, q_id, q_type, label, k) in zip(picked, chunk_meta, strict=True):
+        for vec, (row_id, q_id, q_type, label, k, orig_indices) in zip(picked, chunk_meta, strict=True):
             slot_records.append(
-                {"key": (row_id, q_id), "q_type": q_type, "label": label, "logits": [float(v) for v in vec[:k]]}
+                {
+                    "key": (row_id, q_id),
+                    "q_type": q_type,
+                    "label": label,
+                    "logits": [float(v) for v in vec[:k]],
+                    "orig_indices": orig_indices,
+                }
             )
 
     p50 = float(np.median(latencies_ms)) if latencies_ms else 0.0
@@ -627,7 +672,6 @@ def run_offline_smoke_test(loaded: LoadedDecisionModel, *, max_length: int) -> d
                 {
                     "id": "q0",
                     "type": "noul",
-                    "instruction": "Is the claim fully supported by the document?",
                     "instructions": "Is the claim fully supported by the document?",
                     "options": ["No / false", "Yes / true"],
                     "label": 1,
@@ -642,7 +686,6 @@ def run_offline_smoke_test(loaded: LoadedDecisionModel, *, max_length: int) -> d
                 {
                     "id": "q0",
                     "type": "choice",
-                    "instruction": "Decide the best assistant action.",
                     "instructions": "Decide the best assistant action.",
                     "options": [
                         "Call an available tool",
@@ -662,7 +705,6 @@ def run_offline_smoke_test(loaded: LoadedDecisionModel, *, max_length: int) -> d
                 {
                     "id": "q0",
                     "type": "choice",
-                    "instruction": "Classify the user utterance into the single best matching intent category.",
                     "instructions": "Classify the user utterance into the single best matching intent category.",
                     "options": k150_options,
                     "label": 73,
@@ -699,14 +741,54 @@ def run_offline_smoke_test(loaded: LoadedDecisionModel, *, max_length: int) -> d
     }
 
 
-def _aggregate_seed_metrics(per_seed: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
-    keys = ("accuracy", "chance_corrected_accuracy", "macro_f1", "nll", "brier", "ece_15", "aurc")
+def _canonical_choice_preds(slot_records: Sequence[Mapping[str, Any]]) -> dict[tuple[str, str], int]:
+    preds: dict[tuple[str, str], int] = {}
+    for rec in slot_records:
+        if rec["q_type"] != "choice":
+            continue
+        pred = int(np.argmax(rec["logits"]))
+        orig = rec.get("orig_indices")
+        preds[rec["key"]] = int(orig[pred]) if orig is not None else pred
+    return preds
+
+
+def _compute_flip_rate(seed_preds: Sequence[Mapping[tuple[str, str], int]]) -> float | None:
+    if len(seed_preds) < 2 or not seed_preds[0]:
+        return None
+    ref = seed_preds[0]
+    rates: list[float] = []
+    for other in seed_preds[1:]:
+        shared = [k for k in ref if k in other]
+        if shared:
+            rates.append(sum(1 for k in shared if other[k] != ref[k]) / len(shared))
+    return round(float(np.mean(rates)), 6) if rates else None
+
+
+def _aggregate_seed_metrics(
+    per_seed: Sequence[Mapping[str, Any]], *, flip_rate: float | None = None
+) -> dict[str, Any]:
+    keys = (
+        "accuracy",
+        "chance_corrected_accuracy",
+        "macro_f1",
+        "nll",
+        "brier",
+        "ece_15",
+        "aurc",
+        "cov_at_5pct_err",
+        "choice_accuracy",
+        "noul_accuracy",
+        "score_accuracy",
+        "p50_ms",
+    )
     summary: dict[str, Any] = {"n_slots": int(per_seed[0]["n_slots"])}
     for key in keys:
         vals = [float(item[key]) for item in per_seed if key in item]
         if vals:
             summary[f"{key}_mean"] = round(float(np.mean(vals)), 6)
             summary[f"{key}_std"] = round(float(np.std(vals)), 6)
+    if flip_rate is not None:
+        summary["flip_rate"] = flip_rate
     return summary
 
 
@@ -734,6 +816,7 @@ def evaluate_checkpoint(
     suite_results: dict[str, Any] = {}
     for suite_name, rows in suites.items():
         per_seed: list[dict[str, Any]] = []
+        choice_preds: list[dict[tuple[str, str], int]] = []
         for idx, seed in enumerate(seeds):
             eval_rows = rows if idx == 0 else permute_choice_rows(rows, seed=seed)
             if isinstance(loaded, LoadedDecisionModel):
@@ -744,12 +827,16 @@ def evaluate_checkpoint(
                 recs, p50, p95, vram = score_suite_causal(
                     loaded, eval_rows, batch_size=batch_size, max_length=max_length
                 )
+            choice_preds.append(_canonical_choice_preds(recs))
             metrics = compute_suite_metrics(recs, spec=spec, temperature_override=temperature_override)
             metrics.update(
                 {"seed": seed, "p50_ms": round(p50, 2), "p95_ms": round(p95, 2), "peak_vram_gib": round(vram, 2)}
             )
             per_seed.append(metrics)
-        suite_results[suite_name] = {"summary": _aggregate_seed_metrics(per_seed), "per_seed": per_seed}
+        suite_results[suite_name] = {
+            "summary": _aggregate_seed_metrics(per_seed, flip_rate=_compute_flip_rate(choice_preds)),
+            "per_seed": per_seed,
+        }
 
     smoke_report = (
         run_offline_smoke_test(loaded, max_length=max_length)

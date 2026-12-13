@@ -373,12 +373,7 @@ def canonicalize_row(row: Mapping[str, Any], *, new_id: str | None = None) -> di
     }
 
 
-def sanitize_replay_row(
-    row: Mapping[str, Any],
-    *,
-    drop_if_disagree: bool = False,
-    require_all_soft: bool = False,
-) -> dict[str, Any] | None:
+def sanitize_replay_row(row: Mapping[str, Any]) -> dict[str, Any] | None:
     """Apply v2.1 hygiene filters: drop noisy/IDK/CoT/broken-3way rows and enforce gold-argmax soft labels."""
     src = str(row.get("source") or "")
     if src in DROPPED_NOISY_SOURCES:
@@ -400,13 +395,9 @@ def sanitize_replay_row(
             return None
         sl = q["soft_labels"]
         if sl is None:
-            if require_all_soft:
-                return None
             clean_sl: list[float] | None = None
         elif is_strict_gold_argmax(sl, gold):
             clean_sl = sl
-        elif drop_if_disagree:
-            return None
         else:
             clean_sl = gold_anchor_probs(sl, gold)
         clean_qs.append({**q, "soft_labels": clean_sl})

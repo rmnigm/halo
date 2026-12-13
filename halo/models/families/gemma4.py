@@ -775,7 +775,7 @@ def _collect_head_dims(tc) -> tuple[int, ...]:
         for attr in ("head_dim", "global_head_dim"):
             try:
                 d = getattr(tc, attr, None)
-            except Exception:
+            except (AttributeError, KeyError, IndexError, TypeError):
                 d = None
             if isinstance(d, int) and d > 0 and d not in dims:
                 dims.append(d)

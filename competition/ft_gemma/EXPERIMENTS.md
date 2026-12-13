@@ -8,36 +8,32 @@
 
 ---
 
-## 1. Portfolio Context (`ft-gpt-oss` → `ft-gemma`)
+## 1. Architecture & `ft-gemma` Pure Full-FT Overview
 
-We maintain **`ft-gpt-oss`** (`openai/gpt-oss-20b`, 20.7B total / 3.6B active MoE) and **`ft-gemma`** (`google/gemma-4-26B-A4B-it`, 26B total / ~4B active MoE) as **two strictly independent Halo Competition post-training tracks**. Halo ranks post-training submissions per base model and GPU type; `ft-gpt-oss` establishes the ultra-low-latency text-only MoE baseline (`3.65–7.76 ms` p50), while `ft-gemma` brings our generic Decision Model stack to Gemma-4's hybrid wide-head MoE architecture with dedicated SM103 Blackwell kernels and a 100% unmerged Pure Full-FT SFT recipe.
+### Why `google/gemma-4-26B-A4B-it` Fits Single-Pass Decision Modeling
+`google/gemma-4-26B-A4B-it` (`26B` total / `~4B` active MoE, `128` experts top-8, hidden size `2816`) pairs strong pretrained priors with three architectural properties suited to structured decision classification:
+- **Wide-Head Global Context (`5/30` layers at `head_dim=512`):** Layers `05, 11, 17, 23, 29` use global full attention with `d=512` (alongside `25/30` sliding-window layers at `d=256`), providing high representational bandwidth for long-document groundedness (`RAGTruth`) and High-K option comparison (`K` up to `180`).
+- **Sparse Expert Capacity at Low Latency:** `128` experts (top-8 active per token) keep single-pass inference at **`6.45–6.79 ms` p50** on local Decision Index OOD (`13–15 ms` p50 on longer OpenDecisions/JevBench prompts; `86.96 ms` batch-1 p50 on full official Edition 0.3).
+- **255-Way Tied-Embedding Readout:** `DecisionReadoutHead` (`255 × 2816`) initializes directly from `google/gemma-4-26B-A4B-it`'s tied `embed_tokens` using 255 verified single-token option codes (`discover_single_token_codes`), replacing the 262,144-vocab `lm_head` at training and inference.
 
-### Architectural Advantage of `google/gemma-4-26B-A4B-it`
-Compared with `openai/gpt-oss-20b` (`24` layers, `head_dim=64`, `32` experts top-4, `201k` vocab), `google/gemma-4-26B-A4B-it` provides:
-- **Wide-Head Global Context (`5/30` layers at `head_dim=512`):** Layers `05, 11, 17, 23, 29` use global full attention with `d=512` (alongside `25/30` sliding-window layers at `d=256`), giving substantially higher representational bandwidth for long-document groundedness (`RAGTruth`) and multi-option comparison (`K` up to `180`).
-- **Larger Residual Stream & Expert Capacity:** Hidden size `2816` with `128` experts (top-8 active per token, `~4B` active parameters) and stronger pretrained factual/instruction priors, while keeping single-pass inference at **`6.45–6.79 ms` p50** on Decision Index OOD (`13–15 ms` p50 on longer OpenDecisions/JevBench prompts).
-- **255-Way Tied-Embedding Readout:** `DecisionReadoutHead` (`255 × 2816`) initializes cleanly from `google/gemma-4-26B-A4B-it`'s tied `embed_tokens` using 255 verified single-token option codes (`discover_single_token_codes`), replacing the 262,144-vocab `lm_head` at training and inference.
+### Headline Progression Across `ft-gemma` Milestones (3-Seed Verified, Native `T = 1.0`)
 
-### Cross-Track Headline Comparison (3-Seed Verified, Native `T = 1.0`)
-
-| Metric | `ft-gpt-oss` Published (`G1_x_S2_50_50`) | `ft-gpt-oss` Best (`wiseft_a35_normmatch_native`) | **`ft-gemma` Pure-SFT v1 (`Stage 5B-v1`, α=0.0)** | **`ft-gemma` Pure-SFT v2 (`Stage 5B-v2`, α=0.0)** | `ft-gemma` Merged Ref (`GrandSoup_50D_50C_a35`) | Δ Pure-SFT v1 vs Best GPT-OSS |
-|---|---:|---:|---:|---:|---:|---:|
-| **Lineage** | 50/50 Soup | Soup + WiSE-FT α=0.35 | **100% Unmerged Pure SFT** | **100% Unmerged Pure SFT** | 4-Branch Soup + WiSE-FT | — |
-| **Composite Score** | — | `71.29` | **`78.18`** | `77.92` | **`78.69`** | **`+6.89`** |
-| **OpenDecisions Acc (%)** | `75.64` | `76.40` | **`82.99`** | `82.44` | `83.46` | **`+6.59`** |
-| **OpenDecisions CC-Acc (%)** | `64.88` | `66.11` | **`75.69`** | `74.70` | `76.17` | **`+9.58`** |
-| **OpenDecisions NLL / ECE-15 ↓** | `0.6064` / `0.0365` | `0.5751` / `0.0276` | `0.4934` / `0.0593` | `0.4908` / **`0.0409`** | `0.4443` / `0.0264` | **`-0.0817`** NLL |
-| **OpenDecisions Cov@5%Err (%)** | `43.49` | `48.09` | **`59.35`** | `54.08` | `63.14` | **`+11.26`** |
-| **JevBench Acc (%)** | `89.27` | `89.58` | `90.61` | **`91.12`** *(ATH)* | `90.71` | **`+1.03`** *(v2 `+1.54`)* |
-| **JevBench NLL / Flip (%) ↓** | `0.2799` / `2.68%` | `0.2751` / `2.86%` | `0.2782` / `1.76%` | **`0.2411`** / **`1.64%`** | `0.2437` / `1.28%` | **`-1.10%`** Flip |
-| **Decision Index 15-Task (%)** | `57.42` | `60.91` | **`70.32`** | `69.92` | **`71.02`** | **`+9.41`** |
-| **Decision Index 12-Task Strict (%)** | `52.42` | `56.51` | **`65.04`** | `64.69` | **`65.69`** | **`+8.53`** |
-| **DI-15 Micro NLL / ECE-15 ↓** | — / `0.0352` | `0.7158` / `0.0313` | `0.5950` / `0.0618` | **`0.5648`** / **`0.0376`** | `0.5421` / `0.0299` | **`-0.1208`** NLL |
-| **RAGTruth Skill (%)** | — | `16.02` | `49.97` | **`50.66`** *(ATH)* | `50.12` | **`+33.95`** *(v2 `+34.64`)* |
-| **When2Call Skill (%)** | — | `58.22` | `63.11` | **`64.00`** *(ATH)* | `62.67` | **`+4.89`** *(v2 `+5.78`)* |
-| **DI OOD p50 Latency (ms/slot)** | `3.65` | — | **`6.79`** | **`6.45`** | `6.44` *(Stage 3)* | — |
-
-**Bottom line:** Moving to `google/gemma-4-26B-A4B-it` with our Pure Full-FT SFT recipe unlocks **`+9.41` pts on Decision Index 15-Task** (`60.91% → 70.32%`), **`+8.53` pts on Strict-12** (`56.51% → 65.04%`), **`+6.59` pts on OpenDecisions** (`76.40% → 82.99%`), and **`+33.95` to `+34.64` pts on RAGTruth** (`16.02% → 49.97% / 50.66%`), while eliminating all post-hoc weight merging.
+| Metric | Stage 1 Clean Baseline (`lr=5e-6`, s42) | Stage 4B Merged Ref (`GrandSoup_50D_50C_a35`) | **`Stage 5B-v1` Pure-SFT (α=0.0, Published)** | **`Stage 5B-v2` Pure-SFT (α=0.0, Ablation)** |
+|---|---:|---:|---:|---:|
+| **Lineage** | Unmerged 450-step Full-FT | 4-Branch Soup + WiSE-FT α=0.35 | **100% Unmerged Pure SFT** | **100% Unmerged Pure SFT** |
+| **Composite Score** | `75.58` | `78.69` | **`78.18`** | `77.92` |
+| **OpenDecisions Acc (%)** | `81.63` | `83.46` | **`82.99`** | `82.44` |
+| **OpenDecisions CC-Acc (%)** | `73.74` | `76.17` | **`75.69`** | `74.70` |
+| **OpenDecisions NLL / ECE-15 ↓** | `0.4855` / `0.0245` | `0.4443` / `0.0264` | `0.4934` / `0.0593` | `0.4908` / **`0.0409`** |
+| **OpenDecisions Cov@5%Err (%)** | — | `63.14` | **`59.35`** | `54.08` |
+| **JevBench Acc (%)** | `90.56` | `90.71` | `90.61` | **`91.12`** *(ATH)* |
+| **JevBench NLL / Flip (%) ↓** | `0.2562` / `1.82%` | `0.2437` / `1.28%` | `0.2782` / `1.76%` | **`0.2411`** / **`1.64%`** |
+| **Decision Index 15-Task (%)** | `65.96` | `71.02` | **`70.32`** | `69.92` |
+| **Decision Index 12-Task Strict (%)** | `58.28` | `65.69` | **`65.04`** | `64.69` |
+| **DI-15 Micro NLL / ECE-15 ↓** | `0.6111` / `0.0166` | `0.5421` / `0.0299` | `0.5950` / `0.0618` | **`0.5648`** / **`0.0376`** |
+| **RAGTruth Skill (%)** | `44.65` | `50.12` | `49.97` | **`50.66`** *(ATH)* |
+| **When2Call Skill (%)** | `39.11` | `62.67` | `63.11` | **`64.00`** *(ATH)* |
+| **DI OOD p50 Latency (ms/slot)** | — | `6.44` *(Stage 3)* | **`6.79`** | **`6.45`** |
 
 ---
 
@@ -52,7 +48,6 @@ Benchmark corpus: 1,024 pre-tokenized decision rows (`mean=884.09 tok`, `p50=652
 | Round / Config | Mode / Parallelism | GBS (`bs×ga×2`) | Step ms (mean / med) | Raw tok/s | **Eff tok/s** | Peak VRAM (Alloc / Res) | 65M (120k) | 130M (240k) | 1.79B (Full WSD) |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
 | *Stock Halo 1.2.0 Gemma-4 SFT* | *Causal, 262k head, EP2* | — | — | — | *15,641* | *101.9 GiB* | *1.15h / `$21.45`* | *2.31h / `$42.90`* | *31.79h / `$590.64`* |
-| *Ref: `gpt-oss-20b` Decision SFT* | *FA4 `padding_free`, EP2* | *128* | — | — | *45,510* | *146.2 GiB* | *0.40h / `$7.37`* | *0.79h / `$14.74`* | *10.93h / `$203.00`* |
 | R1–R4 `opt_frozen_dp2_pf_nofuse` (`--profile`) | Frozen-Exp / DP2 (kernels OFF) | 64 | `1,573.3 / 1,570.0` | `34,734` | `34,734` | `228.2 / 247.7 GiB` | `0.52h / $9.66` | `1.04h / $19.32` | `14.31h / $265.96` |
 | R1–R4 `opt_frozen_dp2_pf` (`--profile`) | Frozen-Exp / DP2 (kernels ON) | 64 | `1,345.6 / 1,370.0` | `40,637` | `40,637` | `223.0 / 241.4 GiB` | `0.44h / $8.26` | `0.89h / $16.51` | `12.24h / $227.33` |
 | R5 (`r5_full_bs32`, `--profile`) | Frozen-Exp / DP2 (+R5-1/2/3) | 64 | `808.9 / 790.0` | `67,992` | `69,950` | `210.9 / 246.7 GiB` | `0.26h / $4.80` | `0.52h / $9.59` | `7.11h / $132.07` |
@@ -106,7 +101,7 @@ Trained on `v2_gemma_120k.parquet` (`450 steps × GBS=128 = 57,600 rows`, `0.48 
 
 ### 3.2 `v2` Data Forensics & `v2.1` Sanitization
 
-Even though Exp 1 Gemma-4 already beat GPT-OSS on OD (`78.53%` vs `76.40%`), our forensic audit of the raw `v2` datasets (`v2_generalist_240k` and `v2_gemma_120k`) uncovered **four severe label-corruption defects** that explained `G1v2_raw`'s `RAGTruth = 0.00%` and Gemma-4 Exp 1's `RAGTruth = 7.06%`:
+Our forensic audit of the raw `v2` datasets (`v2_generalist_240k` and `v2_gemma_120k`) uncovered **four severe label-corruption defects** that explained Exp 1's depressed `RAGTruth = 7.06%`:
 
 1. **Systemic Soft-Label Contradiction:** `v2_gemma_120k` had **`15.12%` (`18,236` slots)** where `argmax(soft_labels) != gold` (`12.16%` / `29,354` slots in `v2_generalist_240k`, vs `0.04%` in v1 `stage2_polish_train`). Because `DecisionLoss` (`hybrid_ce`) consumes `100% soft_labels` whenever non-empty, unfiltered `0.75 * teacher + 0.25 * gold` blends gave the wrong class ~3× the loss weight of ground truth whenever weak teachers disagreed with gold.
 2. **Long-Doc Groundedness False-Negative Collapse (`RAGTruth`):** Across `12,300` long-doc groundedness rows (`v2_summedits`, `v2_halueval_summarization`, `v2_doc_nli_longdoc`), gold was `55.8%` hallucinated, yet teacher `soft_labels` predicted hallucination only `22.5%` of the time (`8.8%` on `v2_halueval_summarization` RAGTruth-polarity binary), plus an empty-middle 3-way template (`gold class 1 count = 0`) and opposite-bias `v2_halueval_dialogue` (`87.6%` soft-predicted hallucination).

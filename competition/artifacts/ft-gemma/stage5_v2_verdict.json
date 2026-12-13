@@ -4,7 +4,7 @@
   "lineage": "100% Pure Full-FT SFT ONLY (alpha = 0.0; ZERO model merging / WiSE-FT / soups / LoRA merge)",
   "base_model": "google/gemma-4-26B-A4B-it",
   "promoted_stage": "stage5b_v2_pure_sft",
-  "final_pure_sft_v2_dir": "/tmp/halo-scratch/gemma4_stage5v2_pure_sft",
+  "final_pure_sft_v2_dir": "stage5b_v2_pure_sft",
   "stage5a_v2_seed42_metrics": {
     "name": "stage5a_v2_pure_sft",
     "seeds": "42",
@@ -367,7 +367,7 @@
   },
   "tokenless_gemma4_smoke_passed": true,
   "highk_150_probe_passed": true,
-  "tokenless_gemma4_smoke_path": "/workspace/reports/gemma4_stage5v2_pure_sft/tokenless_gemma4_check.json",
+  "tokenless_gemma4_smoke_path": "competition/artifacts/ft-gemma/stage5_v2_tokenless_check.json",
   "baselines": {
     "stage3": {
       "name": "soup_ABC_40_40_20_wiseft_a35",

@@ -65,14 +65,7 @@ STAGE5A_V1_QUOTAS: dict[str, int] = {
     "replay_s3_elite": 60_000,
     "replay_v2_clean": 140_000,
 }
-
-STAGE5B_V1_QUOTAS: dict[str, int] = {
-    "lever3a": 12_000,
-    "lever2": 12_000,
-    "lever1": 12_000,
-    "replay_elite": 14_000,
-}
-
+STAGE5B_V1_QUOTAS: dict[str, int] = {"lever3a": 12_000, "lever2": 12_000, "lever1": 12_000, "replay_elite": 14_000}
 STAGE5A_V2_TARGET = 520_000
 STAGE5B_V2_BUCKET = 10_000
 
@@ -121,17 +114,13 @@ def stratified_take(
 
 
 def _load_replay_split(
-    local_path: Path | None,
-    *,
-    repo_id: str,
-    split_name: str,
-    index: ForbiddenIndex,
+    local_path: Path | None, *, repo_id: str, split_name: str, index: ForbiddenIndex
 ) -> list[dict[str, Any]]:
-    if local_path is not None and local_path.is_file():
-        raw_rows = read_parquet_rows(local_path)
-    else:
-        ds = load_dataset(repo_id, split=split_name)
-        raw_rows = [{col: row[col] for col in DECISION_SCHEMA.names} for row in ds]
+    raw_rows = (
+        read_parquet_rows(local_path)
+        if local_path is not None and local_path.is_file()
+        else [{col: row[col] for col in DECISION_SCHEMA.names} for row in load_dataset(repo_id, split=split_name)]
+    )
     cleaned: list[dict[str, Any]] = []
     for raw in raw_rows:
         sanitized = sanitize_replay_row(raw)
@@ -149,6 +138,23 @@ def _row_min_margin(row: Mapping[str, Any]) -> float:
     )
 
 
+def _select_highk_elite(
+    lever1: Sequence[tuple[dict[str, Any], float, bool]],
+    target_n: int,
+    *,
+    prefer_high_margin: bool,
+    rng: random.Random,
+) -> list[dict[str, Any]]:
+    k60 = [it for it in lever1 if it[2] and len(it[0]["questions"][0]["options"]) >= 60]
+    rest = [it for it in lever1 if it[2] and len(it[0]["questions"][0]["options"]) < 60]
+    picked = stratified_take(k60, target_n, key_fn=_source_key, prefer_high_margin=prefer_high_margin, rng=rng)
+    if len(picked) < target_n and rest:
+        picked += stratified_take(
+            rest, target_n - len(picked), key_fn=_source_key, prefer_high_margin=prefer_high_margin, rng=rng
+        )
+    return picked
+
+
 def _assemble_v1(
     *,
     gated: Mapping[str, list[tuple[dict[str, Any], float, bool]]],
@@ -159,17 +165,12 @@ def _assemble_v1(
     s5a_l1 = stratified_take(gated["lever1"], STAGE5A_V1_QUOTAS["lever1"], key_fn=_source_key, rng=rng)
     s5a_l2 = stratified_take(gated["lever2"], STAGE5A_V1_QUOTAS["lever2"], key_fn=classify_tool_action, rng=rng)
     s5a_l3a_uniq = stratified_take(
-        gated["lever3a"],
-        STAGE5A_V1_QUOTAS["lever3a_eff"] // 2,
-        key_fn=_source_key,
-        prefer_high_margin=True,
-        rng=rng,
+        gated["lever3a"], STAGE5A_V1_QUOTAS["lever3a_eff"] // 2, key_fn=_source_key, prefer_high_margin=True, rng=rng
     )
     s5a_l3a = list(s5a_l3a_uniq) + [canonicalize_row(r, new_id=f"{r['id']}__cot_up2") for r in s5a_l3a_uniq]
     s5a_l3b = stratified_take(gated["lever3b"], STAGE5A_V1_QUOTAS["lever3b"], key_fn=_source_key, rng=rng)
 
-    seen_ids = {r["id"] for r in s3_rows}
-    seen_keys = {row_dedup_key(r) for r in s3_rows}
+    seen_ids, seen_keys = {r["id"] for r in s3_rows}, {row_dedup_key(r) for r in s3_rows}
     v2_preserved: list[dict[str, Any]] = []
     v2_other: list[dict[str, Any]] = []
     for row in v2_rows:
@@ -178,10 +179,7 @@ def _assemble_v1(
             continue
         seen_ids.add(row["id"])
         seen_keys.add(dk)
-        if is_replay_preserved(row):
-            v2_preserved.append(row)
-        else:
-            v2_other.append(row)
+        (v2_preserved if is_replay_preserved(row) else v2_other).append(row)
 
     target_v2 = STAGE5A_V1_QUOTAS["replay_v2_clean"]
     if len(v2_preserved) >= target_v2:
@@ -196,33 +194,28 @@ def _assemble_v1(
     stage5a_rows = s5a_l1 + s5a_l2 + s5a_l3a + s5a_l3b + list(s3_rows) + s5a_v2
     rng.shuffle(stage5a_rows)
 
-    l3a_soft = [it for it in gated["lever3a"] if it[2]]
     s5b_l3a = stratified_take(
-        l3a_soft, STAGE5B_V1_QUOTAS["lever3a"], key_fn=_source_key, prefer_high_margin=True, rng=rng
+        [it for it in gated["lever3a"] if it[2]],
+        STAGE5B_V1_QUOTAS["lever3a"],
+        key_fn=_source_key,
+        prefer_high_margin=True,
+        rng=rng,
     )
-    l2_soft = [it for it in gated["lever2"] if it[2]]
     s5b_l2 = stratified_take(
-        l2_soft, STAGE5B_V1_QUOTAS["lever2"], key_fn=classify_tool_action, prefer_high_margin=True, rng=rng
+        [it for it in gated["lever2"] if it[2]],
+        STAGE5B_V1_QUOTAS["lever2"],
+        key_fn=classify_tool_action,
+        prefer_high_margin=True,
+        rng=rng,
     )
-    l1_k60 = [it for it in gated["lever1"] if it[2] and len(it[0]["questions"][0]["options"]) >= 60]
-    l1_rest = [it for it in gated["lever1"] if it[2] and len(it[0]["questions"][0]["options"]) < 60]
-    s5b_l1 = stratified_take(l1_k60, STAGE5B_V1_QUOTAS["lever1"], key_fn=_source_key, prefer_high_margin=True, rng=rng)
-    if len(s5b_l1) < STAGE5B_V1_QUOTAS["lever1"] and l1_rest:
-        s5b_l1 += stratified_take(
-            l1_rest,
-            STAGE5B_V1_QUOTAS["lever1"] - len(s5b_l1),
-            key_fn=_source_key,
-            prefer_high_margin=True,
-            rng=rng,
-        )
+    s5b_l1 = _select_highk_elite(gated["lever1"], STAGE5B_V1_QUOTAS["lever1"], prefer_high_margin=True, rng=rng)
 
     replay_pool: list[tuple[dict[str, Any], float, bool]] = []
     seen_5b: set[str] = set()
     for row in [*s3_rows, *v2_preserved]:
-        if row["id"] in seen_5b or not row_all_soft(row) or not is_replay_preserved(row):
-            continue
-        seen_5b.add(row["id"])
-        replay_pool.append((row, _row_min_margin(row), True))
+        if row["id"] not in seen_5b and row_all_soft(row) and is_replay_preserved(row):
+            seen_5b.add(row["id"])
+            replay_pool.append((row, _row_min_margin(row), True))
     s5b_replay = stratified_take(
         replay_pool, STAGE5B_V1_QUOTAS["replay_elite"], key_fn=_source_key, prefer_high_margin=True, rng=rng
     )
@@ -280,10 +273,7 @@ def _stream_stage1_fill(
 
     for raw in _iter_stage1_raw(stage1_path, repo_id):
         rid = str(raw["id"])
-        if rid in seen_ids:
-            continue
-        dk = row_dedup_key(raw)
-        if dk in seen_keys:
+        if rid in seen_ids or (dk := row_dedup_key(raw)) in seen_keys:
             continue
         san = sanitize_replay_row(raw)
         if san is None or row_contamination_reason(san, index) is not None:
@@ -298,8 +288,7 @@ def _stream_stage1_fill(
         hard_rows = [r for r in by_src[src] if not row_all_soft(r)]
         rng.shuffle(soft_rows)
         rng.shuffle(hard_rows)
-        for row in (soft_rows + hard_rows)[:max_per_source]:
-            candidates.append((row, 0.0, row_all_soft(row)))
+        candidates.extend((row, 0.0, row_all_soft(row)) for row in (soft_rows + hard_rows)[:max_per_source])
     return stratified_take(candidates, fill_needed, key_fn=_source_key, rng=rng)
 
 
@@ -313,20 +302,20 @@ def _assemble_v2(
     index: ForbiddenIndex,
     rng: random.Random,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
-    l1_rows = [r for r, _, _ in gated["lever1"]]
-    l2_rows = [r for r, _, _ in gated["lever2"]]
     l3a_uniq = [r for r, _, _ in gated["lever3a"]]
-    l3a_rows = list(l3a_uniq) + [canonicalize_row(r, new_id=f"{r['id']}__cot_up2") for r in l3a_uniq]
-    l3b_rows = [r for r, _, _ in gated["lever3b"]]
-    distilled_rows = l1_rows + l2_rows + l3a_rows + l3b_rows
+    distilled_rows = (
+        [r for r, _, _ in gated["lever1"]]
+        + [r for r, _, _ in gated["lever2"]]
+        + list(l3a_uniq)
+        + [canonicalize_row(r, new_id=f"{r['id']}__cot_up2") for r in l3a_uniq]
+        + [r for r, _, _ in gated["lever3b"]]
+    )
 
     seen_ids = {r["id"] for r in distilled_rows}
     seen_keys = {row_dedup_key(r) for r in distilled_rows}
-    s3_kept: list[dict[str, Any]] = []
-    for row in s3_rows:
-        seen_ids.add(row["id"])
-        seen_keys.add(row_dedup_key(row))
-        s3_kept.append(row)
+    s3_kept = list(s3_rows)
+    seen_ids.update(r["id"] for r in s3_kept)
+    seen_keys.update(row_dedup_key(r) for r in s3_kept)
 
     v2_unique: list[dict[str, Any]] = []
     for row in v2_rows:
@@ -350,19 +339,14 @@ def _assemble_v2(
     stage5a_rows = distilled_rows + s3_kept + v2_unique + s1_fill
     rng.shuffle(stage5a_rows)
 
-    l1_k60 = [it for it in gated["lever1"] if it[2] and len(it[0]["questions"][0]["options"]) >= 60]
-    l1_rest = [it for it in gated["lever1"] if it[2] and len(it[0]["questions"][0]["options"]) < 60]
-    b5_l1 = stratified_take(l1_k60, STAGE5B_V2_BUCKET, key_fn=_source_key, rng=rng)
-    if len(b5_l1) < STAGE5B_V2_BUCKET and l1_rest:
-        b5_l1 += stratified_take(l1_rest, STAGE5B_V2_BUCKET - len(b5_l1), key_fn=_source_key, rng=rng)
-
-    l2_soft = [it for it in gated["lever2"] if it[2]]
-    b5_l2 = stratified_take(l2_soft, STAGE5B_V2_BUCKET, key_fn=classify_tool_action, rng=rng)
-
-    l3a_soft = [it for it in gated["lever3a"] if it[2]]
-    l3b_soft = [it for it in gated["lever3b"] if it[2]]
-    b5_l3a = stratified_take(l3a_soft, 6_000, key_fn=_source_key, rng=rng)
-    b5_l3 = b5_l3a + stratified_take(l3b_soft, STAGE5B_V2_BUCKET - len(b5_l3a), key_fn=_source_key, rng=rng)
+    b5_l1 = _select_highk_elite(gated["lever1"], STAGE5B_V2_BUCKET, prefer_high_margin=False, rng=rng)
+    b5_l2 = stratified_take(
+        [it for it in gated["lever2"] if it[2]], STAGE5B_V2_BUCKET, key_fn=classify_tool_action, rng=rng
+    )
+    b5_l3a = stratified_take([it for it in gated["lever3a"] if it[2]], 6_000, key_fn=_source_key, rng=rng)
+    b5_l3 = b5_l3a + stratified_take(
+        [it for it in gated["lever3b"] if it[2]], STAGE5B_V2_BUCKET - len(b5_l3a), key_fn=_source_key, rng=rng
+    )
 
     s3_anchor = [(r, 0.0, True) for r in s3_kept if row_all_soft(r) and r["source"] in ANCHOR_PRIORITY_SOURCES]
     b5_s3 = stratified_take(s3_anchor, STAGE5B_V2_BUCKET, key_fn=_source_key, rng=rng)
@@ -394,9 +378,7 @@ def _assemble_v2(
 
 
 def _prepare_candidates(
-    candidates_dir: Path,
-    index: ForbiddenIndex,
-    rng: random.Random,
+    candidates_dir: Path, index: ForbiddenIndex, rng: random.Random
 ) -> tuple[dict[str, Path], dict[str, dict[str, int]]]:
     paths = {
         "lever1": candidates_dir / "lever1_highk.parquet",
@@ -408,12 +390,14 @@ def _prepare_candidates(
         return paths, {"reused": {"files": len(paths)}}
 
     candidates_dir.mkdir(parents=True, exist_ok=True)
-    l1_raw = load_highk_candidates(rng)
-    l2_raw = load_tool4way_candidates(rng)
     l3a_raw, l3b_raw = load_reasoning_candidates(rng)
-
     decontam_stats: dict[str, dict[str, int]] = {}
-    for bucket, raw_rows in (("lever1", l1_raw), ("lever2", l2_raw), ("lever3a", l3a_raw), ("lever3b", l3b_raw)):
+    for bucket, raw_rows in (
+        ("lever1", load_highk_candidates(rng)),
+        ("lever2", load_tool4way_candidates(rng)),
+        ("lever3a", l3a_raw),
+        ("lever3b", l3b_raw),
+    ):
         kept, stats = decontaminate_rows(raw_rows, index)
         write_parquet_atomic(rows_to_table([canonicalize_row(r) for r in kept]), paths[bucket])
         decontam_stats[bucket] = stats
@@ -421,16 +405,14 @@ def _prepare_candidates(
 
 
 def build_stage5_datasets(args: argparse.Namespace) -> dict[str, Any]:
-    """Run candidate curation, decontamination, 31B-it distillation, Stage 5A/5B assembly, and reload audit."""
     t0 = time.monotonic()
     rng = random.Random(args.seed)
     out_dir: Path = args.output_dir
     out_dir.mkdir(parents=True, exist_ok=True)
 
     index = build_forbidden_index(extra_jsonl_files=args.eval_jsonl)
+    p5a, p5b = out_dir / f"stage5a_{args.variant}.parquet", out_dir / f"stage5b_{args.variant}.parquet"
     if args.dry_run_audit:
-        p5a = out_dir / f"stage5a_{args.variant}.parquet"
-        p5b = out_dir / f"stage5b_{args.variant}.parquet"
         return {
             "variant": args.variant,
             "audit_stage5a": asdict(audit_parquet(p5a, index, require_all_soft=False)),
@@ -461,9 +443,9 @@ def build_stage5_datasets(args: argparse.Namespace) -> dict[str, Any]:
         score_path = score_dir / f"scores_{bucket}.parquet"
         if not score_path.is_file():
             raise FileNotFoundError(f"Missing teacher score Parquet: {score_path}")
-        kept, stats = attach_and_gate_scores(bucket, read_parquet_rows(cand_path), load_score_parquet(score_path))
-        gated[bucket] = kept
-        gating_stats[bucket] = stats
+        gated[bucket], gating_stats[bucket] = attach_and_gate_scores(
+            bucket, read_parquet_rows(cand_path), load_score_parquet(score_path)
+        )
 
     s3_rows = _load_replay_split(
         args.replay_s3_elite, repo_id=args.base_data_repo, split_name="s3_elite_60k", index=index
@@ -485,13 +467,8 @@ def build_stage5_datasets(args: argparse.Namespace) -> dict[str, Any]:
             rng=rng,
         )
 
-    p5a = out_dir / f"stage5a_{args.variant}.parquet"
-    p5b = out_dir / f"stage5b_{args.variant}.parquet"
     write_parquet_atomic(rows_to_table(stage5a_rows), p5a)
     write_parquet_atomic(rows_to_table(stage5b_rows), p5b)
-
-    audit_5a = audit_parquet(p5a, index, require_all_soft=False)
-    audit_5b = audit_parquet(p5b, index, require_all_soft=True)
 
     manifest = {
         "generated_at_utc": datetime.now(tz=UTC).isoformat(),
@@ -503,8 +480,8 @@ def build_stage5_datasets(args: argparse.Namespace) -> dict[str, Any]:
         "distillation": distill_summary,
         "gating": gating_stats,
         "composition": comp,
-        "audit_stage5a": asdict(audit_5a),
-        "audit_stage5b": asdict(audit_5b),
+        "audit_stage5a": asdict(audit_parquet(p5a, index, require_all_soft=False)),
+        "audit_stage5b": asdict(audit_parquet(p5b, index, require_all_soft=True)),
     }
     manifest_path = out_dir / f"dataset_manifest_{args.variant}.json"
     manifest_path.write_text(json.dumps(manifest, indent=2) + "\n", encoding="utf-8")
@@ -518,7 +495,6 @@ def build_stage5_datasets(args: argparse.Namespace) -> dict[str, Any]:
 
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
-    """Parse CLI arguments for the unified Stage 5A/5B dataset builder."""
     parser = argparse.ArgumentParser(description="Build decontaminated Stage 5A/5B Parquets for Gemma-4 Pure Full-FT.")
     parser.add_argument("--variant", choices=("v1", "v2"), default="v1")
     parser.add_argument("--output-dir", type=Path, required=True)
@@ -541,10 +517,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """CLI entrypoint."""
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
-    manifest = build_stage5_datasets(parse_args(argv))
-    sys.stdout.write(json.dumps(manifest, indent=2) + "\n")
+    sys.stdout.write(json.dumps(build_stage5_datasets(parse_args(argv)), indent=2) + "\n")
     return 0
 
 

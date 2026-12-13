@@ -1,10 +1,10 @@
 # `ft-gemma`: Complete Experiments, Systems & Ablations Log (`google/gemma-4-26B-A4B-it`)
 
 > **Track:** `ft-gemma` (`google/gemma-4-26B-A4B-it` Pure Full-FT Single-Pass Bidirectional Decision Model via Halo)
-> **Hardware:** 2× NVIDIA B300 SXM6 (`SM 10.3`, 275 GB usable / 268.6 GiB per GPU, NVLink 5, `$18.58/hr`) · `torch 2.11.0+cu130`, `transformers 5.24.1`, `triton 3.6.0`
+> **Hardware:** 2× NVIDIA B300 SXM6 (`SM 10.3`, 275 GB usable / 268.6 GiB per GPU, NVLink 5) · `torch 2.11.0+cu130`, `transformers 5.24.1`, `triton 3.6.0`
 > **Branch / Base Commit:** `ft-gemma` (base commit `db5cca3f2f529557a50dc9c76d116469dfbbdb32`)
 > **Published Repos:** [`pinkmeme/gemma-4-26b-a4b-decision`](https://huggingface.co/pinkmeme/gemma-4-26b-a4b-decision) · [`pinkmeme/gemma-4-26b-a4b-decision-data`](https://huggingface.co/datasets/pinkmeme/gemma-4-26b-a4b-decision-data)
-> **Provenance:** Every number below is sourced directly from verified JSON/Markdown artifacts in `competition/artifacts/ft-gemma/` and our recorded overnight evaluation reports. Zero fabricated or extrapolated metrics. Zero eval overlap verified across all training corpora.
+> **Provenance:** Every number below comes directly from verified JSON/Markdown artifacts in `competition/artifacts/ft-gemma/`. Zero fabricated or extrapolated metrics; zero eval overlap verified across all training corpora.
 
 ---
 
@@ -39,26 +39,26 @@
 
 ## 2. Systems & Throughput Engineering (R1 → R6 on 2× NVIDIA B300)
 
-Out of the box, stock Halo 1.2.0 trained Gemma-4 26B-A4B at **`15,641 tok/s`** (`2048×1`, 262k `lm_head`, causal EP2), which would cost `$590.64` for a 1.79B-token WSD run. Across six systematic optimization rounds (`R1 → R6`) on `2× NVIDIA B300 SXM6` (`$18.58/hr`), we engineered a **5.29×** frozen-experts throughput gain (**`82,803` eff tok/s**) and **`55,715–60,527` eff tok/s** for **97.78%-trainable Full-FT EP2** (all 128 experts + router unfrozen), making rapid multi-stage Full-FT iteration economically viable.
+Out of the box, stock Halo trained Gemma-4 26B-A4B at **`15,641 tok/s`** (`2048×1`, 262k `lm_head`, causal EP2). Across six optimization rounds (`R1 → R6`) on `2× NVIDIA B300 SXM6`, we achieved a **5.29×** frozen-experts throughput gain (**`82,802.6` eff tok/s**) and **`55,715.1–60,527.2` eff tok/s** for **97.78%-trainable Full-FT EP2** (all 128 experts + router unfrozen).
 
-### 2.1 Measured Throughput Progression (`bench_gemma4_decision_step.py`, 2× B300, `$18.58/hr`)
+### 2.1 Measured Throughput Progression (`2× B300`)
 
 Benchmark corpus: 1,024 pre-tokenized decision rows (`mean=884.09 tok`, `p50=652`, `p95=2442`, `max=3811`, `seed=42`, `noncausal_full_attention`, `gradient_checkpointing=false`, `pad_waste=0.0%`), 15 steps (5 warmup, steady state measured on steps 6–15).
 
-| Round / Config | Mode / Parallelism | GBS (`bs×ga×2`) | Step ms (mean / med) | Raw tok/s | **Eff tok/s** | Peak VRAM (Alloc / Res) | 65M (120k) | 130M (240k) | 1.79B (Full WSD) |
-|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| *Stock Halo 1.2.0 Gemma-4 SFT* | *Causal, 262k head, EP2* | — | — | — | *15,641* | *101.9 GiB* | *1.15h / `$21.45`* | *2.31h / `$42.90`* | *31.79h / `$590.64`* |
-| R1–R4 `opt_frozen_dp2_pf_nofuse` (`--profile`) | Frozen-Exp / DP2 (kernels OFF) | 64 | `1,573.3 / 1,570.0` | `34,734` | `34,734` | `228.2 / 247.7 GiB` | `0.52h / $9.66` | `1.04h / $19.32` | `14.31h / $265.96` |
-| R1–R4 `opt_frozen_dp2_pf` (`--profile`) | Frozen-Exp / DP2 (kernels ON) | 64 | `1,345.6 / 1,370.0` | `40,637` | `40,637` | `223.0 / 241.4 GiB` | `0.44h / $8.26` | `0.89h / $16.51` | `12.24h / $227.33` |
-| R5 (`r5_full_bs32`, `--profile`) | Frozen-Exp / DP2 (+R5-1/2/3) | 64 | `808.9 / 790.0` | `67,992` | `69,950` | `210.9 / 246.7 GiB` | `0.26h / $4.80` | `0.52h / $9.59` | `7.11h / $132.07` |
-| R5 Unprofiled (`r5_full_bs32`) | Frozen-Exp / DP2 | 64 | `767.8 / 720.0` | `71,426` | `71,426` | `210.9 / 246.6 GiB` | `0.25h / $4.70` | `0.51h / $9.39` | `6.96h / $129.34` |
-| R5 + Fused Router + `expandable_segments` | Frozen-Exp / DP2 | 64 | `746.7 / 720.0` | `73,032` | `73,032` | `210.3 / 218.1 GiB` | `0.25h / $4.59` | `0.49h / $9.19` | `6.81h / $126.50` |
-| R5 + Fused Router + `ga=2` deferred FSDP | Frozen-Exp / DP2 | 128 | `1,494.4 / 1,480.0` | `74,946` | `74,946` | `222.1 / 230.2 GiB` | `0.24h / $4.48` | `0.48h / $8.95` | `6.63h / $123.27` |
-| **R6 `r6_full_bs32`** | **Frozen-Exp / DP2 (4.90% train)** | **64** | **`683.3 / 660.0`** | **`79,582.2`** | **`82,802.6`** | **`210.0 / 216.5 GiB`** | **`0.218h / $4.05`** | **`0.436h / $8.10`** | **`6.005h / $111.57`** |
-| **R6 `r6_full_bs32_ga2`** (`fsdp_defer_grad_sync`) | **Frozen-Exp / DP2 (GBS=128)** | **128** | **`1,457.8 / 1,400.0`** | `77,817.8` | `77,627.4` *(80,790 med)* | **`221.8 / 228.1 GiB`** | `0.233h / $4.32` | `0.465h / $8.64` | `6.405h / $119.01` |
-| R6 `r6_full_bs36` *(rejected: alloc flush)* | Frozen-Exp / DP2 | 72 | `1,090.0 / 870.0` | `70,202.2` | `58,398.6` | `263.7 / 234.5 GiB` | `0.309h / $5.74` | `0.618h / $11.49` | `8.514h / $158.20` |
-| **R6 `fullft_ep2_pf_bs16`** *(production default)* | **Full-FT / EP2 (97.78% train)** | **32** | **`507.8 / 510.0`** | **`55,473.3`** | **`55,715.1`** | **`192.8 / 198.4 GiB`** | **`0.324h / $6.02`** | **`0.648h / $12.04`** | **`8.924h / $165.81`** |
-| **R6 `fullft_ep2_pf_bs24`** | **Full-FT / EP2 (97.78% train)** | **48** | **`701.1 / 700.0`** | **`59,221.1`** | **`60,527.2`** | **`245.3 / 250.8 GiB`** | **`0.298h / $5.54`** | **`0.597h / $11.08`** | **`8.215h / $152.63`** |
+| Round / Config | Mode / Parallelism | GBS (`bs×ga×2`) | Step ms (mean / med) | Raw tok/s | **Eff tok/s** | Peak VRAM (Alloc / Res) |
+|---|---|---:|---:|---:|---:|---:|
+| *Stock Halo Gemma-4 SFT* | *Causal, 262k head, EP2* | — | — | — | *15,641* | *101.9 GiB* |
+| R1–R4 `opt_frozen_dp2_pf_nofuse` (`--profile`) | Frozen-Exp / DP2 (kernels OFF) | 64 | `1,573.3 / 1,570.0` | `34,734` | `34,734` | `228.2 / 247.7 GiB` |
+| R1–R4 `opt_frozen_dp2_pf` (`--profile`) | Frozen-Exp / DP2 (kernels ON) | 64 | `1,345.6 / 1,370.0` | `40,637` | `40,637` | `223.0 / 241.4 GiB` |
+| R5 (`r5_full_bs32`, `--profile`) | Frozen-Exp / DP2 (+R5-1/2/3) | 64 | `808.9 / 790.0` | `67,992` | `69,950` | `210.9 / 246.7 GiB` |
+| R5 Unprofiled (`r5_full_bs32`) | Frozen-Exp / DP2 | 64 | `767.8 / 720.0` | `71,426` | `71,426` | `210.9 / 246.6 GiB` |
+| R5 + Fused Router + `expandable_segments` | Frozen-Exp / DP2 | 64 | `746.7 / 720.0` | `73,032` | `73,032` | `210.3 / 218.1 GiB` |
+| R5 + Fused Router + `ga=2` deferred FSDP | Frozen-Exp / DP2 | 128 | `1,494.4 / 1,480.0` | `74,946` | `74,946` | `222.1 / 230.2 GiB` |
+| **R6 `r6_full_bs32`** | **Frozen-Exp / DP2 (4.90% train)** | **64** | **`683.3 / 660.0`** | **`79,582.2`** | **`82,802.6`** | **`210.0 / 216.5 GiB`** |
+| **R6 `r6_full_bs32_ga2`** (`fsdp_defer_grad_sync`) | **Frozen-Exp / DP2 (GBS=128)** | **128** | **`1,457.8 / 1,400.0`** | `77,817.8` | `77,627.4` *(80,790 med)* | **`221.8 / 228.1 GiB`** |
+| R6 `r6_full_bs36` *(rejected: alloc flush)* | Frozen-Exp / DP2 | 72 | `1,090.0 / 870.0` | `70,202.2` | `58,398.6` | `263.7 / 234.5 GiB` |
+| **R6 `fullft_ep2_pf_bs16`** *(production default)* | **Full-FT / EP2 (97.78% train)** | **32** | **`507.8 / 510.0`** | **`55,473.3`** | **`55,715.1`** | **`192.8 / 198.4 GiB`** |
+| **R6 `fullft_ep2_pf_bs24`** | **Full-FT / EP2 (97.78% train)** | **48** | **`701.1 / 700.0`** | **`59,221.1`** | **`60,527.2`** | **`245.3 / 250.8 GiB`** |
 
 > **Operating Point Decision:** `fullft_ep2_pf_bs16` with `gradient_accumulation_steps=4` (`GBS=128`, `~77 GiB` VRAM headroom below `275 GiB`) was selected as our Full-FT production layout across Exp 1 and Stages 1–5 (sustaining `~55.8k` cluster tok/s on real packed data with zero OOMs and zero allocator flushes). `bs=36` (Frozen-Exp) was explicitly rejected after spiking to `263.7 GiB` (`95.9%` VRAM) and triggering a `2.19s` caching-allocator flush.
 
@@ -212,7 +212,7 @@ Executed on 2× B300 (`374.6s` distillation + `67.7s` assembly; `63.0 GB` `31B-i
 
 ### 5.3 Side-by-Side 3-Seed Comparison: `Stage 5B-v1` vs `Stage 5B-v2` (100% Unmerged Pure Full-FT SFT)
 
-Both recipes trained fresh from `google/gemma-4-26B-A4B-it` (`noncausal_full_attention`, `EP=2`, `97.78%` trainable, `GBS=128`, `weight_decay=0.05`, `cosine_with_min_lr` `min_lr_rate=0.1`, total Stage 5 GPU spend `~$79 / $100`):
+Both recipes trained fresh from `google/gemma-4-26B-A4B-it` (`noncausal_full_attention`, `EP=2`, `97.78%` trainable, `GBS=128`, `weight_decay=0.05`, `cosine_with_min_lr` `min_lr_rate=0.1`):
 - **Stage 5-v1:** Stage 5A (`307,756` rows, `lr=3.5e-6`, `readout_lr=2.0e-5`, `brier=0.5`, `ordinal_emd=0.5`, `2,451` steps) → Stage 5B (`49,966` rows, `lr=1.2e-6`, `readout_lr=6.0e-6`, `brier=0.75`, `ordinal_emd=0.5`, `391` steps). OOD-fitted scalar temperature (`T=1.756`) degraded calibration (`OD ECE 0.0661`, `DI-15 ECE 0.0710`) with zero accuracy gain, so native **`raw_T1` (`T=1.0`)** was selected.
 - **Stage 5-v2:** Stage 5A-v2 (`520,000` rows adding `174,841` unique `v2_clean_240k` + `177,403` `stage1_1100k` fill, `lr=1.6e-6`, `readout_lr=2.5e-5`, `brier=0.35`, `ordinal_emd=0.25`, `4,412` steps) → Stage 5B-v2 (`40,000` rows balanced `10k/10k/10k/10k`, `lr=6.0e-7`, `readout_lr=5.0e-6`, `brier=0.30`, `ordinal_emd=0.25`, `313` steps, native `T=1.0`).
 

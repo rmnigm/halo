@@ -31,11 +31,7 @@ from halo.data.decision_protocol import (
 )
 from halo.model_loading.dtype import configure_float32_matmul_precision
 from halo.model_loading.finalization import finalize_loaded_model
-from halo.model_loading.model_preparation import (
-    apply_family_patches,
-    auto_load_model,
-    resolve_build_config,
-)
+from halo.model_loading.model_preparation import apply_family_patches, auto_load_model, resolve_build_config
 from halo.models.attention.gpt_oss_sinks import SinksPolicy
 from halo.models.attention.selection import resolve_attn_implementation
 
@@ -64,14 +60,11 @@ _FORBIDDEN_DECISION_TEACHER_TOKENS: tuple[str, ...] = (
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class OptionCodeLock:
-    """Frozen single-token option-code vocabulary shared between student and teacher tokenizers."""
-
     student_model: str
     codes: tuple[str, ...]
     student_token_ids: tuple[int, ...]
 
     def save(self, path: Path) -> None:
-        """Write frozen option codes to JSON."""
         path.parent.mkdir(parents=True, exist_ok=True)
         payload = {
             "model_id": self.student_model,
@@ -84,8 +77,6 @@ class OptionCodeLock:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class LogitParityResult:
-    """Startup numerical parity check result for fast last-token logit extraction."""
-
     selected_mode: str
     softcap: float | None
     diff_logits_to_keep_1: float | None
@@ -95,8 +86,6 @@ class LogitParityResult:
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class DistillConfig:
-    """Configuration for local single-pass teacher distillation."""
-
     teacher_model: str = DEFAULT_TEACHER_MODEL
     student_tokenizer: str = DEFAULT_STUDENT_MODEL
     temperature: float = DEFAULT_DISTILL_TEMPERATURE
@@ -107,7 +96,6 @@ class DistillConfig:
 
 
 def assert_general_purpose_teacher(model_id: str) -> None:
-    """Reject any decision-model checkpoint as a distillation teacher."""
     lowered = model_id.strip().lower()
     for token in _FORBIDDEN_DECISION_TEACHER_TOKENS:
         if token in lowered:
@@ -115,7 +103,6 @@ def assert_general_purpose_teacher(model_id: str) -> None:
 
 
 def assert_single_token_roundtrip(tokenizer: Any, codes: Sequence[str], *, label: str = "tokenizer") -> list[int]:
-    """Assert every option code maps to a distinct single non-special token and round-trips cleanly."""
     special_ids = {int(tid) for tid in (getattr(tokenizer, "all_special_ids", None) or ())}
     raw_unk = getattr(tokenizer, "unk_token_id", None)
     unk_id = int(raw_unk) if raw_unk is not None else None
@@ -147,17 +134,12 @@ def assert_single_token_roundtrip(tokenizer: Any, codes: Sequence[str], *, label
 
 
 def freeze_option_codes(
-    tokenizer: Any,
-    *,
-    student_model: str = DEFAULT_STUDENT_MODEL,
-    num_options: int = DEFAULT_NUM_OPTION_CODES,
+    tokenizer: Any, *, student_model: str = DEFAULT_STUDENT_MODEL, num_options: int = DEFAULT_NUM_OPTION_CODES
 ) -> OptionCodeLock:
-    """Discover and verify ``num_options`` single-token option codes via Halo's canonical protocol."""
     codes, token_ids = discover_single_token_codes(tokenizer, num_options)
     if len(codes) != num_options:
         raise ValueError(f"Expected {num_options} single-token option codes, discovered {len(codes)}.")
-    verified_ids = assert_single_token_roundtrip(tokenizer, codes, label=student_model)
-    if verified_ids != token_ids:
+    if assert_single_token_roundtrip(tokenizer, codes, label=student_model) != token_ids:
         raise ValueError("Discovered option token IDs diverged from round-trip verification.")
     return OptionCodeLock(student_model=student_model, codes=tuple(codes), student_token_ids=tuple(token_ids))
 
@@ -165,23 +147,18 @@ def freeze_option_codes(
 def softmax_temperature(
     logits: Sequence[float] | np.ndarray, temperature: float = DEFAULT_DISTILL_TEMPERATURE
 ) -> np.ndarray:
-    """Compute numerically stable fp64 softmax(logits / temperature)."""
     scaled = np.asarray(logits, dtype=np.float64) / max(float(temperature), 1e-6)
-    shifted = scaled - np.max(scaled)
-    exps = np.exp(shifted)
+    exps = np.exp(scaled - np.max(scaled))
     return (exps / np.sum(exps)).astype(np.float64)
 
 
 def compute_prob_stats(probs: Sequence[float] | np.ndarray, gold: int) -> dict[str, float | int]:
-    """Return argmax, p_gold, margin against runner-up, and 0-indexed rank of ``gold``."""
     arr = np.asarray(probs, dtype=np.float64)
     k = int(arr.size)
-    argmax = int(np.argmax(arr))
     p_gold = float(arr[gold])
-    order = np.argsort(-arr, kind="mergesort")
-    rank_gold = int(np.where(order == gold)[0][0])
+    rank_gold = int(np.where(np.argsort(-arr, kind="mergesort") == gold)[0][0])
     margin = p_gold - float(np.max(np.delete(arr, gold))) if k > 1 else p_gold
-    return {"k": k, "argmax": argmax, "p_gold": p_gold, "margin": margin, "rank_gold": rank_gold}
+    return {"k": k, "argmax": int(np.argmax(arr)), "p_gold": p_gold, "margin": margin, "rank_gold": rank_gold}
 
 
 def gate_teacher_probs(
@@ -189,34 +166,27 @@ def gate_teacher_probs(
 ) -> tuple[bool, dict[str, float | int]]:
     """Apply K-aware teacher soft-logit acceptance gates for Lever 1, Lever 2, and Lever 3A/3B."""
     stats = compute_prob_stats(probs, gold)
-    k = int(stats["k"])
-    strict_top1 = is_strict_gold_argmax(probs, gold)
+    k, strict_top1 = int(stats["k"]), is_strict_gold_argmax(probs, gold)
     if bucket == "lever2":
         passed = strict_top1 and float(stats["p_gold"]) >= 0.45
     elif bucket in ("lever3a", "lever3b"):
         passed = strict_top1 and float(stats["p_gold"]) >= 0.35
     elif bucket == "lever1":
-        if k >= 20:
-            p_thresh = max(0.15, 2.5 / float(k))
-            passed = strict_top1 and float(stats["p_gold"]) >= p_thresh and float(stats["margin"]) >= 0.03
-        else:
-            passed = strict_top1 and float(stats["p_gold"]) >= 0.35
+        passed = (
+            strict_top1 and float(stats["p_gold"]) >= max(0.15, 2.5 / float(k)) and float(stats["margin"]) >= 0.03
+            if k >= 20
+            else strict_top1 and float(stats["p_gold"]) >= 0.35
+        )
     else:
         raise ValueError(f"Unknown distillation bucket: {bucket!r}.")
     return passed, stats
 
 
 def choose_dynamic_batch_size(max_seq_len: int) -> int:
-    """Select length-bucketed batch size for single-pass 31B bf16 scoring."""
-    if max_seq_len <= 1024:
-        return 48
-    if max_seq_len <= 2048:
-        return 24
-    return 12
+    return 48 if max_seq_len <= 1024 else (24 if max_seq_len <= 2048 else 12)
 
 
 def make_length_sorted_batches(lengths: Sequence[int]) -> list[list[int]]:
-    """Pack token-length indices longest-first into dynamic batches."""
     order = sorted(range(len(lengths)), key=lambda i: (-lengths[i], i))
     batches: list[list[int]] = []
     pos = 0
@@ -228,25 +198,19 @@ def make_length_sorted_batches(lengths: Sequence[int]) -> list[list[int]]:
 
 
 def render_single_pass_prompt(
-    tokenizer: Any,
-    state: Any,
-    question: Mapping[str, Any],
-    codes: Sequence[str],
-    escapes: Sequence[str],
+    tokenizer: Any, state: Any, question: Mapping[str, Any], codes: Sequence[str], escapes: Sequence[str]
 ) -> tuple[str, int]:
-    """Render Halo's exact single-pass decision prompt with ``enable_thinking=False``."""
     _, option_descriptions = normalize_question_options(question)
     k = len(option_descriptions)
     if k > len(codes):
         raise ValueError(f"Question requires {k} option codes, only {len(codes)} available.")
     safe_state = escape_special_tokens(format_value(state), escapes)
     q_text = render_question_text(question, codes[:k], escapes, option_descriptions=option_descriptions)
-    messages = [
-        {"role": "system", "content": DECISION_SYSTEM_PROMPT},
-        {"role": "user", "content": f"State:\n{safe_state}\n\n{q_text}"},
-    ]
     prompt = tokenizer.apply_chat_template(
-        messages,
+        [
+            {"role": "system", "content": DECISION_SYSTEM_PROMPT},
+            {"role": "user", "content": f"State:\n{safe_state}\n\n{q_text}"},
+        ],
         tokenize=False,
         add_generation_prompt=True,
         enable_thinking=False,
@@ -262,27 +226,18 @@ def verify_last_token_logit_parity(model: Any, tokenizer: Any, device: torch.dev
 
     probes = [
         tokenizer.apply_chat_template(
-            [
-                {"role": "system", "content": DECISION_SYSTEM_PROMPT},
-                {"role": "user", "content": "State:\nSky.\n\nQuestion:\nColor?\nOptions:\nA: Blue\nB: Red"},
-            ],
+            [{"role": "system", "content": DECISION_SYSTEM_PROMPT}, {"role": "user", "content": body}],
             tokenize=False,
             add_generation_prompt=True,
             enable_thinking=False,
-        ),
-        tokenizer.apply_chat_template(
-            [
-                {"role": "system", "content": DECISION_SYSTEM_PROMPT},
-                {"role": "user", "content": "State:\n2 + 2 = 4.\n\nQuestion:\nValue?\nOptions:\nA: 3\nB: 4\nC: 5"},
-            ],
-            tokenize=False,
-            add_generation_prompt=True,
-            enable_thinking=False,
-        ),
+        )
+        for body in (
+            "State:\nSky.\n\nQuestion:\nColor?\nOptions:\nA: Blue\nB: Red",
+            "State:\n2 + 2 = 4.\n\nQuestion:\nValue?\nOptions:\nA: 3\nB: 4\nC: 5",
+        )
     ]
     enc = tokenizer(probes, return_tensors="pt", padding=True, add_special_tokens=False)
-    input_ids = enc["input_ids"].to(device)
-    attention_mask = enc["attention_mask"].to(device)
+    input_ids, attention_mask = enc["input_ids"].to(device), enc["attention_mask"].to(device)
 
     with torch.inference_mode():
         ref_last = (
@@ -301,20 +256,21 @@ def verify_last_token_logit_parity(model: Any, tokenizer: Any, device: torch.dev
         except TypeError:
             pass
 
-        diff_bb = float("inf")
-        bb_attr = ""
+        diff_bb, bb_attr = float("inf"), ""
         for attr in ("model", "language_model"):
             bb = getattr(model, attr, None)
             if bb is None:
                 continue
-            bb_out = bb(input_ids=input_ids, attention_mask=attention_mask, use_cache=False, return_dict=True)
-            lm_out = model.lm_head(bb_out.last_hidden_state[:, -1, :]).float()
+            lm_out = model.lm_head(
+                bb(
+                    input_ids=input_ids, attention_mask=attention_mask, use_cache=False, return_dict=True
+                ).last_hidden_state[:, -1, :]
+            ).float()
             if softcap is not None:
                 lm_out = torch.tanh(lm_out / softcap) * softcap
             cand_diff = float((ref_last - lm_out).abs().max().item())
             if cand_diff < diff_bb:
-                diff_bb = cand_diff
-                bb_attr = attr
+                diff_bb, bb_attr = cand_diff, attr
 
     if diff_k1 < PARITY_MAX_ABS_DIFF:
         mode = "logits_to_keep"
@@ -334,12 +290,7 @@ def verify_last_token_logit_parity(model: Any, tokenizer: Any, device: torch.dev
 
 
 def _extract_last_token_logits(
-    model: Any,
-    input_ids: torch.Tensor,
-    attention_mask: torch.Tensor,
-    *,
-    mode: str,
-    softcap: float | None,
+    model: Any, input_ids: torch.Tensor, attention_mask: torch.Tensor, *, mode: str, softcap: float | None
 ) -> torch.Tensor:
     with torch.inference_mode():
         if mode == "logits_to_keep":
@@ -369,8 +320,7 @@ def _score_subbatch(
     softcap: float | None,
     temperature: float,
 ) -> list[tuple[int, np.ndarray, float]]:
-    max_len = max(len(prompt_ids[i]) for i in sub_indices)
-    bs = len(sub_indices)
+    max_len, bs = max(len(prompt_ids[i]) for i in sub_indices), len(sub_indices)
     ids_t = torch.full((bs, max_len), pad_id, dtype=torch.long, device=device)
     mask_t = torch.zeros((bs, max_len), dtype=torch.long, device=device)
     for bi, idx in enumerate(sub_indices):
@@ -382,8 +332,7 @@ def _score_subbatch(
     opt_cpu = last_logits.index_select(dim=-1, index=option_ids_t).cpu().numpy()
     results: list[tuple[int, np.ndarray, float]] = []
     for bi, idx in enumerate(sub_indices):
-        k = slot_ks[idx]
-        opt_logits = opt_cpu[bi, :k]
+        opt_logits = opt_cpu[bi, : slot_ks[idx]]
         probs = softmax_temperature(opt_logits, temperature=temperature)
         mass = float(np.sum(np.exp(opt_logits.astype(np.float64) - float(lse_cpu[bi]))))
         results.append((idx, probs, mass))
@@ -402,7 +351,6 @@ def score_prompt_batches(
     softcap: float | None,
     temperature: float = DEFAULT_DISTILL_TEMPERATURE,
 ) -> tuple[list[np.ndarray], list[float]]:
-    """Score length-sorted prompt batches with automatic OOM half-batch splitting."""
     n = len(prompt_ids)
     out_probs: list[np.ndarray | None] = [None] * n
     out_mass: list[float] = [0.0] * n
@@ -444,7 +392,6 @@ def attach_and_gate_scores(
     *,
     highk_total_quota: int = 36_000,
 ) -> tuple[list[tuple[dict[str, Any], float, bool]], dict[str, Any]]:
-    """Attach teacher probabilities to candidate rows and apply K-aware acceptance gates."""
     passed_by_src: dict[str, list[tuple[dict[str, Any], float, bool]]] = defaultdict(list)
     fallback_by_src: dict[str, list[tuple[dict[str, Any], float]]] = defaultdict(list)
     total_by_src: Counter[str] = Counter()
@@ -452,17 +399,12 @@ def attach_and_gate_scores(
     vocab_masses: list[float] = []
 
     for raw in raw_rows:
-        rid = str(raw["id"])
-        src = str(raw.get("source") or "unknown")
+        rid, src = str(raw["id"]), str(raw.get("source") or "unknown")
         total_by_src[src] += 1
-        qs = raw["questions"]
-        tgs = raw.get("targets")
+        qs, tgs = raw["questions"], raw.get("targets")
         slot_probs: list[list[float]] = []
-        all_scored = True
-        all_passed = True
-        all_top3 = True
-        min_margin = float("inf")
-        min_pgold = float("inf")
+        all_scored = all_passed = all_top3 = True
+        min_margin = min_pgold = float("inf")
 
         for s_idx, q in enumerate(qs):
             sc = score_map.get((rid, s_idx))
@@ -473,10 +415,8 @@ def attach_and_gate_scores(
             gold = int(q["label"]) if q.get("label") is not None else int(tgs[s_idx])
             probs_arr = np.asarray(sc["probs"], dtype=np.float64)
             ok, st = gate_teacher_probs(bucket, probs_arr, gold)
-            if not ok:
-                all_passed = False
-            if int(st["rank_gold"]) >= 3:
-                all_top3 = False
+            all_passed = all_passed and ok
+            all_top3 = all_top3 and int(st["rank_gold"]) < 3
             min_margin = min(min_margin, float(st["margin"]))
             min_pgold = min(min_pgold, float(st["p_gold"]))
             slot_probs.append(probs_arr.tolist())
@@ -504,16 +444,14 @@ def attach_and_gate_scores(
     per_src_quota = max(1, math.ceil(highk_total_quota / max(1, len(total_by_src))))
 
     for src in sorted(total_by_src):
-        n_tot = total_by_src[src]
-        n_pass = passed_by_src_n[src]
+        n_tot, n_pass = total_by_src[src], passed_by_src_n[src]
         pass_rate = n_pass / max(1, n_tot)
         kept.extend(passed_by_src[src])
         if bucket == "lever1" and pass_rate < HIGHK_FALLBACK_PASS_RATE:
             src_quota = min(n_tot, max(per_src_quota, int(round(highk_total_quota * (n_tot / max(1, len(raw_rows)))))))
             deficit = max(0, src_quota - len(passed_by_src[src]))
             chosen_fb = sorted(fallback_by_src[src], key=lambda x: -x[1])[:deficit]
-            for fb_row, fb_pgold in chosen_fb:
-                kept.append((fb_row, fb_pgold - 1.0, False))
+            kept.extend((fb_row, fb_pgold - 1.0, False) for fb_row, fb_pgold in chosen_fb)
             fallback_stats[src] = {
                 "total": n_tot,
                 "soft_passed": n_pass,
@@ -535,35 +473,29 @@ def attach_and_gate_scores(
 
 
 def load_score_parquet(path: Path) -> dict[tuple[str, int], dict[str, Any]]:
-    """Load a teacher-score Parquet file into a ``(row_id, slot_idx) -> score`` dictionary."""
     table = pq.read_table(str(path))
     cols = {c: table[c].to_pylist() for c in table.column_names}
-    lookup: dict[tuple[str, int], dict[str, Any]] = {}
-    for i in range(table.num_rows):
-        lookup[(str(cols["row_id"][i]), int(cols["slot_idx"][i]))] = {
+    return {
+        (str(cols["row_id"][i]), int(cols["slot_idx"][i])): {
             "source": str(cols["source"][i]),
             "k": int(cols["k"][i]),
             "gold": int(cols["gold"][i]),
             "vocab_opt_mass": float(cols["vocab_opt_mass"][i]),
             "probs": [float(v) for v in cols["probs"][i]],
         }
-    return lookup
+        for i in range(table.num_rows)
+    }
 
 
 def distill_candidates(
-    candidate_parquets: Mapping[str, Path],
-    output_dir: Path,
-    config: DistillConfig,
+    candidate_parquets: Mapping[str, Path], output_dir: Path, config: DistillConfig
 ) -> dict[str, Any]:
-    """Run option-code-locked single-pass soft-target teacher distillation over candidate buckets."""
     assert_general_purpose_teacher(config.teacher_model)
     output_dir.mkdir(parents=True, exist_ok=True)
 
     student_tok = AutoTokenizer.from_pretrained(config.student_tokenizer)
     lock = freeze_option_codes(
-        student_tok,
-        student_model=config.student_tokenizer,
-        num_options=config.num_option_codes,
+        student_tok, student_model=config.student_tokenizer, num_options=config.num_option_codes
     )
     lock.save(output_dir / "option_codes.json")
 
@@ -597,16 +529,14 @@ def distill_candidates(
     for bucket, pq_path in candidate_parquets.items():
         if not pq_path.is_file():
             continue
-        rows = read_parquet_rows(pq_path)
         slot_meta: list[tuple[str, int, str, int]] = []
         prompt_ids: list[list[int]] = []
         slot_ks: list[int] = []
-        for row in rows:
+        for row in read_parquet_rows(pq_path):
             for s_idx, q in enumerate(row["questions"]):
                 prompt_str, k = render_single_pass_prompt(teacher_tok, row["state"], q, lock.codes, escapes)
-                ids = teacher_tok.encode(prompt_str, add_special_tokens=False)[: config.max_length]
                 slot_meta.append((row["id"], s_idx, row["source"], int(q["label"])))
-                prompt_ids.append(ids)
+                prompt_ids.append(teacher_tok.encode(prompt_str, add_special_tokens=False)[: config.max_length])
                 slot_ks.append(k)
 
         probs_list, mass_list = score_prompt_batches(
@@ -646,7 +576,6 @@ def distill_candidates(
 
 
 def main(argv: list[str] | None = None) -> int:
-    """CLI entrypoint for standalone Gemma-4-31B-it single-pass soft-target distillation."""
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     parser = argparse.ArgumentParser(description="Distill single-pass teacher soft labels with 255-code lock.")
     parser.add_argument("--candidates-dir", type=Path, required=True)

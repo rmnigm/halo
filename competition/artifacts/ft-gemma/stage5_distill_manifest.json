@@ -5,7 +5,7 @@
   "pass_c_mode": "single_pass_31b_budget_guard",
   "world_size": 2,
   "distill_temperature": 1.25,
-  "option_codes_json": "/tmp/halo-scratch/stage5/stage5_option_codes.json",
+  "option_codes_json": "stage5_option_codes.json",
   "num_option_codes": 255,
   "logit_parity": {
     "selected_mode": "logits_to_keep",
@@ -152,7 +152,7 @@
       "total_rows": 49966
     },
     "audit_stage5a": {
-      "path": "/tmp/halo-scratch/stage5/stage5a_train.parquet",
+      "path": "stage5a_v1.parquet",
       "num_rows": 307756,
       "total_slots": 314096,
       "soft_slots": 283988,
@@ -169,7 +169,7 @@
       "gold_argmax_consistency_pct": 100.0
     },
     "audit_stage5b": {
-      "path": "/tmp/halo-scratch/stage5/stage5b_elite.parquet",
+      "path": "stage5b_v1.parquet",
       "num_rows": 49966,
       "total_slots": 49966,
       "soft_slots": 49966,
@@ -188,9 +188,9 @@
   },
   "cleanup_31b_cache": {
     "removed_dirs": [
-      "/root/.cache/huggingface/hub/models--google--gemma-4-31B-it",
-      "/root/.cache/huggingface/hub/blobs",
-      "/root/.cache/huggingface/datasets"
+      "models--google--gemma-4-31B-it",
+      "blobs",
+      "datasets"
     ],
     "existed": true,
     "free_gb_before": 147.8,

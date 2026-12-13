@@ -127,8 +127,6 @@ _BLOCKLIST_PATTERNS: tuple[tuple[str, re.Pattern[str]], ...] = tuple(
 
 @dataclass(frozen=True, slots=True, kw_only=True)
 class AuditReport:
-    """Post-assembly zero-overlap, zero-CoT, and gold-argmax consistency report for a Parquet file."""
-
     path: str
     num_rows: int
     total_slots: int
@@ -155,9 +153,7 @@ class ForbiddenIndex:
     suite_counts: dict[str, int] = field(default_factory=dict)
 
     def add_text(self, text: str, *, suite: str) -> None:
-        """Index one held-out text span under exact, prefix-200, and word-ngram tables."""
-        norm = normalize_alnum(text)
-        ws = normalize_ws(text)
+        norm, ws = normalize_alnum(text), normalize_ws(text)
         added = False
         if len(norm) >= 20:
             self.exact_norm_hashes.add(sha256_text(norm))
@@ -175,7 +171,6 @@ class ForbiddenIndex:
             self.suite_counts[suite] = self.suite_counts.get(suite, 0) + 1
 
     def match_reason(self, text: str) -> str | None:
-        """Return the contamination trigger name for ``text``, or ``None`` if clean."""
         norm = normalize_alnum(text)
         if len(norm) >= 20:
             if sha256_text(norm) in self.exact_norm_hashes:
@@ -194,14 +189,12 @@ class ForbiddenIndex:
         return None
 
     def save(self, path: Path) -> None:
-        """Persist this index to disk as a binary pickle."""
         path.parent.mkdir(parents=True, exist_ok=True)
         with path.open("wb") as fh:
             pickle.dump(self, fh, protocol=pickle.HIGHEST_PROTOCOL)
 
     @classmethod
     def load(cls, path: Path) -> ForbiddenIndex:
-        """Load a previously persisted ``ForbiddenIndex`` from ``path``."""
         with path.open("rb") as fh:
             obj = pickle.load(fh)
         if not isinstance(obj, cls):
@@ -209,24 +202,23 @@ class ForbiddenIndex:
         return obj
 
 
-def normalize_alnum(text: Any) -> str:
-    """Lowercase and collapse ``text`` to space-separated alphanumeric tokens."""
+def _to_raw_text(text: Any) -> str:
     if text is None:
         return ""
-    raw = text if isinstance(text, str) else json.dumps(text, sort_keys=True, ensure_ascii=False)
-    return " ".join(_WORD_RE.findall(raw.lower()))
+    return text if isinstance(text, str) else json.dumps(text, sort_keys=True, ensure_ascii=False)
+
+
+def normalize_alnum(text: Any) -> str:
+    raw = _to_raw_text(text)
+    return " ".join(_WORD_RE.findall(raw.lower())) if raw else ""
 
 
 def normalize_ws(text: Any) -> str:
-    """Lowercase and collapse whitespace in ``text`` while preserving punctuation."""
-    if text is None:
-        return ""
-    raw = text if isinstance(text, str) else json.dumps(text, sort_keys=True, ensure_ascii=False)
-    return " ".join(raw.lower().split())
+    raw = _to_raw_text(text)
+    return " ".join(raw.lower().split()) if raw else ""
 
 
 def sha256_text(text: str) -> str:
-    """Return the hex SHA-256 digest of ``text``."""
     return hashlib.sha256(text.encode("utf-8")).hexdigest()
 
 
@@ -235,25 +227,18 @@ def _ngram_digest(ngram: str) -> bytes:
 
 
 def word_ngrams(norm_text: str, n: int = DEFAULT_NGRAM_WORDS) -> list[str]:
-    """Return contiguous ``n``-word shingles from normalized text."""
     words = norm_text.split()
-    if len(words) < n:
-        return []
-    return [" ".join(words[i : i + n]) for i in range(len(words) - n + 1)]
+    return [" ".join(words[i : i + n]) for i in range(len(words) - n + 1)] if len(words) >= n else []
 
 
 def has_cot_marker(text: str) -> bool:
-    """Return True if ``text`` contains any forbidden chain-of-thought or channel marker."""
     low = text.lower()
     return any(marker in low for marker in FORBIDDEN_COT_MARKERS)
 
 
 def is_blocked_metadata(*values: Any) -> str | None:
-    """Return the matched blocklist entry if any metadata field references a held-out benchmark."""
     for val in values:
-        if not val:
-            continue
-        lowered = str(val).strip().lower()
+        lowered = str(val).strip().lower() if val else ""
         if not lowered:
             continue
         for entry, pattern in _BLOCKLIST_PATTERNS:
@@ -280,15 +265,12 @@ def _extract_option_texts(raw_opts: Any) -> list[str]:
 
 
 def extract_row_texts(row: Mapping[str, Any]) -> list[str]:
-    """Extract state, instruction, and substantive option texts from a decision or eval record."""
     texts: list[str] = []
     for key in ("state", "context", "input", "question", "prompt", "text", "instruction", "instructions"):
         val = row.get(key)
-        if not val:
-            continue
         if isinstance(val, str) and val.strip():
             texts.append(val)
-        elif isinstance(val, (Mapping, list)):
+        elif val and isinstance(val, (Mapping, list)):
             texts.append(json.dumps(val, ensure_ascii=False))
     for opt_key in ("options", "choices"):
         if opt_key in row:
@@ -320,12 +302,10 @@ def build_forbidden_index(
     include_hf_evals: bool = True,
     ngram_words: int = DEFAULT_NGRAM_WORDS,
 ) -> ForbiddenIndex:
-    """Build a held-out decontamination index across OpenDecisions, JevBench, and optional JSONL suites."""
     index = ForbiddenIndex(ngram_words=ngram_words)
     if include_hf_evals:
         for suite_name, hf_candidates, splits in DEFAULT_HF_EVAL_SUITES:
-            loaded = False
-            last_err: Exception | None = None
+            loaded, last_err = False, None
             for hf_id, subset in hf_candidates:
                 try:
                     ds_dict = load_dataset(hf_id, subset)
@@ -357,7 +337,6 @@ def build_forbidden_index(
 
 
 def row_contamination_reason(row: Mapping[str, Any], index: ForbiddenIndex) -> str | None:
-    """Return the first decontamination failure reason for ``row``, or ``None`` if clean."""
     blocked = is_blocked_metadata(row.get("source"), row.get("task"), row.get("id"), row.get("group_id"))
     if blocked is not None:
         return f"task_blocklist:{blocked}"
@@ -365,17 +344,14 @@ def row_contamination_reason(row: Mapping[str, Any], index: ForbiddenIndex) -> s
     if any(has_cot_marker(t) for t in texts):
         return "cot_marker"
     for text in texts:
-        reason = index.match_reason(text)
-        if reason is not None:
+        if (reason := index.match_reason(text)) is not None:
             return reason
     return None
 
 
 def decontaminate_rows(
-    rows: Iterable[Mapping[str, Any]],
-    index: ForbiddenIndex,
+    rows: Iterable[Mapping[str, Any]], index: ForbiddenIndex
 ) -> tuple[list[dict[str, Any]], dict[str, int]]:
-    """Filter ``rows`` through metadata, CoT-marker, SHA-256, prefix-200, and 13-gram gates."""
     kept: list[dict[str, Any]] = []
     stats: Counter[str] = Counter()
     for row in rows:
@@ -390,33 +366,22 @@ def decontaminate_rows(
 
 
 def is_strict_gold_argmax(probs: Sequence[float], gold: int, eps: float = 1e-12) -> bool:
-    """Return True iff ``probs[gold]`` strictly exceeds every other probability by ``eps``."""
     if not (0 <= gold < len(probs)):
         return False
-    if not all(math.isfinite(float(p)) and float(p) >= 0.0 for p in probs) or sum(float(p) for p in probs) <= 0.0:
+    vals = [float(p) for p in probs]
+    if not all(math.isfinite(v) and v >= 0.0 for v in vals) or sum(vals) <= 0.0:
         return False
-    if len(probs) == 1:
+    if len(vals) == 1:
         return True
-    p_gold = float(probs[gold])
-    other_max = max(float(p) for i, p in enumerate(probs) if i != gold)
-    return p_gold > other_max + eps
+    return vals[gold] > max(v for i, v in enumerate(vals) if i != gold) + eps
 
 
 def _k_bucket(k: int) -> str:
-    if k <= 4:
-        return "K<=4"
-    if k <= 16:
-        return "5<=K<=16"
-    if k < 60:
-        return "17<=K<=59"
-    return "K>=60"
+    return "K<=4" if k <= 4 else ("5<=K<=16" if k <= 16 else ("17<=K<=59" if k < 60 else "K>=60"))
 
 
 def audit_parquet(
-    parquet_path: Path,
-    index: ForbiddenIndex | None = None,
-    *,
-    require_all_soft: bool = False,
+    parquet_path: Path, index: ForbiddenIndex | None = None, *, require_all_soft: bool = False
 ) -> AuditReport:
     """Reload a decision Parquet and enforce zero CoT leakage, zero eval overlap, and 100% gold argmax."""
     table = pq.read_table(str(parquet_path))
@@ -429,20 +394,14 @@ def audit_parquet(
     tasks_col = table["task"].to_pylist() if "task" in table.column_names else [""] * n_rows
     ids_col = table["id"].to_pylist() if "id" in table.column_names else [""] * n_rows
 
-    total_slots = 0
-    soft_slots = 0
-    hard_slots = 0
-    max_k = 0
-    overlap_count = 0
+    total_slots = soft_slots = hard_slots = max_k = overlap_count = 0
     k_hist: Counter[str] = Counter()
 
     for r_idx in range(n_rows):
         st = str(states[r_idx] or "")
         if has_cot_marker(st):
             raise ValueError(f"CoT leakage in {parquet_path.name} row {r_idx} state")
-        qs = questions_col[r_idx]
-        tgs = targets_col[r_idx]
-        sls = softs_col[r_idx]
+        qs, tgs, sls = questions_col[r_idx], targets_col[r_idx], softs_col[r_idx]
         if len(qs) != len(tgs) or len(qs) != len(sls):
             raise ValueError(f"Slot column mismatch in {parquet_path.name} row {r_idx}")
         if index is not None:
@@ -461,9 +420,8 @@ def audit_parquet(
                 if has_cot_marker(str(q.get(fld) or "")):
                     raise ValueError(f"CoT leakage in {parquet_path.name} row {r_idx} slot {s_idx} {fld}")
             opts = q.get("options") or []
-            for opt in opts:
-                if has_cot_marker(str(opt or "")):
-                    raise ValueError(f"CoT leakage in {parquet_path.name} row {r_idx} slot {s_idx} options")
+            if any(has_cot_marker(str(opt or "")) for opt in opts):
+                raise ValueError(f"CoT leakage in {parquet_path.name} row {r_idx} slot {s_idx} options")
             k = len(opts)
             max_k = max(max_k, k)
             k_hist[_k_bucket(k)] += 1
@@ -502,7 +460,6 @@ def audit_parquet(
 
 
 def main(argv: list[str] | None = None) -> int:
-    """CLI entrypoint for building a decontamination index or auditing a decision Parquet."""
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
     parser = argparse.ArgumentParser(description="Build or apply held-out evaluation decontamination.")
     sub = parser.add_subparsers(dest="cmd", required=True)

@@ -9,7 +9,7 @@ Assembles High-K (`K=32..180` + OOS), 4-way Tool counterfactuals (`CALL / CLARIF
 ```bash
 python -m competition.ft_gemma.data.build_dataset \
   --variant v1 \
-  --output-dir data/ft-gemma \
+  --output-dir /tmp/ft-gemma-data \
   --base-data-repo pinkmeme/gemma-4-26b-a4b-decision-data \
   --teacher google/gemma-4-31B-it \
   --student-tokenizer google/gemma-4-26B-A4B-it \
@@ -20,7 +20,7 @@ Pass `--variant v2` to build the 520k + 40k Stage 5-v2 datasets.
 
 ## 2. Train with Pure Full-FT SFT (2× B300, EP=2)
 
-Runs Stage 5A (`google/gemma-4-26B-A4B-it`, `noncausal_full_attention`, `linear_readout`, `hybrid_ce`) followed directly by Stage 5B Elite Polish from the published HuggingFace dataset (or pass `--data-dir data/ft-gemma` to train on local Parquets):
+Runs Stage 5A (`google/gemma-4-26B-A4B-it`, `noncausal_full_attention`, `linear_readout`, `hybrid_ce`) followed directly by Stage 5B Elite Polish from the published HuggingFace dataset (or pass `--data-dir /tmp/ft-gemma-data` to train on local Parquets):
 
 ```bash
 bash competition/ft_gemma/train.sh --variant v1 --nproc 2
@@ -38,7 +38,7 @@ python competition/ft_gemma/eval_decision.py \
   --max-length 4096 \
   --attn-implementation sdpa \
   --smoke-test \
-  --output-dir outputs/ft-gemma-eval
+  --output-dir /tmp/ft-gemma-eval
 ```
 
 ## 4. Evaluate on the Official 37-Benchmark Decision Index 0.4.1 Suite
@@ -54,5 +54,5 @@ python -m decision_index run \
   --option model=pinkmeme/gemma-4-26b-a4b-decision \
   --option device=cuda:0 \
   --option max_length=4096 \
-  --out runs/gemma4-26b-a4b-decision
+  --out /tmp/ft-gemma-decision-index
 ```

@@ -3,7 +3,7 @@
   "elapsed_seconds": 4282.2,
   "lineage": "100% Pure Full-FT SFT ONLY (alpha = 0.0; ZERO model merging / WiSE-FT / soups / LoRA merge)",
   "base_model": "google/gemma-4-26B-A4B-it",
-  "final_pure_sft_dir": "/tmp/halo-scratch/gemma4_stage5_pure_sft",
+  "final_pure_sft_dir": "pinkmeme/gemma-4-26b-a4b-decision",
   "winning_temperature_mode": "raw_T1",
   "winning_calibration_temps": {
     "calibration_temperature": 1.0,
@@ -511,7 +511,7 @@
   },
   "tokenless_gemma4_smoke_passed": true,
   "highk_150_probe_passed": true,
-  "tokenless_gemma4_smoke_path": "/workspace/reports/gemma4_stage5_pure_sft/tokenless_gemma4_check.json",
+  "tokenless_gemma4_smoke_path": "competition/artifacts/ft-gemma/stage5_v1_tokenless_check.json",
   "prior_stages": {
     "stage3": {
       "name": "soup_ABC_40_40_20_wiseft_a35",

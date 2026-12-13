@@ -23,7 +23,7 @@
     "total_rows": 40000
   },
   "audit_stage5a_v2": {
-    "path": "/tmp/halo-scratch/stage5/stage5a_v2_520k.parquet",
+    "path": "stage5a_v2.parquet",
     "num_rows": 520000,
     "total_slots": 565474,
     "soft_slots": 387547,
@@ -40,7 +40,7 @@
     "gold_argmax_consistency_pct": 100.0
   },
   "audit_stage5b_v2": {
-    "path": "/tmp/halo-scratch/stage5/stage5b_v2_elite_40k.parquet",
+    "path": "stage5b_v2.parquet",
     "num_rows": 40000,
     "total_slots": 40000,
     "soft_slots": 40000,

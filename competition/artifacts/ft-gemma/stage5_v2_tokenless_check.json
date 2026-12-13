@@ -18,7 +18,7 @@
       "TRANSFORMERS_OFFLINE": "1"
     },
     "artifacts": {
-      "checkpoint": "/tmp/halo-scratch/gemma4_stage5v2_pure_sft",
+      "checkpoint": "stage5b_v2_pure_sft",
       "hidden_size": 2816,
       "readout_shape": [
         255,

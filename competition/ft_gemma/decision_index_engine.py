@@ -26,11 +26,9 @@ try:
 except ImportError:
 
     class Unsupported(RuntimeError):
-        """Fallback raised when decision_index is not installed."""
+        pass
 
     class Engine:
-        """Minimal fallback matching decision_index.engines.base.Engine."""
-
         name = "engine"
         provenance: dict[str, Any] = {}
         latency = "In-process request wall time including prompt construction; excludes model loading."
@@ -39,23 +37,20 @@ except ImportError:
             self.options = options
 
         def warmup(self) -> None:
-            """Warm up model state before timed evaluation."""
+            pass
 
         def runtime(self) -> dict[str, Any]:
-            """Return engine runtime metadata."""
             return {}
 
         def synchronize(self) -> None:
-            """Synchronize accelerator work before timing boundaries."""
+            pass
 
         def close(self) -> None:
-            """Release engine resources."""
+            pass
 
 
 def _stringify_state(state: Any) -> str:
-    if isinstance(state, str):
-        return state
-    return json.dumps(state, ensure_ascii=False, separators=(",", ":"))
+    return state if isinstance(state, str) else json.dumps(state, ensure_ascii=False, separators=(",", ":"))
 
 
 def _softmax(logits: Sequence[float], temperature: float) -> np.ndarray:
@@ -72,7 +67,7 @@ def _numeric_level(key: str, idx: int) -> float:
 
 
 class HaloDecisionEngine(Engine):
-    """Single-pass bidirectional Halo DecisionModel engine for official Decision Index 0.4.1 evaluation."""
+    """Single-pass bidirectional Halo DecisionModel engine for official Decision Index evaluation."""
 
     name = "halo-decision"
     provenance = {"framework": "halo", "readout": "linear_readout", "single_pass": True}
@@ -109,10 +104,7 @@ class HaloDecisionEngine(Engine):
         attn = None if str(attn_implementation).lower() == "auto" else str(attn_implementation)
 
         self.model, self.tokenizer, self.spec = load_decision_model(
-            self.model_id,
-            dtype=torch_dtype,
-            device=self.device,
-            attn_implementation=attn,
+            self.model_id, dtype=torch_dtype, device=self.device, attn_implementation=attn
         )
         if self.tokenizer.pad_token_id is None:
             self.tokenizer.pad_token = self.tokenizer.eos_token
@@ -159,7 +151,6 @@ class HaloDecisionEngine(Engine):
         return logits_out
 
     def __call__(self, state: Any, questions: Mapping[str, Mapping[str, Any]]) -> tuple[dict[str, Any], None]:
-        """Evaluate typed questions against ``state`` and return the Decision Index response payload."""
         state_text = _stringify_state(state)
         opt_ids = self.code_token_ids if self.spec.mode == "lm_head" else None
         features: list[dict[str, Any]] = []
@@ -190,9 +181,8 @@ class HaloDecisionEngine(Engine):
             features.append(encoded[0])
             meta.append((str(q_id), q_type, option_keys))
 
-        raw_logits = self._forward_features(features)
         answers: dict[str, dict[str, Any]] = {}
-        for (q_id, q_type, option_keys), logits in zip(meta, raw_logits, strict=True):
+        for (q_id, q_type, option_keys), logits in zip(meta, self._forward_features(features), strict=True):
             probs = _softmax(logits, self._slot_temperature(q_type))
             if q_type == "noul":
                 answers[q_id] = {"type": "noul", "noul": float(probs[1])}
@@ -206,22 +196,18 @@ class HaloDecisionEngine(Engine):
                     "probabilities": {k: float(p) for k, p in zip(option_keys, probs, strict=True)},
                 }
             else:
-                best_idx = int(np.argmax(probs))
                 answers[q_id] = {
                     "type": "choice",
-                    "choice": option_keys[best_idx],
+                    "choice": option_keys[int(np.argmax(probs))],
                     "probabilities": {k: float(p) for k, p in zip(option_keys, probs, strict=True)},
                 }
-
         return {"model": self.model_id, "answers": answers}, None
 
     def warmup(self) -> None:
-        """Run one tiny binary warmup request to initialize CUDA kernels."""
         self("Warmup state.", {"warmup": {"type": "noul", "instructions": "Is this a warmup?"}})
         self.synchronize()
 
     def runtime(self) -> dict[str, Any]:
-        """Return model, device, dtype, and readout geometry metadata."""
         return {
             "model": self.model_id,
             "device": str(self.device),
@@ -234,12 +220,10 @@ class HaloDecisionEngine(Engine):
         }
 
     def synchronize(self) -> None:
-        """Synchronize CUDA stream for accurate wall-time latency measurement."""
         if self.device.type == "cuda":
             torch.cuda.synchronize(self.device)
 
     def close(self) -> None:
-        """Release model weights and clear CUDA cache."""
         self.model = None
         self._backbone = None
         gc.collect()

@@ -76,7 +76,7 @@ result:
   value: 75.64
   repeats: 3
   seed: 42
-  conditions: "2x NVIDIA B300 SXM6, unsloth/gpt-oss-20b-BF16 (base causal) vs pinkmeme/gpt-oss-20b-decision (G1_x_S2_50_50, noncausal_full_attention 12/24, live FP32 train_sinks, native T=1.0), max_length=4096, flash_attention_4, seeds [42, 43, 44], zero decision-model distillation, zero eval overlap verified"
+  conditions: "NVIDIA B300 SXM6 (1-GPU eval at 37.99 GiB peak VRAM; 2x B300 EP2 training), unsloth/gpt-oss-20b-BF16 (base causal) vs pinkmeme/gpt-oss-20b-decision (G1_x_S2_50_50, noncausal_full_attention 12/24, live FP32 train_sinks, native T=1.0), max_length=4096, flash_attention_4, seeds [42, 43, 44], zero decision-model distillation, zero eval overlap verified"
   # Every point you measured, slowdowns included, and every point your category requires. A submission that
   # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
   # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
@@ -200,7 +200,7 @@ artifacts:
   - "competition/artifacts/ft-gpt-oss/tokenless_verification.json"
 agents:
   - {name: "Antigravity", model: "Gemini 4 Neon"}
-notes: "Final model G1_x_S2_50_50 (pinkmeme/gpt-oss-20b-decision @ 36f0cbb309e1327b8472b729e401cff91a280119) is a 50/50 linear weight soup of stage2_soup_raw (2.51M-row Stage-1 Full-FT -> tail SWA -> 3-branch Stage-2 polish soup) and G1_direct_165k (direct 1-epoch Full-FT on the 164,894-row Stage-2 polish mix), using native T=1.0 verified against held-out OR2. Dataset published at pinkmeme/gpt-oss-20b-decision-data @ 57b3c27b0db552892fb0cbf95552c2f1b0e36967 with 0 eval overlap verified post-write. Tokenless offline verification passed (37.99 GiB peak VRAM)."
+notes: "Final model G1_x_S2_50_50 (pinkmeme/gpt-oss-20b-decision @ 36f0cbb309e1327b8472b729e401cff91a280119) is a 50/50 linear weight soup of stage2_soup_raw (2,514,204-row Stage-1 Full-FT -> 4-checkpoint tail SWA -> 3-branch Stage-2 polish soup) and G1_direct_165k (direct 1-epoch Full-FT on the 164,894-row Stage-2 polish mix), using native T=1.0 verified against held-out OR2. Dataset published at pinkmeme/gpt-oss-20b-decision-data @ 57b3c27b0db552892fb0cbf95552c2f1b0e36967 with 0 eval overlap verified post-write. Tokenless offline verification passed (37.99 GiB peak VRAM)."
 limitations: "Single-pass 3.6B-active MoE decision model prioritizes low latency (3.65-7.76 ms p50) and strong calibration (ECE-15 0.0289-0.0365), trading off multi-step reasoning depth on hard knowledge tasks (e.g. MMLU-Pro, GPQA) relative to dense 27B-31B models or frontier CoT APIs. Ordinal score remains the hardest question type (67.86% OpenDecisions, 46.22% JevBench). Decision Index 0.4.1 evaluation covers 15 publicly accessible panel tasks (12 strict + 3 proxy); gated/private Decision Index tasks are not directly measurable locally."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.

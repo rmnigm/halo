@@ -26,7 +26,7 @@ PROVIDER_KEY_ENVS: dict[str, str] = {
     "openrouter": "OPENROUTER_API_KEY",
 }
 
-# Dec 2026 (input, output) USD per 1M tokens.
+# (input, output) USD per 1M tokens.
 MODEL_PRICING_USD_PER_1M: dict[str, tuple[float, float]] = {
     "qwen/qwen3-30b-a3b-instruct-2507": (0.10, 0.30),
     "google/gemma-3-27b-it": (0.10, 0.30),

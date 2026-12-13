@@ -2,7 +2,7 @@
 
 Reproducible end-to-end recipe for [`pinkmeme/gpt-oss-20b-decision`](https://huggingface.co/pinkmeme/gpt-oss-20b-decision) (`G1_x_S2_50_50`, native `T=1.0`) and [`pinkmeme/gpt-oss-20b-decision-data`](https://huggingface.co/datasets/pinkmeme/gpt-oss-20b-decision-data).
 
-## 1. Evaluate the published model (tokenless, ~8 min on 2× B300)
+## 1. Evaluate the published model (tokenless, ~8 min on 1× B300)
 
 ```bash
 python competition/ft_gpt_oss/eval_generalist.py \

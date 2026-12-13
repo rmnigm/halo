@@ -100,7 +100,7 @@ def test_decision_model_forwards_device_mesh_and_unwraps_through_peft():
 def test_resolve_decision_readout_spec_reads_sidecars_and_per_type_temps(tmp_path):
     head = DecisionReadoutHead(32, 5, bias=False)
     head.save_weights(tmp_path)
-    write_decision_config(
+    written_path = write_decision_config(
         str(tmp_path),
         {
             "mode": "linear_readout",
@@ -114,6 +114,7 @@ def test_resolve_decision_readout_spec_reads_sidecars_and_per_type_temps(tmp_pat
             "calibration_temperatures": {"global": 1.25, "choice": 1.1, "noul": 1.4, "score": 1.3},
         },
     )
+    assert written_path == str(tmp_path / DECISION_CONFIG_FILE)
     assert (tmp_path / DECISION_CONFIG_FILE).is_file()
     assert read_decision_config(str(tmp_path))["mode"] == "linear_readout"
 
@@ -288,7 +289,7 @@ def _reference_masked_scatter_logits(
     active_slot_indices: torch.Tensor,
     column_indices: torch.Tensor,
 ) -> torch.Tensor:
-    """Previous boolean ``masked_scatter`` readout path kept as an exact mathematical oracle."""
+    """Boolean ``masked_scatter`` readout reference used as a mathematical oracle."""
     batch_size, max_slots = slot_mask.shape
     max_options = option_mask.size(-1)
     if column_indices.numel() == 0:

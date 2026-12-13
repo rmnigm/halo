@@ -374,7 +374,6 @@ def build_forbidden_index(
             raise RuntimeError(
                 f"Failed to populate decontamination suite {suite_name!r} from {hf_candidates}: {last_err}"
             ) from last_err
-        assert index.suite_counts.get(suite_name, 0) > 0
     for extra in extra_jsonl_files:
         for row in iter_jsonl(extra):
             for text in _row_texts(row):

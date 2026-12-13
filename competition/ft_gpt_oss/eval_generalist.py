@@ -24,26 +24,30 @@ import torch
 from datasets import load_dataset
 from transformers import AutoModelForCausalLM, AutoTokenizer
 
-from halo.checkpoint.format import DECISION_CONFIG_FILE, DECISION_READOUT_FILE
-from halo.data.collators.decision import DecisionDataCollator
-from halo.data.decision_protocol import (
+REPO_ROOT = Path(__file__).resolve().parents[2]
+if str(REPO_ROOT) not in sys.path:
+    sys.path.insert(0, str(REPO_ROOT))
+
+from halo.checkpoint.format import DECISION_CONFIG_FILE, DECISION_READOUT_FILE  # noqa: E402
+from halo.data.collators.decision import DecisionDataCollator  # noqa: E402
+from halo.data.decision_protocol import (  # noqa: E402
     build_default_option_codes,
     encode_decision_rows,
     resolve_option_tokens,
 )
-from halo.kernels.jit_cache import ensure_fa4_kernel_cache_env
-from halo.model_loading.decision import download_decision_sidecars, load_decision_model
-from halo.model_loading.finalization import finalize_loaded_model
-from halo.model_loading.model_preparation import apply_family_patches, resolve_build_config
-from halo.models.attention.gpt_oss_sinks import SinksPolicy, apply_sinks_policy, uses_gpt_oss_sinks
-from halo.models.attention.selection import (
+from halo.kernels.jit_cache import ensure_fa4_kernel_cache_env  # noqa: E402
+from halo.model_loading.decision import download_decision_sidecars, load_decision_model  # noqa: E402
+from halo.model_loading.dtype import configure_float32_matmul_precision  # noqa: E402
+from halo.model_loading.finalization import finalize_loaded_model  # noqa: E402
+from halo.model_loading.model_preparation import apply_family_patches, resolve_build_config  # noqa: E402
+from halo.models.attention.gpt_oss_sinks import SinksPolicy, apply_sinks_policy, uses_gpt_oss_sinks  # noqa: E402
+from halo.models.attention.selection import (  # noqa: E402
     effective_attn_implementation,
     resolve_attn_implementation,
     verify_live_sinks_carried,
 )
-from halo.models.decision.readout import DecisionModel, DecisionReadoutSpec, resolve_readout_backbone
+from halo.models.decision.readout import DecisionModel, DecisionReadoutSpec, resolve_readout_backbone  # noqa: E402
 
-REPO_ROOT = Path(__file__).resolve().parents[2]
 DEFAULT_GPT_OSS_TEMPLATE = REPO_ROOT / "jinja-templates" / "gpt-oss" / "gpt-oss-multiturn.jinja"
 DEFAULT_HF_SUITES: dict[str, tuple[tuple[str, str | None], ...]] = {
     "opendecisions": (("jgeuter/OpenDecisions", None),),
@@ -449,7 +453,7 @@ def load_eval_suite(suite_name: str, *, jsonl_path: Path | None = None, limit: i
 def build_option_perturbed_rows(
     rows: Sequence[dict[str, Any]], *, seed: int
 ) -> tuple[list[dict[str, Any]], dict[tuple[str, str], list[int]]]:
-    """Deterministically permute ``choice`` option order (matching the Phase 2–5b evaluation harness)."""
+    """Deterministically permute ``choice`` option order with a non-identity guarantee."""
     rng = random.Random(seed)
     perturbed: list[dict[str, Any]] = []
     perms: dict[tuple[str, str], list[int]] = {}
@@ -610,6 +614,7 @@ def _resolve_letter_token_ids(tokenizer: Any) -> list[int]:
 
 
 def _load_causal_model(checkpoint: str, *, attn_implementation: str, device: str) -> _LoadedCausal:
+    configure_float32_matmul_precision()
     t_dev = torch.device(device)
     dtype = torch.bfloat16 if t_dev.type == "cuda" else torch.float32
     model_config = resolve_build_config(checkpoint, revision=None, trust_remote_code=False)

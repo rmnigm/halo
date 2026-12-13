@@ -17,7 +17,7 @@ from halo.models.head_transform import HeadTransform
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.runtime.dtensor import materialize_dtensor
 
-# bf16 Tensor Core GEMMs require N to be a multiple of 8 (CLAUDE.md: off-multiple-of-8 runs 4-9x slower).
+# bf16 Tensor Core GEMMs require output width N to be a multiple of 8.
 GEMM_ROW_ALIGN = 8
 
 

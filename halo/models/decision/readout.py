@@ -212,11 +212,12 @@ def read_decision_config(source_dir: str) -> dict[str, Any] | None:
     return payload
 
 
-def write_decision_config(output_dir: str, metadata: dict[str, Any]) -> None:
-    """Atomically write ``decision_config.json`` into ``output_dir``."""
+def write_decision_config(output_dir: str, metadata: dict[str, Any]) -> str:
+    """Atomically write ``decision_config.json`` into ``output_dir`` and return its path."""
     os.makedirs(output_dir, exist_ok=True)
     with staged_file(output_dir, DECISION_CONFIG_FILE, durable=False) as staged:
         staged.write_text(json.dumps(metadata, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+    return os.path.join(output_dir, DECISION_CONFIG_FILE)
 
 
 def _inspect_readout_file(readout_path: str) -> tuple[int, int, bool]:

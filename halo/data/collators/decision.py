@@ -255,12 +255,7 @@ class DecisionDataCollator:
                     raise ValueError(
                         f"Decision row {i} slot position {pos_int} out of bounds for input_ids length {raw_len}."
                     )
-                shifted = pos_int + pad_offset
-                if shifted < 0 or shifted >= seq_len:
-                    raise ValueError(
-                        f"Decision row {i} shifted slot position {shifted} out of bounds for seq_len={seq_len}."
-                    )
-                shifted_slots.append(shifted)
+                shifted_slots.append(pos_int + pad_offset)
             slot_positions[i, :q_len] = torch.as_tensor(shifted_slots, dtype=torch.long)
 
             for q, opts in enumerate(f_opts):

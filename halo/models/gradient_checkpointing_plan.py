@@ -20,8 +20,7 @@ CHECKPOINTING_OFF = 0
 # step, so an EP group plans with more headroom than its measured step showed.
 DENSE_BUDGET_FRACTION = 0.85
 EP_BUDGET_FRACTION = 0.75
-# Additive slack pricing constants for selective GC under expandable_segments: shifts default 0.90 to a 0.94
-# reserved ceiling with a >= 2% slack floor rather than double-penalizing via peak / reserved_peak.
+# Price measured allocator slack against a raised reserved ceiling, with a 2% floor.
 FIXED_SLACK_HEADROOM_BONUS = 0.04
 FIXED_SLACK_MIN_FRACTION = 0.02
 PLAN_OFF_REMEDY = (
@@ -138,47 +137,32 @@ def scale_step_memory_for_max_tokens(
     num_layers: int = 0,
     baseline_bytes: int | None = None,
 ) -> StepMemory:
-    """Scale activation-dependent terms of ``step`` from ``measured_tokens`` up to ``max_tokens`` on unpacked rows.
-    Static weights and optimizer states stay unscaled; preserves the measured reserved-to-allocated ratio."""
+    """Extrapolate activation bytes only, preserving the measured reserved-to-allocated ratio."""
     if measured_tokens <= 0 or max_tokens <= measured_tokens:
         return step
     scale = max_tokens / measured_tokens
-    scaled_recompute = math.ceil(step.layer_recompute_bytes * scale)
-    scaled_input = math.ceil(step.layer_input_bytes * scale)
-    delta_recompute = scaled_recompute - step.layer_recompute_bytes
-    delta_input = scaled_input - step.layer_input_bytes
-    layers = num_layers if num_layers > 0 else 1
-    checkpoint_inputs_delta = layers * delta_input
-    if baseline_bytes is not None:
-        head_activations = max(0, step.head_phase_peak - baseline_bytes - layers * step.layer_input_bytes)
-        head_surge_delta = math.ceil(head_activations * (scale - 1.0))
-    else:
-        head_surge_delta = math.ceil(max(0, step.head_phase_peak - step.backward_peak) * (scale - 1.0))
-    scaled_backward = step.backward_peak + checkpoint_inputs_delta + delta_recompute
-    scaled_head = step.head_phase_peak + checkpoint_inputs_delta + head_surge_delta
-    scaled_peak = max(step.peak, scaled_backward, scaled_head)
-    scaled_reserved = math.ceil(scaled_peak * max(step.reserved_peak, step.peak) / max(step.peak, 1))
-    return StepMemory(
-        peak=scaled_peak,
-        head_phase_peak=scaled_head,
-        backward_peak=scaled_backward,
-        layer_recompute_bytes=scaled_recompute,
-        layer_input_bytes=scaled_input,
-        reserved_peak=scaled_reserved,
-        non_torch_bytes=step.non_torch_bytes,
-    )
+    recompute = math.ceil(step.layer_recompute_bytes * scale)
+    inputs = math.ceil(step.layer_input_bytes * scale)
+    layers = max(1, num_layers)
+    delta = layers * (inputs - step.layer_input_bytes)
+    base = step.backward_peak if baseline_bytes is None else baseline_bytes + layers * step.layer_input_bytes
+    head = step.head_phase_peak + delta + math.ceil(max(0, step.head_phase_peak - base) * (scale - 1.0))
+    backward = step.backward_peak + delta + recompute - step.layer_recompute_bytes
+    peak = max(step.peak, backward, head)
+    reserved = math.ceil(peak * max(step.reserved_peak, step.peak) / max(step.peak, 1))
+    return StepMemory(peak, head, backward, recompute, inputs, reserved, step.non_torch_bytes)
 
 
-def predict_peak_for_count(step: StepMemory, num_layers: int, checkpointed_count: int) -> int:
-    """Peak allocated bytes when ``checkpointed_count`` of ``num_layers`` layers remain checkpointed. A layer that
-    stops being checkpointed holds ``layer_recompute_bytes - layer_input_bytes`` more through forward and backward,
-    and with no layer checkpointed the backward loses its recompute; the optimizer phase floors every policy."""
+def predict_peak_for_count(
+    step: StepMemory, num_layers: int, checkpointed_count: int, *, last_layer_checkpointed: bool = True
+) -> int:
+    """An uncheckpointed final layer releases its saved tensors before the first backward recompute."""
     if not 0 <= checkpointed_count <= num_layers:
         raise ValueError(f"checkpointed_count={checkpointed_count} must be in [0, {num_layers}].")
-    extra = (num_layers - checkpointed_count) * max(0, step.layer_recompute_bytes - step.layer_input_bytes)
-    head_phase = step.head_phase_peak + extra
-    backward = step.backward_peak + extra - (step.layer_recompute_bytes if checkpointed_count == 0 else 0)
-    return max(head_phase, backward, step.peak)
+    per_layer = max(0, step.layer_recompute_bytes - step.layer_input_bytes)
+    extra = (num_layers - checkpointed_count) * per_layer
+    released = step.layer_recompute_bytes if not checkpointed_count else (0 if last_layer_checkpointed else per_layer)
+    return max(step.head_phase_peak + extra, step.backward_peak + extra - released, step.peak)
 
 
 def predict_peak(step: StepMemory, num_layers: int, every_n_layers: int) -> int:
@@ -226,20 +210,14 @@ def plan_budget_bytes(step: StepMemory, total_device_bytes: int, ep_group_size: 
 def select_checkpointed_layer_indices(
     num_layers: int, checkpointed_count: int, layer_types: Sequence[str] | None = None
 ) -> set[int]:
-    """Choose ``checkpointed_count`` layer indices, checkpointing ``sliding_attention`` (and other non-full layers)
-    earliest-first before touching any ``full_attention`` layer."""
+    """Keep full-attention layers in memory longest. Break ties in decoder order."""
     if not 0 <= checkpointed_count <= num_layers:
         raise ValueError(f"checkpointed_count={checkpointed_count} must be in [0, {num_layers}].")
-    if checkpointed_count == 0:
-        return set()
-    if checkpointed_count == num_layers:
-        return set(range(num_layers))
-    if layer_types is not None and len(layer_types) == num_layers:
-        sliding = [i for i, kind in enumerate(layer_types) if kind == "sliding_attention"]
-        other = [i for i, kind in enumerate(layer_types) if kind not in ("sliding_attention", "full_attention")]
-        full = [i for i, kind in enumerate(layer_types) if kind == "full_attention"]
-        return set([*sliding, *other, *full][:checkpointed_count])
-    return set(range(checkpointed_count))
+    if layer_types is None or len(layer_types) != num_layers:
+        return set(range(checkpointed_count))
+    priority = {"sliding_attention": -1, "full_attention": 1}
+    order = sorted(range(num_layers), key=lambda i: priority.get(layer_types[i], 0))
+    return set(order[:checkpointed_count])
 
 
 def resolve_policy(step: StepMemory, num_layers: int, budget_bytes: int, floor_index: int = 0) -> tuple[int, int]:
@@ -283,30 +261,23 @@ def plan_layers(model: torch.nn.Module) -> list[GradientCheckpointingLayer]:
     return layers if all(isinstance(layer, GradientCheckpointingLayer) for layer in layers) else []
 
 
-def apply_checkpointed_layer_indices(model: torch.nn.Module, checkpointed: set[int]) -> int:
-    """Set per-layer ``gradient_checkpointing`` flags from ``checkpointed`` without replacing installed scoped
-    checkpoint functions. Returns the count checkpointed."""
+def _apply_layer_policy(model: torch.nn.Module, checkpoint) -> int:
+    """Only change flags so the installed scoped checkpoint functions survive."""
     layers = plan_layers(model)
     if not layers:
         raise RuntimeError(
             f"{type(model).__name__} has no text decoder GradientCheckpointingLayer to set a policy on."
         )
+    count = 0
     for index, layer in enumerate(layers):
-        layer.gradient_checkpointing = index in checkpointed
-    return sum(layer.gradient_checkpointing for layer in layers)
+        layer.gradient_checkpointing = checkpoint(index)
+        count += layer.gradient_checkpointing
+    return count
+
+
+def apply_checkpointed_layer_indices(model: torch.nn.Module, checkpointed: set[int]) -> int:
+    return _apply_layer_policy(model, checkpointed.__contains__)
 
 
 def apply_checkpointing_policy(model: torch.nn.Module, every_n_layers: int) -> int:
-    """Only the flags move, as ``gradient_checkpointing_disable``/``enable`` would replace the installed scoped
-    checkpoint function. Returns the count checkpointed."""
-    layers = plan_layers(model)
-    if not layers:
-        raise RuntimeError(
-            f"{type(model).__name__} has no text decoder GradientCheckpointingLayer to set a policy on."
-        )
-    checkpointed = (
-        set()
-        if every_n_layers == CHECKPOINTING_OFF
-        else {index for index in range(len(layers)) if index % every_n_layers == 0}
-    )
-    return apply_checkpointed_layer_indices(model, checkpointed)
+    return _apply_layer_policy(model, lambda i: every_n_layers != CHECKPOINTING_OFF and i % every_n_layers == 0)

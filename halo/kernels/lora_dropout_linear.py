@@ -1,12 +1,12 @@
-"""Stateless 8-wide 16-bit Philox-4x32-7 fused Triton kernels for grouped LoRA ``dropout + lora_A`` forward, ``dW_A``
-backward (with optional in-register ``X_TRANSFORM`` activation reconstruction), and in-place
-``dx_base += dropout_bwd(d_ha @ W_A)`` backward. Reads ``x`` and updates ``dx_base`` once across 1..3 LoRA branches
-with no saved dropout mask and no atomics."""
+"""Grouped LoRA A projections with stateless Philox-4x32-7 dropout and optional activation reconstruction."""
 
 from __future__ import annotations
 
 import functools
+from collections import defaultdict
 from collections.abc import Sequence
+from itertools import combinations, product
+from math import prod
 
 import torch
 import torch.nn as nn
@@ -47,7 +47,7 @@ def try_view_2d_row_major(tensor: torch.Tensor) -> torch.Tensor | None:
         return tensor
     if tensor.ndim >= 1 and tensor.stride(-1) == 1:
         try:
-            return tensor.view(-1, tensor.shape[-1])
+            return tensor.view(-1 if tensor.shape[-1] else prod(tensor.shape[:-1]), tensor.shape[-1])
         except RuntimeError:
             return None
     return None
@@ -56,7 +56,7 @@ def try_view_2d_row_major(tensor: torch.Tensor) -> torch.Tensor | None:
 def as_2d_row_major(tensor: torch.Tensor) -> torch.Tensor:
     """Return a row-major 2D view of ``tensor``, copying only when reshaping is not zero-copy."""
     view = try_view_2d_row_major(tensor)
-    return view if view is not None else tensor.contiguous().reshape(-1, tensor.shape[-1])
+    return view if view is not None else tensor.contiguous().view(prod(tensor.shape[:-1]), tensor.shape[-1])
 
 
 def _normalize_seed(seed: int) -> int:
@@ -75,31 +75,22 @@ def _use_i64_philox_offset(m: int, k: int, block_m: int, block_k: int, row_offse
     return max_row * ((k + 7) // 8) + triton.cdiv(k, block_k) * (block_k // 8) >= (1 << 31)
 
 
-def _validate_triton_tensor(
-    tensor: torch.Tensor, label: str, *, dtypes: tuple[torch.dtype, ...] = SUPPORTED_DTYPES
-) -> None:
-    if not tensor.is_cuda and not _is_triton_interpret():
-        raise ValueError(f"{label}: expected CUDA tensor (or TRITON_INTERPRET=1), got {tensor.device}")
-    if not is_plain_tensor(tensor):
-        raise ValueError(f"{label}: expected a plain torch.Tensor, got {type(tensor).__name__}")
-    if tensor.dtype not in dtypes:
-        raise ValueError(f"{label}: unsupported dtype {tensor.dtype}; expected one of {dtypes}")
+def _matrix(t: torch.Tensor, name: str, *, writable: bool = False) -> torch.Tensor:
+    if not t.is_cuda and not _is_triton_interpret():
+        raise ValueError(f"{name}: expected CUDA tensor (or TRITON_INTERPRET=1), got {t.device}")
+    if not is_plain_tensor(t) or t.ndim != 2 or t.layout != torch.strided or t.dtype not in SUPPORTED_DTYPES:
+        raise ValueError(f"{name}: expected a plain 2D strided tensor in {SUPPORTED_DTYPES}")
+    if writable and (t.stride(1) != 1 or (t.shape[0] > 1 and t.stride(0) < t.shape[1])):
+        raise ValueError(f"{name}: expected non-overlapping rows with unit inner stride")
+    return t if t.stride(1) == 1 else t.contiguous()
 
 
-def _ensure_row_major_2d(tensor: torch.Tensor, name: str) -> torch.Tensor:
-    if tensor.ndim != 2:
-        raise ValueError(f"{name}: expected 2D tensor, got shape {tuple(tensor.shape)}")
-    return tensor if tensor.stride(1) == 1 else tensor.contiguous()
-
-
-def _resolve_branch_scales(
-    num_branches: int, p: float, scalings: Sequence[float] | None, label: str
-) -> tuple[float, ...]:
-    inv_keep = 1.0 / (1.0 - p) if p > 0.0 else 1.0
+def _branch_scales(n, p, scalings):
+    inv_keep = 1.0 / (1.0 - p)
     if scalings is None:
-        return (inv_keep,) * num_branches
-    if len(scalings) != num_branches:
-        raise ValueError(f"{label}: got {len(scalings)} scalings for {num_branches} branches")
+        return (inv_keep,) * n
+    if len(scalings) != n:
+        raise ValueError(f"got {len(scalings)} scalings for {n} branches")
     return tuple(inv_keep * float(s) for s in scalings)
 
 
@@ -122,11 +113,9 @@ def _resolve_tile_config(
                 return 32, 128, block_r, 8, 2
             return (32, 128, block_r, 8, 1) if large_m else (64, 64, block_r, 4, 1)
         if is_dwa:
-            stages = (
-                1
-                if x_transform == X_SRC_PACKED_SILU_MUL_FP8
-                else (3 if num_branches == 1 and x_transform != X_SRC_SIGMOID_MUL else 2)
-            )
+            stages = 3 if num_branches == 1 and x_transform != X_SRC_SIGMOID_MUL else 2
+            if x_transform == X_SRC_PACKED_SILU_MUL_FP8:
+                stages = 1
             return 64, 32 if num_branches == 3 else 64, block_r, 4, stages
         return (32, 128, block_r, 4, 2) if num_branches == 1 else (64, 32, block_r, 4, 3)
     is_fwd = not is_dx and not is_dwa
@@ -166,19 +155,10 @@ def _resolve_dwa_split_m(m: int, k: int, block_m: int, block_k: int) -> tuple[in
 
 @triton.jit
 def _philox_drop_8x(
-    val,
-    zero,
-    seed: tl.int64,
-    offs_m,
-    k_tile,
-    oct_stride: tl.int32,
-    row_offset: tl.int64,
-    thresh_u16: tl.int32,
-    DROP: tl.constexpr,
-    USE_I64: tl.constexpr,
-    BM: tl.constexpr,
-    BK: tl.constexpr,
-):
+    val, zero, seed: tl.int64, offs_m, k_tile,
+    oct_stride: tl.int32, row_offset: tl.int64, thresh_u16: tl.int32,
+    DROP: tl.constexpr, USE_I64: tl.constexpr, BM: tl.constexpr, BK: tl.constexpr,
+):  # fmt: skip
     if not DROP:
         return val
     offs_o = k_tile * (BK // 8) + tl.arange(0, BK // 8)
@@ -200,232 +180,126 @@ def _philox_drop_8x(
     return tl.where(tl.reshape(tl.join(b0, b1), (BM, BK)), val, zero)
 
 
-@triton.jit
-def _reduce_one_split_branch(in_ptr, out_ptr, n: tl.int64, num_splits: tl.int32, base: tl.int64, BLOCK: tl.constexpr):
-    offs = base + tl.arange(0, BLOCK)
-    mask = offs < n
-    acc = tl.zeros((BLOCK,), dtype=tl.float32)
-    for s in range(0, num_splits):
-        acc += tl.load(in_ptr + s * n + offs, mask=mask, other=0.0)
-    tl.store(out_ptr + offs, acc.to(out_ptr.dtype.element_ty), mask=mask)
-
-
 @triton.jit(do_not_specialize=["num_splits"])
 def _grouped_split_reduce_cast_kernel(
-    in0_ptr,
-    in1_ptr,
-    in2_ptr,
-    out0_ptr,
-    out1_ptr,
-    out2_ptr,
-    n0: tl.int64,
-    n1: tl.int64,
-    n2: tl.int64,
-    num_splits: tl.int32,
-    NUM_BRANCHES: tl.constexpr,
-    BLOCK: tl.constexpr,
-):
-    base, pid_b = tl.program_id(0).to(tl.int64) * BLOCK, tl.program_id(1)
-    if pid_b == 0:
-        if base < n0:
-            _reduce_one_split_branch(in0_ptr, out0_ptr, n0, num_splits, base, BLOCK)
-    elif NUM_BRANCHES >= 2 and pid_b == 1:
-        if base < n1:
-            _reduce_one_split_branch(in1_ptr, out1_ptr, n1, num_splits, base, BLOCK)
-    elif NUM_BRANCHES >= 3:  # noqa: SIM102
-        if base < n2:
-            _reduce_one_split_branch(in2_ptr, out2_ptr, n2, num_splits, base, BLOCK)
+    in0_ptr, in1_ptr, in2_ptr, out0_ptr, out1_ptr, out2_ptr,
+    n0: tl.int64, n1: tl.int64, n2: tl.int64, num_splits: tl.int32,
+    NUM_BRANCHES: tl.constexpr, BLOCK: tl.constexpr,
+):  # fmt: skip
+    base = tl.program_id(0).to(tl.int64) * BLOCK
+    offs = base + tl.arange(0, BLOCK)
+    for i in tl.static_range(NUM_BRANCHES):
+        n = (n0, n1, n2)[i]
+        if (tl.program_id(1) == i) & (base < n):
+            acc = tl.zeros((BLOCK,), dtype=tl.float32)
+            for s in range(0, num_splits):
+                acc += tl.load((in0_ptr, in1_ptr, in2_ptr)[i] + s * n + offs, mask=offs < n, other=0.0)
+            out = (out0_ptr, out1_ptr, out2_ptr)[i]
+            tl.store(out + offs, acc.to(out.dtype.element_ty), mask=offs < n)
+
+
+@triton.jit
+def _tile_span(total, per_split, SPLIT: tl.constexpr):
+    if SPLIT:
+        start = tl.program_id(1) * per_split
+        return start, tl.maximum(0, tl.minimum(per_split, total - start))
+    return 0, total
+
+
+@triton.jit
+def _load_rank_tile(ptr, stride, rows, cols, mask, offsets, rank, EVEN: tl.constexpr, RANK_ROWS: tl.constexpr):
+    if not EVEN:
+        valid = offsets < rank
+        mask = mask & (valid[:, None] if RANK_ROWS else valid[None, :])
+    return tl.load(ptr + rows * stride + cols, mask=mask, other=0.0)
 
 
 _COMMON_NO_SPEC = ("M", "oct_stride", "r0", "r1", "r2", "seed0", "seed1", "seed2", "row_offset", "thresh_u16")
-_FWD_NO_SPEC = [*_COMMON_NO_SPEC, "inv_keep", "k_tiles_per_split"]
-_DX_NO_SPEC = [*_COMMON_NO_SPEC, "scale0", "scale1", "scale2"]
-_DWA_NO_SPEC = [*_DX_NO_SPEC, "m_tiles_per_split"]
+_DX_NO_SPEC = (*_COMMON_NO_SPEC, "scale0", "scale1", "scale2")
 
 
-@triton.jit(do_not_specialize=_FWD_NO_SPEC)
+@triton.jit(do_not_specialize=[*_COMMON_NO_SPEC, "inv_keep", "k_tiles_per_split"])
 def _lora_dropout_fwd_kernel(
-    x_ptr,
-    w0_ptr,
-    w1_ptr,
-    w2_ptr,
-    h0_ptr,
-    h1_ptr,
-    h2_ptr,
-    M: tl.int32,
-    K: tl.int32,
-    oct_stride: tl.int32,
-    r0: tl.int32,
-    r1: tl.int32,
-    r2: tl.int32,
-    stride_xm,
-    stride_w0r,
-    stride_w1r,
-    stride_w2r,
-    stride_h0m,
-    stride_h1m,
-    stride_h2m,
-    seed0: tl.int64,
-    seed1: tl.int64,
-    seed2: tl.int64,
-    row_offset: tl.int64,
-    thresh_u16: tl.int32,
-    inv_keep: tl.float32,
-    k_tiles_per_split: tl.int32,
-    NUM_BRANCHES: tl.constexpr,
-    HAS_DROPOUT: tl.constexpr,
-    HAS_SPLIT_K: tl.constexpr,
-    EVEN_R: tl.constexpr,
-    USE_I64_OFFSET: tl.constexpr,
-    BM: tl.constexpr,
-    BK: tl.constexpr,
-    BLOCK_R: tl.constexpr,
-):
+    x_ptr, w0_ptr, w1_ptr, w2_ptr, h0_ptr, h1_ptr, h2_ptr,
+    M: tl.int32, K: tl.int32, oct_stride: tl.int32, r0: tl.int32, r1: tl.int32, r2: tl.int32,
+    stride_xm, stride_w0r, stride_w1r, stride_w2r, stride_h0m, stride_h1m, stride_h2m,
+    seed0: tl.int64, seed1: tl.int64, seed2: tl.int64, row_offset: tl.int64, thresh_u16: tl.int32,
+    inv_keep: tl.float32, k_tiles_per_split: tl.int32,
+    NUM_BRANCHES: tl.constexpr, HAS_DROPOUT: tl.constexpr, HAS_SPLIT_K: tl.constexpr,
+    EVEN_R: tl.constexpr, USE_I64_OFFSET: tl.constexpr,
+    BM: tl.constexpr, BK: tl.constexpr, BLOCK_R: tl.constexpr,
+):  # fmt: skip
     offs_m = tl.program_id(0) * BM + tl.arange(0, BM)
     mm = (offs_m < M)[:, None]
     m64 = offs_m.to(tl.int64)[:, None]
     offs_r = tl.arange(0, BLOCK_R)
     r_1, r64 = offs_r[None, :], offs_r.to(tl.int64)[:, None]
-    if not EVEN_R:
-        mr0 = offs_r < r0
-        if NUM_BRANCHES >= 2:
-            mr1 = offs_r < r1
-        if NUM_BRANCHES >= 3:
-            mr2 = offs_r < r2
-
-    total_k_tiles = tl.cdiv(K, BK)
-    if HAS_SPLIT_K:
-        pid_k = tl.program_id(1)
-        k_tile_start = pid_k * k_tiles_per_split
-        n_k_tiles = tl.maximum(0, tl.minimum(k_tiles_per_split, total_k_tiles - k_tile_start))
-    else:
-        k_tile_start, n_k_tiles = 0, total_k_tiles
-
-    acc0 = tl.zeros((BM, BLOCK_R), dtype=tl.float32)
-    if NUM_BRANCHES >= 2:
-        acc1 = tl.zeros((BM, BLOCK_R), dtype=tl.float32)
-    if NUM_BRANCHES >= 3:
-        acc2 = tl.zeros((BM, BLOCK_R), dtype=tl.float32)
+    start, count = _tile_span(tl.cdiv(K, BK), k_tiles_per_split, HAS_SPLIT_K)
+    zero = tl.zeros((BM, BLOCK_R), dtype=tl.float32)
+    acc0, acc1, acc2 = zero, zero, zero
     z = tl.full((), 0.0, dtype=x_ptr.dtype.element_ty)
     os, ro, th = oct_stride, row_offset, thresh_u16
 
-    for kt in range(0, n_k_tiles):
-        ki = k_tile_start + kt
+    for kt in range(0, count):
+        ki = start + kt
         ok = ki * BK + tl.arange(0, BK)
         k1, mk = ok[None, :], (ok < K)[None, :]
         xt = tl.load(x_ptr + m64 * stride_xm + k1, mask=mm & mk, other=0.0)
 
-        w0 = tl.load(w0_ptr + r64 * stride_w0r + k1, mask=mk if EVEN_R else (mr0[:, None] & mk), other=0.0)
-        x0 = _philox_drop_8x(xt, z, seed0, offs_m, ki, os, ro, th, HAS_DROPOUT, USE_I64_OFFSET, BM, BK)
-        acc0 = tl.dot(x0, tl.trans(w0), acc0, input_precision="ieee")
-        if NUM_BRANCHES >= 2:
-            w1 = tl.load(w1_ptr + r64 * stride_w1r + k1, mask=mk if EVEN_R else (mr1[:, None] & mk), other=0.0)
-            x1 = _philox_drop_8x(xt, z, seed1, offs_m, ki, os, ro, th, HAS_DROPOUT, USE_I64_OFFSET, BM, BK)
-            acc1 = tl.dot(x1, tl.trans(w1), acc1, input_precision="ieee")
-        if NUM_BRANCHES >= 3:
-            w2 = tl.load(w2_ptr + r64 * stride_w2r + k1, mask=mk if EVEN_R else (mr2[:, None] & mk), other=0.0)
-            x2 = _philox_drop_8x(xt, z, seed2, offs_m, ki, os, ro, th, HAS_DROPOUT, USE_I64_OFFSET, BM, BK)
-            acc2 = tl.dot(x2, tl.trans(w2), acc2, input_precision="ieee")
+        for i in tl.static_range(NUM_BRANCHES):
+            ptr = (w0_ptr, w1_ptr, w2_ptr)[i]
+            stride = (stride_w0r, stride_w1r, stride_w2r)[i]
+            rank, seed = (r0, r1, r2)[i], (seed0, seed1, seed2)[i]
+            w = _load_rank_tile(ptr, stride, r64, k1, mk, offs_r, rank, EVEN_R, True)
+            x = _philox_drop_8x(xt, z, seed, offs_m, ki, os, ro, th, HAS_DROPOUT, USE_I64_OFFSET, BM, BK)
+            dot = tl.dot(x, tl.trans(w), (acc0, acc1, acc2)[i], input_precision="ieee")
+            if i == 0:
+                acc0 = dot
+            elif i == 1:
+                acc1 = dot
+            else:
+                acc2 = dot
 
-    if HAS_DROPOUT:
-        acc0 = acc0 * inv_keep
-        if NUM_BRANCHES >= 2:
-            acc1 = acc1 * inv_keep
-        if NUM_BRANCHES >= 3:
-            acc2 = acc2 * inv_keep
-
-    out_dt = h0_ptr.dtype.element_ty
-    m_i64 = M.to(tl.int64)
-    if HAS_SPLIT_K:
-        pk64 = pid_k.to(tl.int64)
-    h0_b = h0_ptr + pk64 * (m_i64 * stride_h0m) if HAS_SPLIT_K else h0_ptr
-    tl.store(h0_b + m64 * stride_h0m + r_1, acc0.to(out_dt), mask=mm if EVEN_R else (mm & mr0[None, :]))
-    if NUM_BRANCHES >= 2:
-        h1_b = h1_ptr + pk64 * (m_i64 * stride_h1m) if HAS_SPLIT_K else h1_ptr
-        tl.store(h1_b + m64 * stride_h1m + r_1, acc1.to(out_dt), mask=mm if EVEN_R else (mm & mr1[None, :]))
-    if NUM_BRANCHES >= 3:
-        h2_b = h2_ptr + pk64 * (m_i64 * stride_h2m) if HAS_SPLIT_K else h2_ptr
-        tl.store(h2_b + m64 * stride_h2m + r_1, acc2.to(out_dt), mask=mm if EVEN_R else (mm & mr2[None, :]))
+    for i in tl.static_range(NUM_BRANCHES):
+        out, stride = (h0_ptr, h1_ptr, h2_ptr)[i], (stride_h0m, stride_h1m, stride_h2m)[i]
+        if HAS_SPLIT_K:
+            out += tl.program_id(1).to(tl.int64) * (M.to(tl.int64) * stride)
+        acc = (acc0, acc1, acc2)[i]
+        if HAS_DROPOUT:
+            acc = acc * inv_keep
+        mask = mm if EVEN_R else (mm & (offs_r < (r0, r1, r2)[i])[None, :])
+        tl.store(out + m64 * stride + r_1, acc.to(out.dtype.element_ty), mask=mask)
 
 
-@triton.jit(do_not_specialize=_DWA_NO_SPEC)
+@triton.jit(do_not_specialize=[*_DX_NO_SPEC, "m_tiles_per_split"])
 def _lora_dropout_dwa_kernel(
-    x_ptr,
-    src1_ptr,
-    src2_ptr,
-    dha0_ptr,
-    dha1_ptr,
-    dha2_ptr,
-    dwa0_ptr,
-    dwa1_ptr,
-    dwa2_ptr,
-    M: tl.int32,
-    K: tl.int32,
-    oct_stride: tl.int32,
-    r0: tl.int32,
-    r1: tl.int32,
-    r2: tl.int32,
-    stride_xm,
-    stride_src1m,
-    stride_dha0m,
-    stride_dha1m,
-    stride_dha2m,
-    stride_dwa0r,
-    stride_dwa1r,
-    stride_dwa2r,
-    seed0: tl.int64,
-    seed1: tl.int64,
-    seed2: tl.int64,
-    row_offset: tl.int64,
-    thresh_u16: tl.int32,
-    scale0: tl.float32,
-    scale1: tl.float32,
-    scale2: tl.float32,
-    m_tiles_per_split: tl.int32,
-    NUM_BRANCHES: tl.constexpr,
-    HAS_DROPOUT: tl.constexpr,
-    HAS_SPLIT_M: tl.constexpr,
-    EVEN_R: tl.constexpr,
-    USE_I64_OFFSET: tl.constexpr,
-    X_TRANSFORM: tl.constexpr,
-    BM: tl.constexpr,
-    BK: tl.constexpr,
-    BLOCK_R: tl.constexpr,
-):
+    x_ptr, src1_ptr, src2_ptr, dha0_ptr, dha1_ptr, dha2_ptr, dwa0_ptr, dwa1_ptr, dwa2_ptr,
+    M: tl.int32, K: tl.int32, oct_stride: tl.int32, r0: tl.int32, r1: tl.int32, r2: tl.int32,
+    stride_xm, stride_src1m,
+    stride_dha0m, stride_dha1m, stride_dha2m, stride_dwa0r, stride_dwa1r, stride_dwa2r,
+    seed0: tl.int64, seed1: tl.int64, seed2: tl.int64, row_offset: tl.int64, thresh_u16: tl.int32,
+    scale0: tl.float32, scale1: tl.float32, scale2: tl.float32, m_tiles_per_split: tl.int32,
+    NUM_BRANCHES: tl.constexpr, HAS_DROPOUT: tl.constexpr, HAS_SPLIT_M: tl.constexpr,
+    EVEN_R: tl.constexpr, USE_I64_OFFSET: tl.constexpr, X_TRANSFORM: tl.constexpr,
+    BM: tl.constexpr, BK: tl.constexpr, BLOCK_R: tl.constexpr,
+):  # fmt: skip
     pid_k = tl.program_id(0)
     ok = pid_k * BK + tl.arange(0, BK)
     mask_k = ok < K
     k1, mk = ok[None, :], mask_k[None, :]
     offs_r = tl.arange(0, BLOCK_R)
     r_1, r64 = offs_r[None, :], offs_r.to(tl.int64)[:, None]
-    if not EVEN_R:
-        mr0 = offs_r < r0
-        if NUM_BRANCHES >= 2:
-            mr1 = offs_r < r1
-        if NUM_BRANCHES >= 3:
-            mr2 = offs_r < r2
-
-    total_m_tiles = tl.cdiv(M, BM)
-    if HAS_SPLIT_M:
-        pid_s = tl.program_id(1)
-        m_tile_start = pid_s * m_tiles_per_split
-        n_m_tiles = tl.maximum(0, tl.minimum(m_tiles_per_split, total_m_tiles - m_tile_start))
-    else:
-        m_tile_start, n_m_tiles = 0, total_m_tiles
-
-    acc0 = tl.zeros((BLOCK_R, BK), dtype=tl.float32)
-    if NUM_BRANCHES >= 2:
-        acc1 = tl.zeros((BLOCK_R, BK), dtype=tl.float32)
-    if NUM_BRANCHES >= 3:
-        acc2 = tl.zeros((BLOCK_R, BK), dtype=tl.float32)
+    start, count = _tile_span(tl.cdiv(M, BM), m_tiles_per_split, HAS_SPLIT_M)
+    zero = tl.zeros((BLOCK_R, BK), dtype=tl.float32)
+    acc0, acc1, acc2 = zero, zero, zero
     compute_dt = dha0_ptr.dtype.element_ty
     z = tl.full((), 0.0, dtype=compute_dt)
     os, ro, th = oct_stride, row_offset, thresh_u16
     if X_TRANSFORM == 1:
         one_plus_w = 1.0 + tl.load(src1_ptr + ok, mask=mask_k, other=0.0).to(tl.float32)
 
-    for mt in range(0, n_m_tiles):
-        om = (m_tile_start + mt) * BM + tl.arange(0, BM)
+    for mt in range(0, count):
+        om = (start + mt) * BM + tl.arange(0, BM)
         mask_m = om < M
         mm, om64 = mask_m[:, None], om.to(tl.int64)
         m64, mask_mk = om64[:, None], mm & mk
@@ -450,76 +324,41 @@ def _lora_dropout_dwa_kernel(
             gt = tl.load(src1_ptr + m64 * stride_src1m + k1, mask=mask_mk, other=0.0).to(tl.float32)
             xt = (at * tl.sigmoid(gt)).to(compute_dt)
 
-        d0 = tl.load(dha0_ptr + m64 * stride_dha0m + r_1, mask=mm if EVEN_R else (mm & mr0[None, :]), other=0.0)
-        x0 = _philox_drop_8x(xt, z, seed0, om, pid_k, os, ro, th, HAS_DROPOUT, USE_I64_OFFSET, BM, BK)
-        acc0 = tl.dot(tl.trans(d0), x0, acc0, input_precision="ieee")
-        if NUM_BRANCHES >= 2:
-            d1 = tl.load(dha1_ptr + m64 * stride_dha1m + r_1, mask=mm if EVEN_R else (mm & mr1[None, :]), other=0.0)
-            x1 = _philox_drop_8x(xt, z, seed1, om, pid_k, os, ro, th, HAS_DROPOUT, USE_I64_OFFSET, BM, BK)
-            acc1 = tl.dot(tl.trans(d1), x1, acc1, input_precision="ieee")
-        if NUM_BRANCHES >= 3:
-            d2 = tl.load(dha2_ptr + m64 * stride_dha2m + r_1, mask=mm if EVEN_R else (mm & mr2[None, :]), other=0.0)
-            x2 = _philox_drop_8x(xt, z, seed2, om, pid_k, os, ro, th, HAS_DROPOUT, USE_I64_OFFSET, BM, BK)
-            acc2 = tl.dot(tl.trans(d2), x2, acc2, input_precision="ieee")
+        for i in tl.static_range(NUM_BRANCHES):
+            ptr = (dha0_ptr, dha1_ptr, dha2_ptr)[i]
+            stride = (stride_dha0m, stride_dha1m, stride_dha2m)[i]
+            rank, seed = (r0, r1, r2)[i], (seed0, seed1, seed2)[i]
+            d = _load_rank_tile(ptr, stride, m64, r_1, mm, offs_r, rank, EVEN_R, False)
+            x = _philox_drop_8x(xt, z, seed, om, pid_k, os, ro, th, HAS_DROPOUT, USE_I64_OFFSET, BM, BK)
+            dot = tl.dot(tl.trans(d), x, (acc0, acc1, acc2)[i], input_precision="ieee")
+            if i == 0:
+                acc0 = dot
+            elif i == 1:
+                acc1 = dot
+            else:
+                acc2 = dot
 
-    acc0 = acc0 * scale0
-    if NUM_BRANCHES >= 2:
-        acc1 = acc1 * scale1
-    if NUM_BRANCHES >= 3:
-        acc2 = acc2 * scale2
-
-    out_dt = dwa0_ptr.dtype.element_ty
-    if HAS_SPLIT_M:
-        ps64 = pid_s.to(tl.int64)
-    b0 = dwa0_ptr + ps64 * (r0.to(tl.int64) * stride_dwa0r) if HAS_SPLIT_M else dwa0_ptr
-    tl.store(b0 + r64 * stride_dwa0r + k1, acc0.to(out_dt), mask=mk if EVEN_R else (mr0[:, None] & mk))
-    if NUM_BRANCHES >= 2:
-        b1 = dwa1_ptr + ps64 * (r1.to(tl.int64) * stride_dwa1r) if HAS_SPLIT_M else dwa1_ptr
-        tl.store(b1 + r64 * stride_dwa1r + k1, acc1.to(out_dt), mask=mk if EVEN_R else (mr1[:, None] & mk))
-    if NUM_BRANCHES >= 3:
-        b2 = dwa2_ptr + ps64 * (r2.to(tl.int64) * stride_dwa2r) if HAS_SPLIT_M else dwa2_ptr
-        tl.store(b2 + r64 * stride_dwa2r + k1, acc2.to(out_dt), mask=mk if EVEN_R else (mr2[:, None] & mk))
+    for i in tl.static_range(NUM_BRANCHES):
+        out, stride = (dwa0_ptr, dwa1_ptr, dwa2_ptr)[i], (stride_dwa0r, stride_dwa1r, stride_dwa2r)[i]
+        rank = (r0, r1, r2)[i]
+        if HAS_SPLIT_M:
+            out += tl.program_id(1).to(tl.int64) * (rank.to(tl.int64) * stride)
+        acc = (acc0, acc1, acc2)[i] * (scale0, scale1, scale2)[i]
+        mask = mk if EVEN_R else ((offs_r < rank)[:, None] & mk)
+        tl.store(out + r64 * stride + k1, acc.to(out.dtype.element_ty), mask=mask)
 
 
-@triton.jit(do_not_specialize=_DX_NO_SPEC)
+@triton.jit(do_not_specialize=list(_DX_NO_SPEC))
 def _lora_dropout_dx_kernel(
-    dx_ptr,
-    dha0_ptr,
-    dha1_ptr,
-    dha2_ptr,
-    w0_ptr,
-    w1_ptr,
-    w2_ptr,
-    M: tl.int32,
-    K: tl.int32,
-    oct_stride: tl.int32,
-    r0: tl.int32,
-    r1: tl.int32,
-    r2: tl.int32,
-    stride_dxm,
-    stride_dha0m,
-    stride_dha1m,
-    stride_dha2m,
-    stride_w0r,
-    stride_w1r,
-    stride_w2r,
-    seed0: tl.int64,
-    seed1: tl.int64,
-    seed2: tl.int64,
-    row_offset: tl.int64,
-    thresh_u16: tl.int32,
-    scale0: tl.float32,
-    scale1: tl.float32,
-    scale2: tl.float32,
-    NUM_BRANCHES: tl.constexpr,
-    HAS_DROPOUT: tl.constexpr,
-    ACCUMULATE_DX: tl.constexpr,
-    EVEN_R: tl.constexpr,
-    USE_I64_OFFSET: tl.constexpr,
-    BM: tl.constexpr,
-    BK: tl.constexpr,
-    BLOCK_R: tl.constexpr,
-):
+    dx_ptr, dha0_ptr, dha1_ptr, dha2_ptr, w0_ptr, w1_ptr, w2_ptr,
+    M: tl.int32, K: tl.int32, oct_stride: tl.int32, r0: tl.int32, r1: tl.int32, r2: tl.int32,
+    stride_dxm, stride_dha0m, stride_dha1m, stride_dha2m, stride_w0r, stride_w1r, stride_w2r,
+    seed0: tl.int64, seed1: tl.int64, seed2: tl.int64, row_offset: tl.int64, thresh_u16: tl.int32,
+    scale0: tl.float32, scale1: tl.float32, scale2: tl.float32,
+    NUM_BRANCHES: tl.constexpr, HAS_DROPOUT: tl.constexpr, ACCUMULATE_DX: tl.constexpr,
+    EVEN_R: tl.constexpr, USE_I64_OFFSET: tl.constexpr,
+    BM: tl.constexpr, BK: tl.constexpr, BLOCK_R: tl.constexpr,
+):  # fmt: skip
     pid_m, pid_k = tl.program_id(0), tl.program_id(1)
     om = pid_m * BM + tl.arange(0, BM)
     ok = pid_k * BK + tl.arange(0, BK)
@@ -528,35 +367,16 @@ def _lora_dropout_dx_kernel(
     m64, offs_r = om.to(tl.int64)[:, None], tl.arange(0, BLOCK_R)
     r_1, r64 = offs_r[None, :], offs_r.to(tl.int64)[:, None]
     os, ro, th = oct_stride, row_offset, thresh_u16
-    if not EVEN_R:
-        mr0 = offs_r < r0
-
-    d0 = tl.load(dha0_ptr + m64 * stride_dha0m + r_1, mask=mm if EVEN_R else (mm & mr0[None, :]), other=0.0)
-    w0 = tl.load(w0_ptr + r64 * stride_w0r + k1, mask=mk if EVEN_R else (mr0[:, None] & mk), other=0.0)
-    dot0 = tl.dot(d0, w0, out_dtype=tl.float32, input_precision="ieee")
-    delta = _philox_drop_8x(dot0, 0.0, seed0, om, pid_k, os, ro, th, HAS_DROPOUT, USE_I64_OFFSET, BM, BK) * scale0
-
-    if NUM_BRANCHES >= 2:
-        if not EVEN_R:
-            mr1 = offs_r < r1
-        d1 = tl.load(dha1_ptr + m64 * stride_dha1m + r_1, mask=mm if EVEN_R else (mm & mr1[None, :]), other=0.0)
-        w1 = tl.load(w1_ptr + r64 * stride_w1r + k1, mask=mk if EVEN_R else (mr1[:, None] & mk), other=0.0)
-        dot1 = tl.dot(d1, w1, out_dtype=tl.float32, input_precision="ieee")
-        delta = (
-            delta
-            + _philox_drop_8x(dot1, 0.0, seed1, om, pid_k, os, ro, th, HAS_DROPOUT, USE_I64_OFFSET, BM, BK) * scale1
-        )
-
-    if NUM_BRANCHES >= 3:
-        if not EVEN_R:
-            mr2 = offs_r < r2
-        d2 = tl.load(dha2_ptr + m64 * stride_dha2m + r_1, mask=mm if EVEN_R else (mm & mr2[None, :]), other=0.0)
-        w2 = tl.load(w2_ptr + r64 * stride_w2r + k1, mask=mk if EVEN_R else (mr2[:, None] & mk), other=0.0)
-        dot2 = tl.dot(d2, w2, out_dtype=tl.float32, input_precision="ieee")
-        delta = (
-            delta
-            + _philox_drop_8x(dot2, 0.0, seed2, om, pid_k, os, ro, th, HAS_DROPOUT, USE_I64_OFFSET, BM, BK) * scale2
-        )
+    delta = 0.0
+    for i in tl.static_range(NUM_BRANCHES):
+        rank, seed, scale = (r0, r1, r2)[i], (seed0, seed1, seed2)[i], (scale0, scale1, scale2)[i]
+        d_ptr, d_stride = (dha0_ptr, dha1_ptr, dha2_ptr)[i], (stride_dha0m, stride_dha1m, stride_dha2m)[i]
+        w_ptr, w_stride = (w0_ptr, w1_ptr, w2_ptr)[i], (stride_w0r, stride_w1r, stride_w2r)[i]
+        d = _load_rank_tile(d_ptr, d_stride, m64, r_1, mm, offs_r, rank, EVEN_R, False)
+        w = _load_rank_tile(w_ptr, w_stride, r64, k1, mk, offs_r, rank, EVEN_R, True)
+        dot = tl.dot(d, w, out_dtype=tl.float32, input_precision="ieee")
+        term = _philox_drop_8x(dot, 0.0, seed, om, pid_k, os, ro, th, HAS_DROPOUT, USE_I64_OFFSET, BM, BK) * scale
+        delta = term if i == 0 else delta + term
 
     dx_ptrs = dx_ptr + m64 * stride_dxm + k1
     out = tl.load(dx_ptrs, mask=mask_mk, other=0.0).to(tl.float32) + delta if ACCUMULATE_DX else delta
@@ -580,296 +400,193 @@ def _reduce_split_buffers(bufs: tuple[torch.Tensor, ...], out_dtype: torch.dtype
     return outs
 
 
-def _common_launch_meta(
-    m: int,
-    k: int,
-    ranks: tuple[int, ...],
-    dtype: torch.dtype,
-    p: float,
-    seeds: tuple[int, ...],
-    row_offset: int,
-    **flags,
-):
+def _common_launch_meta(m, k, ranks, dtype, p, seeds, row_offset, **flags):
     bm, bk, br, num_warps, num_stages = _resolve_tile_config(max(ranks), len(ranks), dtype, **flags)
-    has_drop = p > 0.0
-    shape_args = (m, k, (k + 7) // 8, *_pad3(ranks))
-    drop_args = (*_pad3(tuple(_normalize_seed(s) for s in seeds)), row_offset, _dropout_thresh_u16(p))
+    shape = (m, k, (k + 7) // 8, *_pad3(ranks))
+    drop = (*_pad3(tuple(_normalize_seed(s) for s in seeds)), row_offset, _dropout_thresh_u16(p))
     kw = {
         "NUM_BRANCHES": len(ranks),
-        "HAS_DROPOUT": has_drop,
+        "HAS_DROPOUT": p > 0.0,
         "EVEN_R": all(r == br for r in ranks),
-        "USE_I64_OFFSET": has_drop and _use_i64_philox_offset(m, k, bm, bk, row_offset),
+        "USE_I64_OFFSET": p > 0.0 and _use_i64_philox_offset(m, k, bm, bk, row_offset),
         "BM": bm,
         "BK": bk,
         "BLOCK_R": br,
         "num_warps": num_warps,
         "num_stages": num_stages,
     }
-    return bm, bk, has_drop, shape_args, drop_args, kw
+    return bm, bk, shape, drop, kw
 
 
-def _alloc_split_bufs(splits: int, shapes: Sequence[tuple[int, int]], dev: torch.device, dt: torch.dtype):
-    return tuple(
-        torch.empty((splits, *s), device=dev, dtype=torch.float32)
-        if splits > 1
-        else torch.empty(s, device=dev, dtype=dt)
-        for s in shapes
-    )
+def _source_width(kind, x):
+    return x.shape[1] // 2 if kind in (X_SRC_PACKED_SILU_MUL, X_SRC_PACKED_SILU_MUL_FP8) else x.shape[1]
 
 
-def _unpack_x_source(
-    x_source: object,
-    device: torch.device,
-    m: int,
-    *,
-    expected_k: int | None = None,
-    strict: bool,
-) -> tuple[int, int, tuple[torch.Tensor, ...]] | None:
-    """Validate and normalize an ``x_source`` tuple into ``(kind, K, saved_tensors)``."""
+def _unpack_x_source(source, device, m, *, for_save=False):
+    """Only the explicit dW_A entry point may copy inputs. Activation pruning requires zero-copy views."""
+    if not isinstance(source, tuple) or len(source) < 2 or not isinstance(source[0], int):
+        raise ValueError("Expected an x_source tuple with a transform and its tensors")
+    kind, *ts = source
+    for t in ts:
+        local = isinstance(t, torch.Tensor) and t.device == device
+        if not local or t.layout != torch.strided or not is_plain_tensor(t):
+            raise ValueError(f"x_source requires plain strided tensors on {device}")
 
-    def _fail(msg: str) -> None:
-        if strict:
-            raise ValueError(msg)
-        return None
-
-    def _plain(t: object, dtypes: tuple[torch.dtype, ...] = SUPPORTED_DTYPES) -> bool:
-        return isinstance(t, torch.Tensor) and is_plain_tensor(t) and t.device == device and t.dtype in dtypes
-
-    def _ok_2d(
-        t: object, name: str, cols: int | None = None, *, dtypes: tuple[torch.dtype, ...] = SUPPORTED_DTYPES
-    ) -> torch.Tensor | None:
-        if not _plain(t, dtypes):
-            return _fail(f"{name}: expected plain tensor on {device} in {dtypes}")
-        assert isinstance(t, torch.Tensor)
-        if (strict or t.dtype == torch.float8_e4m3fn) and not t.is_cuda and not _is_triton_interpret():
-            return _fail(f"{name}: expected CUDA tensor (or TRITON_INTERPRET=1)")
-        v = try_view_2d_row_major(t) if not strict else (_ensure_row_major_2d(t, name) if t.ndim == 2 else None)
-        if v is None or v.shape[0] != m or (cols is not None and v.shape[1] != cols):
-            return _fail(f"{name}: invalid 2D shape for M={m}, K={cols}")
-        return v
-
-    if not isinstance(x_source, tuple) or len(x_source) < 2:
-        return _fail(f"invalid x_source {x_source!r}")
-    kind = int(x_source[0])
-    if kind == X_SRC_CENTERED_RMSNORM and len(x_source) == 4:
-        h_2d = _ok_2d(x_source[1], "x_source.h", expected_k, dtypes=(*SUPPORTED_DTYPES, torch.float8_e4m3fn))
-        w, rstd = x_source[2], x_source[3]
-        if h_2d is None or not _plain(w) or not _plain(rstd, (torch.float32,)):
-            return _fail("X_SRC_CENTERED_RMSNORM: invalid w/rstd device or dtype")
-        w_1d = w.contiguous() if strict else w
-        rstd_1d = (
-            rstd.reshape(-1).contiguous()
-            if strict
-            else (rstd.view(m) if rstd.is_contiguous() and rstd.numel() == m else None)
-        )
-        if rstd_1d is None or not w_1d.is_contiguous() or w_1d.shape != (h_2d.shape[1],) or rstd_1d.shape != (m,):
-            return _fail("X_SRC_CENTERED_RMSNORM: invalid w/rstd shape or contiguity")
-        return X_SRC_CENTERED_RMSNORM, h_2d.shape[1], (h_2d, w_1d, rstd_1d)
-    if kind == X_SRC_PACKED_SILU_MUL and len(x_source) == 2:
-        gu_2d = _ok_2d(x_source[1], "x_source.gate_up", None if expected_k is None else 2 * expected_k)
-        if gu_2d is None or gu_2d.shape[1] % 2 != 0:
-            return _fail("X_SRC_PACKED_SILU_MUL: invalid gate_up shape")
-        return X_SRC_PACKED_SILU_MUL, gu_2d.shape[1] // 2, (gu_2d,)
-    if kind == X_SRC_PACKED_SILU_MUL_FP8 and len(x_source) == 3:
-        raw_gu, scales = x_source[1], x_source[2]
-        gu = (
-            _ok_2d(
-                raw_gu,
-                "x_source.gate_up_fp8",
-                None if expected_k is None else 2 * expected_k,
-                dtypes=(torch.float8_e4m3fn,),
-            )
-            if isinstance(raw_gu, torch.Tensor) and raw_gu.ndim == 2 and raw_gu.stride(1) == 1
-            else None
-        )
-        if (
-            gu is None
-            or gu.shape[1] % 2 != 0
-            or not gu.is_cuda
-            or not _plain(scales, (torch.float32,))
-            or not scales.is_cuda
-            or scales.shape != (m, 2)
-            or not scales.is_contiguous()
+    def rows(t, dtypes=SUPPORTED_DTYPES):
+        if t.dtype not in dtypes or (
+            (not for_save or t.dtype == torch.float8_e4m3fn) and not t.is_cuda and not _is_triton_interpret()
         ):
-            return _fail("X_SRC_PACKED_SILU_MUL_FP8: expected CUDA row-major E4M3 [M, 2*K] and contiguous fp32 [M, 2]")
-        return X_SRC_PACKED_SILU_MUL_FP8, gu.shape[1] // 2, (gu, scales)
-    if kind == X_SRC_SIGMOID_MUL and len(x_source) == 3:
-        a_2d = _ok_2d(x_source[1], "x_source.attn_out", expected_k)
-        g_2d = _ok_2d(x_source[2], "x_source.gate", None if a_2d is None else a_2d.shape[1])
-        if a_2d is None or g_2d is None:
-            return _fail("X_SRC_SIGMOID_MUL: shape or device mismatch")
-        return X_SRC_SIGMOID_MUL, a_2d.shape[1], (a_2d, g_2d)
-    return _fail(f"invalid x_source kind/arity {kind}/{len(x_source)}")
+            raise ValueError(f"x_source: expected CUDA tensor in {dtypes}")
+        if not for_save and t.ndim != 2:
+            raise ValueError("x_source: expected 2D tensor")
+        view = try_view_2d_row_major(t) if for_save else (t if t.stride(1) == 1 else t.contiguous())
+        if view is None or view.shape[0] != m:
+            raise ValueError(f"x_source: expected {m} rows with unit inner stride")
+        return view
+
+    if kind == X_SRC_CENTERED_RMSNORM and len(ts) == 3:
+        h, w, rstd = rows(ts[0], (*SUPPORTED_DTYPES, torch.float8_e4m3fn)), ts[1], ts[2]
+        valid_w = w.dtype in SUPPORTED_DTYPES and w.shape == (h.shape[1],)
+        if not valid_w or rstd.dtype != torch.float32 or rstd.numel() != m:
+            raise ValueError("X_SRC_CENTERED_RMSNORM: invalid weight or rstd")
+        if for_save and not (w.is_contiguous() and rstd.is_contiguous()):
+            raise ValueError("X_SRC_CENTERED_RMSNORM: non-contiguous weight or rstd")
+        return kind, (h, w.contiguous(), rstd.contiguous().view(m))
+    if kind == X_SRC_SIGMOID_MUL and len(ts) == 2:
+        a, gate = map(rows, ts)
+        if a.shape == gate.shape:
+            return kind, (a, gate)
+    if kind == X_SRC_PACKED_SILU_MUL and len(ts) == 1:
+        gu = rows(ts[0])
+        if gu.shape[1] % 2 == 0:
+            return kind, (gu,)
+    if kind == X_SRC_PACKED_SILU_MUL_FP8 and len(ts) == 2:
+        gu, scales = ts
+        values_ok = gu.is_cuda and gu.ndim == 2 and gu.stride(1) == 1 and gu.shape[0] == m and gu.shape[1] % 2 == 0
+        scales_ok = scales.shape == (m, 2) and scales.dtype == torch.float32 and scales.is_contiguous()
+        if values_ok and gu.dtype == torch.float8_e4m3fn and scales_ok:
+            return kind, (gu, scales)
+    raise ValueError(f"x_source: invalid transform {kind} or input shapes for {m} rows")
 
 
 def prepare_x_source_for_save(
     x_2d: torch.Tensor, x_source: tuple | None, use_triton: bool
 ) -> tuple[int, tuple[torch.Tensor, ...]]:
-    """Validate optional ``x_source`` for activation pruning; falls back to ``(X_SRC_IDENTITY, ())``."""
-    m, k = x_2d.shape
-    if x_source is None or not use_triton or m == 0 or k == 0:
-        return X_SRC_IDENTITY, ()
-    unpacked = _unpack_x_source(x_source, x_2d.device, m, expected_k=k, strict=False)
-    return (unpacked[0], unpacked[2]) if unpacked is not None else (X_SRC_IDENTITY, ())
+    """Use a reconstruction source only when all its saved tensors match the original activation."""
+    if x_source is not None and use_triton and x_2d.numel():
+        try:
+            kind, ts = _unpack_x_source(x_source, x_2d.device, x_2d.shape[0], for_save=True)
+        except ValueError:
+            return X_SRC_IDENTITY, ()
+        if _source_width(kind, ts[0]) == x_2d.shape[1]:
+            return kind, ts
+    return X_SRC_IDENTITY, ()
 
 
-def _resolve_dwa_x_source(
-    x_2d: torch.Tensor | None, x_source: tuple | None, device: torch.device, dtype: torch.dtype, m: int
-) -> tuple[int, int, torch.Tensor, torch.Tensor, torch.Tensor, int, int]:
+def _resolve_dwa_x_source(x_2d, x_source, device, dtype, m, *, trusted=False):
+    if not trusted and x_2d is not None:
+        x_2d = _matrix(x_2d, "x_2d")
+        if x_2d.device != device or x_2d.dtype != dtype or x_2d.shape[0] != m:
+            raise ValueError(f"x_2d incompatible with d_ha ({device}, {dtype}, M={m})")
     if x_source is None:
         if x_2d is None:
-            raise ValueError("fused_dropout_lora_a_dwa: either x_2d or x_source must be provided")
-        _validate_triton_tensor(x_2d, "x_2d")
-        x_2d = _ensure_row_major_2d(x_2d, "x_2d")
-        if x_2d.device != device or x_2d.dtype != dtype or x_2d.shape[0] != m:
-            raise ValueError(f"x_2d ({x_2d.shape}, {x_2d.dtype}) incompatible with d_ha (M={m}, {dtype})")
+            raise ValueError("fused_dropout_lora_a_dwa requires x_2d or x_source")
         return X_SRC_IDENTITY, x_2d.shape[1], x_2d, x_2d, x_2d, x_2d.stride(0), 0
-    unpacked = _unpack_x_source(x_source, device, m, strict=True)
-    assert unpacked is not None
-    kind, k, ts = unpacked
-    if kind == X_SRC_CENTERED_RMSNORM:
-        return kind, k, ts[0], ts[1], ts[2], ts[0].stride(0), 0
-    if kind == X_SRC_PACKED_SILU_MUL:
-        return kind, k, ts[0], ts[0], ts[0], ts[0].stride(0), 0
-    if kind == X_SRC_PACKED_SILU_MUL_FP8:
-        return kind, k, ts[0], ts[1], ts[0], ts[0].stride(0), 0
-    return kind, k, ts[0], ts[1], ts[0], ts[0].stride(0), ts[1].stride(0)
+    kind, ts = (x_source[0], x_source[1:]) if trusted else _unpack_x_source(x_source, device, m)
+    x, s1, s2 = _pad3(ts)
+    k = _source_width(kind, x)
+    if x_2d is not None and x_2d.shape[1] != k:
+        raise ValueError(f"x_source width {k} does not match x_2d")
+    return kind, k, x, s1, s2, x.stride(0), s1.stride(0) if kind == X_SRC_SIGMOID_MUL else 0
 
 
-def _resolve_split_override(total: int, resolve_fn, override: int | None) -> tuple[int, int]:
+def _strides(ts):
+    return _pad3(tuple(t.stride(-2) for t in ts))
+
+
+def _launch_projection(
+    m, k, inputs, p, seeds, row_offset, sources, strides, override, *, transform=None, scalings=None
+):
+    dwa = transform is not None
+    ranks = tuple(t.shape[1 if dwa else 0] for t in inputs)
+    shapes = tuple((r, k) if dwa else (m, r) for r in ranks)
+    ref = inputs[0]
+    if not m or not k:
+        return tuple(ref.new_zeros(shape) for shape in shapes)
+    flags = {"is_dwa": True, "x_transform": transform} if dwa else {}
+    bm, bk, shape, drop, kw = _common_launch_meta(m, k, ranks, ref.dtype, p, seeds, row_offset, **flags)
+    outer, inner = (triton.cdiv(k, bk), triton.cdiv(m, bm)) if dwa else (triton.cdiv(m, bm), triton.cdiv(k, bk))
     if override is None:
-        return resolve_fn()
-    return (1, total) if override <= 1 else (override, max(1, triton.cdiv(total, override)))
+        splits, per_split = (_resolve_dwa_split_m if dwa else _resolve_fwd_split_k)(m, k, bm, bk)
+    else:
+        splits, per_split = max(1, override), triton.cdiv(inner, max(1, override))
+    split = splits > 1
+    bufs = tuple(ref.new_empty((splits, *s), dtype=torch.float32) if split else ref.new_empty(s) for s in shapes)
+    ptrs = (*sources, *_pad3(inputs), *_pad3(bufs))
+    args = (*shape, *strides, *_strides(inputs), *_strides(bufs), *drop)
+    if dwa:
+        scales = _pad3(_branch_scales(len(ranks), p, scalings))
+        _lora_dropout_dwa_kernel[(outer, splits)](
+            *ptrs, *args, *scales, per_split, HAS_SPLIT_M=split, X_TRANSFORM=transform, **kw
+        )
+    else:
+        _lora_dropout_fwd_kernel[(outer, splits)](*ptrs, *args, 1.0 / (1.0 - p), per_split, HAS_SPLIT_K=split, **kw)
+    return _reduce_split_buffers(bufs, ref.dtype) if split else bufs
 
 
-def _launch_fwd(
-    x_2d: torch.Tensor,
-    w_a_list: tuple[torch.Tensor, ...],
-    p: float,
-    seeds: tuple[int, ...],
-    row_offset: int,
-    *,
-    split_k_override: int | None = None,
-) -> tuple[torch.Tensor, ...]:
-    m, k = x_2d.shape
-    ranks = tuple(w.shape[0] for w in w_a_list)
-    if m == 0 or k == 0:
-        fn = torch.empty if m == 0 else torch.zeros
-        return tuple(fn((m, r), device=x_2d.device, dtype=x_2d.dtype) for r in ranks)
-    bm, bk, has_drop, shape_args, drop_args, kw = _common_launch_meta(m, k, ranks, x_2d.dtype, p, seeds, row_offset)
-    split_k, k_tps = _resolve_split_override(
-        triton.cdiv(k, bk), lambda: _resolve_fwd_split_k(m, k, bm, bk), split_k_override
+def _launch_fwd(x_2d, w_a_list, p, seeds, row_offset, *, split_k_override=None):
+    return _launch_projection(
+        *x_2d.shape, w_a_list, p, seeds, row_offset, (x_2d,), (x_2d.stride(0),), split_k_override
     )
-    bufs = _alloc_split_bufs(split_k, tuple((m, r) for r in ranks), x_2d.device, x_2d.dtype)
-    ptrs = (x_2d, *_pad3(w_a_list), *_pad3(bufs))
-    w_st = _pad3(tuple(w.stride(0) for w in w_a_list))
-    b_st = _pad3(tuple(b.stride(1 if split_k > 1 else 0) for b in bufs))
-    inv_keep = 1.0 / (1.0 - p) if has_drop else 1.0
-    _lora_dropout_fwd_kernel[(triton.cdiv(m, bm), split_k)](
-        *ptrs, *shape_args, x_2d.stride(0), *w_st, *b_st, *drop_args, inv_keep, k_tps, HAS_SPLIT_K=split_k > 1, **kw
-    )
-    return _reduce_split_buffers(bufs, x_2d.dtype) if split_k > 1 else bufs
 
 
 def _launch_dwa(
-    x_2d: torch.Tensor | None,
-    d_ha_list: tuple[torch.Tensor, ...],
-    p: float,
-    seeds: tuple[int, ...],
-    row_offset: int,
-    *,
-    scalings: Sequence[float] | None = None,
-    x_source: tuple | None = None,
-    split_m_override: int | None = None,
-) -> tuple[torch.Tensor, ...]:
-    ref_dha = d_ha_list[0]
-    m, device, dtype = ref_dha.shape[0], ref_dha.device, ref_dha.dtype
-    xt, k, x_ptr, s1_ptr, s2_ptr, sxm, s1m = _resolve_dwa_x_source(x_2d, x_source, device, dtype, m)
-    ranks = tuple(d.shape[1] for d in d_ha_list)
-    if k == 0 or m == 0:
-        return tuple((torch.empty if k == 0 else torch.zeros)((r, k), device=device, dtype=dtype) for r in ranks)
-    bm, bk, _, shape_args, drop_args, kw = _common_launch_meta(
-        m, k, ranks, dtype, p, seeds, row_offset, is_dwa=True, x_transform=xt
+    x_2d, d_ha_list, p, seeds, row_offset, *, scalings=None, x_source=None, split_m_override=None, trusted=False
+):
+    d = d_ha_list[0]
+    m = d.shape[0]
+    kind, k, x, a, b, sx, sa = _resolve_dwa_x_source(x_2d, x_source, d.device, d.dtype, m, trusted=trusted)
+    return _launch_projection(
+        m, k, d_ha_list, p, seeds, row_offset, (x, a, b), (sx, sa), split_m_override, transform=kind, scalings=scalings
     )
-    split_m, m_tps = _resolve_split_override(
-        triton.cdiv(m, bm), lambda: _resolve_dwa_split_m(m, k, bm, bk), split_m_override
-    )
-    scales = _resolve_branch_scales(len(ranks), p, scalings, "fused_dropout_lora_a_dwa")
-    bufs = _alloc_split_bufs(split_m, tuple((r, k) for r in ranks), device, dtype)
-    ptrs = (x_ptr, s1_ptr, s2_ptr, *_pad3(d_ha_list), *_pad3(bufs))
-    d_st = _pad3(tuple(d.stride(0) for d in d_ha_list))
-    b_st = _pad3(tuple(b.stride(1 if split_m > 1 else 0) for b in bufs))
-    tail = (*drop_args, *_pad3(scales), m_tps)
-    _lora_dropout_dwa_kernel[(triton.cdiv(k, bk), split_m)](
-        *ptrs, *shape_args, sxm, s1m, *d_st, *b_st, *tail, HAS_SPLIT_M=split_m > 1, X_TRANSFORM=xt, **kw
-    )
-    return _reduce_split_buffers(bufs, dtype) if split_m > 1 else bufs
 
 
-def _launch_dx(
-    dx_out: torch.Tensor,
-    d_ha_list: tuple[torch.Tensor, ...],
-    w_a_list: tuple[torch.Tensor, ...],
-    p: float,
-    seeds: tuple[int, ...],
-    row_offset: int,
-    *,
-    accumulate: bool,
-    scalings: Sequence[float] | None = None,
-    large_m_override: bool | None = None,
-) -> torch.Tensor:
+def _launch_dx(dx_out, d_ha_list, w_a_list, p, seeds, row_offset, *, accumulate, scalings=None, large_m_override=None):
     m, k = dx_out.shape
-    if m == 0 or k == 0:
+    if not m or not k:
         return dx_out
     ranks = tuple(w.shape[0] for w in w_a_list)
     large_m = (m >= _DX_LARGE_M_THRESHOLD) if large_m_override is None else large_m_override
-    bm, bk, _, shape_args, drop_args, kw = _common_launch_meta(
+    bm, bk, shape, drop, kw = _common_launch_meta(
         m, k, ranks, dx_out.dtype, p, seeds, row_offset, is_dx=True, large_m=large_m
     )
-    scales = _resolve_branch_scales(len(ranks), p, scalings, "fused_dropout_lora_a_dx")
     ptrs = (dx_out, *_pad3(d_ha_list), *_pad3(w_a_list))
-    d_st, w_st = _pad3(tuple(d.stride(0) for d in d_ha_list)), _pad3(tuple(w.stride(0) for w in w_a_list))
+    strides = (dx_out.stride(0), *_strides(d_ha_list), *_strides(w_a_list))
+    scales = _pad3(_branch_scales(len(ranks), p, scalings))
     _lora_dropout_dx_kernel[(triton.cdiv(m, bm), triton.cdiv(k, bk))](
-        *ptrs, *shape_args, dx_out.stride(0), *d_st, *w_st, *drop_args, *_pad3(scales), ACCUMULATE_DX=accumulate, **kw
+        *ptrs, *shape, *strides, *drop, *scales, ACCUMULATE_DX=accumulate, **kw
     )
     return dx_out
 
 
-def _validate_call(p: float, n: int, seeds: Sequence[int], label: str) -> float:
-    p_f = float(p)
-    if not (0.0 <= p_f < 1.0):
+def _checked_branches(tensors, p, seeds, *, weights=False, ref=None):
+    n = len(tensors)
+    if not 0.0 <= float(p) < 1.0:
         raise ValueError(f"dropout probability p must be in [0.0, 1.0), got {p}")
-    if not (1 <= n <= _MAX_BRANCHES):
-        raise ValueError(f"{label}: expected 1..{_MAX_BRANCHES} LoRA branches, got {n}")
-    if len(seeds) != n:
-        raise ValueError(f"{label}: got {len(seeds)} seeds for {n} branches")
-    return p_f
-
-
-def _validate_branch_list(
-    tensors: Sequence[torch.Tensor],
-    name: str,
-    label: str,
-    *,
-    device: torch.device | None,
-    dtype: torch.dtype | None,
-    expected_dim: int | None,
-    rank_axis: int,
-) -> tuple[torch.Tensor, ...]:
-    checked, other_axis = [], 1 - rank_axis
-    for idx, t in enumerate(tensors):
-        _validate_triton_tensor(t, f"{name}[{idx}]")
-        t = _ensure_row_major_2d(t, f"{name}[{idx}]")
-        if device is None:
-            device, dtype, expected_dim = t.device, t.dtype, t.shape[other_axis]
-        elif t.device != device or t.dtype != dtype:
-            raise ValueError(f"{label}: {name}[{idx}] ({t.device}, {t.dtype}) does not match ({device}, {dtype})")
-        if expected_dim is not None and t.shape[other_axis] != expected_dim:
-            raise ValueError(f"{label}: {name}[{idx}] dim {t.shape[other_axis]} does not match {expected_dim}")
-        if not (1 <= t.shape[rank_axis] <= _MAX_RANK):
-            raise ValueError(f"{label}: {name}[{idx}] rank {t.shape[rank_axis]} outside supported 1..{_MAX_RANK}")
-        checked.append(t)
-    return tuple(checked)
+    if not 1 <= n <= _MAX_BRANCHES or len(seeds) != n:
+        raise ValueError(
+            f"Expected 1..{_MAX_BRANCHES} LoRA branches with one seed each, got {n} and {len(seeds)} seeds"
+        )
+    name, rank_axis = ("w_a", 0) if weights else ("d_ha", 1)
+    checked = tuple(_matrix(t, f"{name}[{i}]") for i, t in enumerate(tensors))
+    if ref is None:
+        ref = checked[0]
+    for i, t in enumerate(checked):
+        if t.device != ref.device or t.dtype != ref.dtype or t.shape[1 - rank_axis] != ref.shape[1 - rank_axis]:
+            raise ValueError(f"{name}[{i}] does not match the expected device, dtype or shape")
+        if not 1 <= t.shape[rank_axis] <= _MAX_RANK:
+            raise ValueError(f"{name}[{i}] rank {t.shape[rank_axis]} outside supported 1..{_MAX_RANK}")
+    return checked
 
 
 def sample_lora_dropout_seeds(num_branches: int, *, generator: torch.Generator | None = None) -> tuple[int, ...]:
@@ -886,45 +603,35 @@ def supports_fused_lora_dropout_linear(
     if not (0.0 <= float(p) < 1.0) or not (1 <= len(w_a_list) <= _MAX_BRANCHES):
         return False
     interpret = _is_triton_interpret()
-    if (
-        (not x_2d.is_cuda and not interpret)
-        or not is_plain_tensor(x_2d)
-        or x_2d.ndim != 2
-        or x_2d.stride(1) != 1
-        or x_2d.dtype not in SUPPORTED_DTYPES
-    ):
+
+    def matrix(t):
+        return (t.is_cuda or interpret) and is_plain_tensor(t) and t.ndim == 2 and t.stride(1) == 1
+
+    if not matrix(x_2d) or x_2d.dtype not in SUPPORTED_DTYPES:
         return False
-    k, x_dev, x_dt = x_2d.shape[1], x_2d.device, x_2d.dtype
-    return all(
-        (w.is_cuda or interpret)
-        and is_plain_tensor(w)
-        and w.device == x_dev
-        and (w.dtype == x_dt or (allow_fp32_weights and w.dtype == torch.float32))
-        and w.ndim == 2
-        and w.stride(1) == 1
-        and w.shape[1] == k
-        and 1 <= w.shape[0] <= _MAX_RANK
-        for w in w_a_list
-    )
+    dtypes = (x_2d.dtype, torch.float32) if allow_fp32_weights else (x_2d.dtype,)
+    for w in w_a_list:
+        if not matrix(w) or w.device != x_2d.device or w.dtype not in dtypes:
+            return False
+        if w.shape[1] != x_2d.shape[1] or not 1 <= w.shape[0] <= _MAX_RANK:
+            return False
+    return True
 
 
 def fused_dropout_lora_a_fwd(
-    x_2d: torch.Tensor, w_a_list: Sequence[torch.Tensor], p: float, seeds: Sequence[int], *, row_offset: int = 0
+    x_2d: torch.Tensor,
+    w_a_list: Sequence[torch.Tensor],
+    p: float,
+    seeds: Sequence[int],
+    *,
+    row_offset: int = 0,
+    _trusted: bool = False,
 ) -> tuple[torch.Tensor, ...]:
-    """Fused ``(dropout(x_2d, p, seed_i) @ w_a_i.T)`` across 1..3 branches, reading ``x_2d`` once."""
-    p_f = _validate_call(p, len(w_a_list), seeds, "fused_dropout_lora_a_fwd")
-    _validate_triton_tensor(x_2d, "fused_dropout_lora_a_fwd")
-    x_2d = _ensure_row_major_2d(x_2d, "x_2d")
-    checked_w = _validate_branch_list(
-        w_a_list,
-        "w_a",
-        "fused_dropout_lora_a_fwd",
-        device=x_2d.device,
-        dtype=x_2d.dtype,
-        expected_dim=x_2d.shape[1],
-        rank_axis=0,
-    )
-    return _launch_fwd(x_2d, checked_w, p_f, tuple(seeds), int(row_offset))
+    """Compute dropout(x) @ W_A.T for up to three branches, reading x once."""
+    if not _trusted:
+        x_2d = _matrix(x_2d, "x_2d")
+        w_a_list = _checked_branches(w_a_list, p, seeds, weights=True, ref=x_2d)
+    return _launch_fwd(x_2d, w_a_list, float(p), seeds, int(row_offset))
 
 
 def fused_dropout_lora_a_dwa(
@@ -936,47 +643,31 @@ def fused_dropout_lora_a_dwa(
     row_offset: int = 0,
     scalings: Sequence[float] | None = None,
     x_source: tuple | None = None,
+    _trusted: bool = False,
 ) -> tuple[torch.Tensor, ...]:
-    """Fused ``dW_A_i = scaling_i * (d_ha_i.T @ dropout(x_2d, p, seed_i))`` with optional ``x_source``."""
-    p_f = _validate_call(p, len(d_ha_list), seeds, "fused_dropout_lora_a_dwa")
-    if x_2d is not None:
-        _validate_triton_tensor(x_2d, "fused_dropout_lora_a_dwa")
-        x_2d = _ensure_row_major_2d(x_2d, "x_2d")
-    dev, dt, m = (x_2d.device, x_2d.dtype, x_2d.shape[0]) if x_2d is not None else (None, None, None)
-    checked_dha = _validate_branch_list(
-        d_ha_list, "d_ha", "fused_dropout_lora_a_dwa", device=dev, dtype=dt, expected_dim=m, rank_axis=1
+    """Compute scaled dHA.T @ dropout(x), optionally reconstructing x from saved tensors."""
+    if not _trusted:
+        d_ha_list = _checked_branches(d_ha_list, p, seeds)
+    return _launch_dwa(
+        x_2d, d_ha_list, float(p), seeds, int(row_offset), scalings=scalings, x_source=x_source, trusted=_trusted
     )
-    return _launch_dwa(x_2d, checked_dha, p_f, tuple(seeds), int(row_offset), scalings=scalings, x_source=x_source)
 
 
-def _run_dx(dx_base, d_ha_list, w_a_list, p: float, seeds, row_offset: int, scalings, label: str) -> torch.Tensor:
-    p_f = _validate_call(p, len(w_a_list), seeds, label)
-    if len(d_ha_list) != len(w_a_list):
-        raise ValueError(f"{label}: mismatched lengths d_ha={len(d_ha_list)}, w_a={len(w_a_list)}")
-    if dx_base is not None:
-        _validate_triton_tensor(dx_base, label)
-        if dx_base.ndim != 2 or dx_base.stride(1) != 1:
-            raise ValueError(f"{label}: dx_base must be 2D row-major, got {tuple(dx_base.shape)}")
-        m, k, dev, dt, dx_out = dx_base.shape[0], dx_base.shape[1], dx_base.device, dx_base.dtype, dx_base
-    else:
-        _validate_triton_tensor(d_ha_list[0], label)
-        m, k, dev, dt = d_ha_list[0].shape[0], w_a_list[0].shape[1], d_ha_list[0].device, d_ha_list[0].dtype
-        dx_out = torch.empty((m, k), device=dev, dtype=dt)
-    checked_dha = _validate_branch_list(d_ha_list, "d_ha", label, device=dev, dtype=dt, expected_dim=m, rank_axis=1)
-    checked_w = _validate_branch_list(w_a_list, "w_a", label, device=dev, dtype=dt, expected_dim=k, rank_axis=0)
-    for idx, (d_ha, w_a) in enumerate(zip(checked_dha, checked_w, strict=True)):
-        if d_ha.shape[1] != w_a.shape[0]:
-            raise ValueError(f"{label}: branch {idx} rank mismatch {tuple(d_ha.shape)} vs {tuple(w_a.shape)}")
-    return _launch_dx(
-        dx_out,
-        checked_dha,
-        checked_w,
-        p_f,
-        tuple(seeds),
-        int(row_offset),
-        accumulate=dx_base is not None,
-        scalings=scalings,
-    )
+def _dx_branches(d_ha_list, w_a_list, p, seeds, dx_base=None):
+    gs = _checked_branches(d_ha_list, p, seeds, ref=dx_base)
+    ws = _checked_branches(w_a_list, p, seeds, weights=True, ref=dx_base)
+    if gs[0].device != ws[0].device or gs[0].dtype != ws[0].dtype:
+        raise ValueError("d_ha and w_a must match in device and dtype")
+    if any(g.shape[1] != w.shape[0] for g, w in zip(gs, ws, strict=True)):
+        raise ValueError("d_ha and w_a branch rank mismatch")
+    return gs, ws
+
+
+def _byte_span(t):
+    # Include padding conservatively. Distinct storage headers can point into the same allocation.
+    size = 1 + (t.shape[0] - 1) * t.stride(0) + (t.shape[1] - 1) * t.stride(1)
+    start = t.data_ptr()
+    return start, start + size * t.element_size()
 
 
 def fused_add_dropout_lora_a_dx_(
@@ -988,9 +679,21 @@ def fused_add_dropout_lora_a_dx_(
     *,
     row_offset: int = 0,
     scalings: Sequence[float] | None = None,
+    _trusted: bool = False,
 ) -> torch.Tensor:
-    """In-place ``dx_base += sum_i scaling_i * dropout_bwd(d_ha_i @ w_a_i, p, seed_i)`` in one read-modify-write."""
-    return _run_dx(dx_base, d_ha_list, w_a_list, p, seeds, row_offset, scalings, "fused_add_dropout_lora_a_dx_")
+    """Accumulate scaled dropout gradients into a non-overlapping row-major destination."""
+    if not _trusted:
+        _matrix(dx_base, "dx_base", writable=True)
+        inputs = (*d_ha_list, *w_a_list)
+        d_ha_list, w_a_list = _dx_branches(d_ha_list, w_a_list, p, seeds, dx_base)
+        if dx_base.numel():
+            start, end = _byte_span(dx_base)
+            if any(lo < end and start < hi for lo, hi in map(_byte_span, inputs)):
+                raise ValueError("dx_base must not alias d_ha or w_a")
+    _launch_dx(dx_base, d_ha_list, w_a_list, float(p), seeds, int(row_offset), accumulate=True, scalings=scalings)
+    if not _trusted and dx_base.numel():
+        torch.autograd.graph.increment_version(dx_base)
+    return dx_base
 
 
 def fused_dropout_lora_a_dx(
@@ -1002,46 +705,32 @@ def fused_dropout_lora_a_dx(
     row_offset: int = 0,
     scalings: Sequence[float] | None = None,
 ) -> torch.Tensor:
-    """Out-of-place ``sum_i scaling_i * dropout_bwd(d_ha_i @ w_a_i, p, seed_i)`` without reading an initial buffer."""
-    return _run_dx(None, d_ha_list, w_a_list, p, seeds, row_offset, scalings, "fused_dropout_lora_a_dx")
+    """Compute scaled dropout gradients without reading an initial dX buffer."""
+    gs, ws = _dx_branches(d_ha_list, w_a_list, p, seeds)
+    dx = gs[0].new_empty((gs[0].shape[0], ws[0].shape[1]))
+    return _launch_dx(dx, gs, ws, float(p), seeds, int(row_offset), accumulate=False, scalings=scalings)
 
 
 class _FusedDropoutLoraAGroup(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, x_2d: torch.Tensor, p: float, seeds: tuple[int, ...], row_offset: int, *w_a_list: torch.Tensor):
-        outs = fused_dropout_lora_a_fwd(x_2d, w_a_list, p, seeds, row_offset=row_offset)
-        need_x, need_w = any(w.requires_grad for w in w_a_list), x_2d.requires_grad
-        ctx.save_for_backward(x_2d if need_x else None, *(w if need_w else None for w in w_a_list))
-        ctx.p, ctx.seeds, ctx.row_offset, ctx.x_meta = p, seeds, row_offset, (x_2d.shape, x_2d.device, x_2d.dtype)
-        return outs
+    def forward(ctx, x_2d, p, seeds, row_offset, *w_a_list):
+        ctx.save_for_backward(
+            x_2d if any(ctx.needs_input_grad[4:]) else None, *(w_a_list if ctx.needs_input_grad[0] else ())
+        )
+        ctx.p, ctx.seeds, ctx.row_offset = p, seeds, row_offset
+        return _launch_fwd(x_2d, w_a_list, p, seeds, row_offset)
 
     @staticmethod
     @once_differentiable
-    def backward(ctx, *grad_h_list: torch.Tensor | None):
-        x_2d, *saved_w = ctx.saved_tensors
+    def backward(ctx, *grads):
+        x, *ws = ctx.saved_tensors
         p, seeds, ro = ctx.p, ctx.seeds, ctx.row_offset
-        dx = None
-        if ctx.needs_input_grad[0]:
-            active = [
-                (g, w, s)
-                for g, w, s in zip(grad_h_list, saved_w, seeds, strict=True)
-                if g is not None and w is not None
-            ]
-            if active:
-                gs, ws, ss = zip(*active, strict=True)
-                dx = fused_dropout_lora_a_dx(gs, ws, p, ss, row_offset=ro)
-            else:
-                dx = torch.zeros(ctx.x_meta[0], device=ctx.x_meta[1], dtype=ctx.x_meta[2])
-        dwa: list[torch.Tensor | None] = [None] * len(seeds)
-        act = [
-            (i, g, s)
-            for i, (g, s) in enumerate(zip(grad_h_list, seeds, strict=True))
-            if ctx.needs_input_grad[4 + i] and g is not None
-        ]
-        if act:
-            assert x_2d is not None
-            idxs, gs, ss = zip(*act, strict=True)
-            for idx, gw in zip(idxs, fused_dropout_lora_a_dwa(x_2d, gs, p, ss, row_offset=ro), strict=True):
+        dx = fused_dropout_lora_a_dx(grads, ws, p, seeds, row_offset=ro) if ws else None
+        dwa = [None] * len(seeds)
+        if x is not None:
+            indices = [i for i, need in enumerate(ctx.needs_input_grad[4:]) if need]
+            gs, ss = tuple(grads[i] for i in indices), tuple(seeds[i] for i in indices)
+            for idx, gw in zip(indices, fused_dropout_lora_a_dwa(x, gs, p, ss, row_offset=ro), strict=True):
                 dwa[idx] = gw
         return dx, None, None, None, *dwa
 
@@ -1077,7 +766,7 @@ def warm_lora_dropout_linear(
     device: torch.device,
     dtype: torch.dtype,
     *,
-    branch_counts: Sequence[int] = (1, 2, 3),
+    branch_counts: Sequence[int] = _DEFAULT_WARMUP_BRANCH_COUNTS,
     ranks: Sequence[int] = (64,),
     dropout_modes: Sequence[bool] = (False, True),
     k_values: Sequence[int] = (64,),
@@ -1089,131 +778,110 @@ def warm_lora_dropout_linear(
         X_SRC_PACKED_SILU_MUL_FP8,
     ),
     norm_weight_dtypes: Sequence[torch.dtype] | None = None,
+    _mixed_ranks: Sequence[tuple[int, ...]] = (),
 ) -> None:
-    """Pre-compile every forward, ``dW_A`` (split/non-split and ``X_TRANSFORM``), split-reduce, and in-place ``dx``
-    Triton variant for ``device`` and ``dtype`` so nothing compiles mid-step. Rank-local."""
-    if dtype not in SUPPORTED_DTYPES:
-        return
+    """Compile split and unsplit forward/dW_A and both dX modes, without consuming training RNG."""
     dev = torch.device(device)
-    if (dev.type != "cuda" and not _is_triton_interpret()) or (dev.type == "cuda" and not torch.cuda.is_available()):
+    if dtype not in SUPPORTED_DTYPES or not (
+        torch.cuda.is_available() if dev.type == "cuda" else _is_triton_interpret()
+    ):
         return
-
-    norm_dtypes = (
-        tuple(dict.fromkeys(d for d in norm_weight_dtypes if d in SUPPORTED_DTYPES)) if norm_weight_dtypes else ()
-    ) or (dtype,)
-
-    for k in (k for k in k_values if k > 0):
-        x, dx = torch.zeros((2, k), device=dev, dtype=dtype), torch.zeros((2, k), device=dev, dtype=dtype)
-        rstd = torch.ones((2,), device=dev, dtype=torch.float32)
-        x_sources: dict[int, tuple[tuple | None, ...]] = {
-            X_SRC_IDENTITY: (None,),
-            X_SRC_CENTERED_RMSNORM: tuple(
-                (X_SRC_CENTERED_RMSNORM, x, torch.zeros((k,), device=dev, dtype=nd), rstd) for nd in norm_dtypes
-            ),
-            X_SRC_PACKED_SILU_MUL: ((X_SRC_PACKED_SILU_MUL, torch.zeros((2, 2 * k), device=dev, dtype=dtype)),),
-            X_SRC_SIGMOID_MUL: ((X_SRC_SIGMOID_MUL, x, torch.zeros((2, k), device=dev, dtype=dtype)),),
-        }
+    norm_dtypes = {d for d in norm_weight_dtypes or () if d in SUPPORTED_DTYPES} or {dtype}
+    groups = [(r,) * n for r, n in product(ranks, branch_counts) if 1 <= n <= _MAX_BRANCHES]
+    for k in k_values:
+        if k <= 0:
+            continue
+        x = torch.zeros((2, k), device=dev, dtype=dtype)
+        dx, rstd = torch.zeros_like(x), x.new_ones((2,), dtype=torch.float32)
+        gu = x.new_zeros((2, 2 * k))
+        sources = [(X_SRC_IDENTITY, x), (X_SRC_PACKED_SILU_MUL, gu), (X_SRC_SIGMOID_MUL, x, x)]
+        hidden = [x]
         if dev.type == "cuda":
-            x_fp8 = torch.zeros((2, k), device=dev, dtype=torch.float8_e4m3fn)
-            rms_fp8 = tuple(
-                (X_SRC_CENTERED_RMSNORM, x_fp8, torch.zeros((k,), device=dev, dtype=nd), rstd) for nd in norm_dtypes
-            )
-            x_sources[X_SRC_CENTERED_RMSNORM] = (*x_sources[X_SRC_CENTERED_RMSNORM], *rms_fp8)
-            x_sources[X_SRC_PACKED_SILU_MUL_FP8] = (
-                (
-                    X_SRC_PACKED_SILU_MUL_FP8,
-                    torch.zeros((2, 2 * k), device=dev, dtype=torch.float8_e4m3fn),
-                    torch.ones((2, 2), device=dev, dtype=torch.float32),
-                ),
-            )
-        for r in (r for r in ranks if 1 <= r <= _MAX_RANK):
-            w, d_ha = torch.zeros((r, k), device=dev, dtype=dtype), torch.zeros((2, r), device=dev, dtype=dtype)
-            for n_b in (n for n in branch_counts if 1 <= n <= _MAX_BRANCHES):
-                w_tuple, dha_tuple = (w,) * n_b, (d_ha,) * n_b
-                for has_drop in dropout_modes:
-                    p, seeds = (0.05, tuple(range(1, n_b + 1))) if has_drop else (0.0, (0,) * n_b)
-                    for split in (1, 2):
-                        _launch_fwd(x, w_tuple, p, seeds, 0, split_k_override=split)
-                        for xt in x_transforms:
-                            for x_src in x_sources.get(xt, ()):
-                                _launch_dwa(
-                                    x if x_src is None else None,
-                                    dha_tuple,
-                                    p,
-                                    seeds,
-                                    0,
-                                    x_source=x_src,
-                                    split_m_override=split,
-                                )
-                    for large_m in (False, True) if n_b >= 2 else (False,):
-                        _launch_dx(dx, dha_tuple, w_tuple, p, seeds, 0, accumulate=True, large_m_override=large_m)
-                if r % 16 != 0:
-                    _reduce_split_buffers(
-                        tuple(torch.zeros((2, 3, r), device=dev, dtype=torch.float32) for _ in range(n_b)), dtype
-                    )
+            hidden.append(x.new_zeros(x.shape, dtype=torch.float8_e4m3fn))
+            fp8_gu = gu.new_zeros(gu.shape, dtype=torch.float8_e4m3fn)
+            sources.append((X_SRC_PACKED_SILU_MUL_FP8, fp8_gu, x.new_ones((2, 2), dtype=torch.float32)))
+        for h, nd in product(hidden, norm_dtypes):
+            sources.append((X_SRC_CENTERED_RMSNORM, h, x.new_zeros((k,), dtype=nd), rstd))
+        for group in (*groups, *_mixed_ranks):
+            n = len(group)
+            if not 1 <= n <= _MAX_BRANCHES or not all(1 <= r <= _MAX_RANK for r in group):
+                continue
+            ws = tuple(x.new_zeros((r, k)) for r in group)
+            gs = tuple(x.new_zeros((2, r)) for r in group)
+            for drop in dropout_modes:
+                p, seeds = (0.05, tuple(range(1, n + 1))) if drop else (0.0, (0,) * n)
+                for split in (1, 2):
+                    _launch_fwd(x, ws, p, seeds, 0, split_k_override=split)
+                    for source in sources:
+                        if source[0] in x_transforms:
+                            src = None if source[0] == X_SRC_IDENTITY else source
+                            _launch_dwa(x, gs, p, seeds, 0, x_source=src, split_m_override=split, trusted=True)
+                large_modes = (False, True) if n > 1 and 32 < max(group) <= 64 and dtype != torch.float32 else (False,)
+                for accumulate, large in product((True, False), large_modes):
+                    _launch_dx(dx, gs, ws, p, seeds, 0, accumulate=accumulate, large_m_override=large)
+            if any(r % 16 for r in group):
+                _reduce_split_buffers(tuple(x.new_zeros((2, 3, r), dtype=torch.float32) for r in group), dtype)
 
 
+@torch.no_grad()
 def warm_lora_dropout_kernels(model: nn.Module) -> None:
-    """Pre-compile grouped LoRA ``dropout + lora_A`` Triton kernels for ``model``'s CUDA device, dtype, and LoRA
-    shapes so no variant compiles mid-step. Rank-local."""
+    """Bound grouped branch counts by sibling adapters of matching input width, or warm defaults before PEFT."""
     if not torch.cuda.is_available():
         return
-    lora_child_ids = {
-        id(c)
-        for m in model.modules()
-        for a in ("lora_A", "lora_B")
-        if isinstance((sub := getattr(m, a, None)), nn.ModuleDict)
-        for c in sub.values()
-    }
-    lora_dev = lora_dt = base_dev = base_dt = None
-    lora_ranks, dropout_modes, norm_dtypes = set(), set(), set()
-    base_unaligned_k = lora_unaligned_k = False
 
-    def _ok_cuda(t: object) -> bool:
+    def supported(t):
         return isinstance(t, torch.Tensor) and t.is_cuda and t.dtype in SUPPORTED_DTYPES and is_plain_tensor(t)
 
-    for module in model.modules():
-        for nm in (
-            getattr(module, "input_layernorm", None),
-            getattr(module, "pre_feedforward_layernorm", None),
-            module if "rmsnorm" in type(module).__name__.lower() else None,
+    base, norm_dtypes, unaligned = None, set(), False
+    adapters = defaultdict(list)
+    for path, module in model.named_modules():
+        if type(module) is nn.Linear and module.bias is None and supported(w := module.weight):
+            if base is None or base.dtype == torch.float32:
+                base = w
+            unaligned |= module.in_features % 16 != 0
+        if ("rmsnorm" in type(module).__name__.lower() or "layernorm" in path) and supported(
+            w := getattr(module, "weight", None)
         ):
-            if isinstance(nm, nn.Module) and _ok_cuda(w := getattr(nm, "weight", None)):
-                norm_dtypes.add(w.dtype)
-        if (
-            type(module) is nn.Linear
-            and module.bias is None
-            and id(module) not in lora_child_ids
-            and _ok_cuda(module.weight)
-        ):
-            if base_dev is None or (base_dt == torch.float32 and module.weight.dtype != torch.float32):
-                base_dev, base_dt = module.weight.device, module.weight.dtype
-            base_unaligned_k |= module.in_features > 0 and module.in_features % 16 != 0
-        if isinstance(lora_a_dict := getattr(module, "lora_A", None), nn.ModuleDict):
-            drop_dict = getattr(module, "lora_dropout", None)
-            for name, la in lora_a_dict.items():
-                if type(la) is nn.Linear and la.bias is None and _ok_cuda(la.weight):
-                    if lora_dev is None:
-                        lora_dev, lora_dt = la.weight.device, la.weight.dtype
-                    if 1 <= la.out_features <= _MAX_RANK:
-                        lora_ranks.add(int(la.out_features))
-                    lora_unaligned_k |= la.in_features > 0 and la.in_features % 16 != 0
-                    if isinstance(drop_dict, nn.ModuleDict) and name in drop_dict:
-                        dropout_modes.add(False)
-                        if type(d := drop_dict[name]) is nn.Dropout and float(d.p) > 0.0:
-                            dropout_modes.add(True)
-
-    device, dtype = (base_dev, base_dt) if base_dev is not None else (lora_dev, lora_dt)
-    if device is None or dtype is None:
-        return
-    extra_norm = tuple(d for d in sorted(norm_dtypes, key=str) if d != dtype)
-    with torch.no_grad():
+            norm_dtypes.add(w.dtype)
+        if isinstance(bank := getattr(module, "lora_A", None), nn.ModuleDict):
+            w, drops = getattr(module, "weight", None), getattr(module, "lora_dropout", None) or {}
+            for name, a in bank.items():
+                if type(a) is not nn.Linear or a.bias is not None or not supported(a.weight):
+                    continue
+                if not 1 <= a.out_features <= _MAX_RANK:
+                    continue
+                # Autocast projects FP32 adapter weights in the frozen base dtype.
+                weight = w if supported(w) else a.weight
+                drop = name not in drops or getattr(drops[name], "p", 0.0) > 0.0
+                adapters[weight.device, weight.dtype].append(
+                    (path.rpartition(".")[0], a.in_features, a.out_features, drop)
+                )
+    if not adapters and base is not None:
+        adapters[base.device, base.dtype] = []
+    for (device, dtype), entries in adapters.items():
+        siblings = defaultdict(list)
+        for owner, width, rank, _ in entries:
+            siblings[owner, width].append(rank)
+        max_n = min(_MAX_BRANCHES, max(map(len, siblings.values()), default=_MAX_BRANCHES))
+        ranks = tuple(sorted({r for _, _, r, _ in entries})) or _DEFAULT_WARMUP_RANKS
+        # Mixed ranks can change both EVEN_R and individual stride specializations.
+        mixed = {
+            group
+            for bank in siblings.values()
+            if len(set(bank)) > 1
+            for n in range(2, max_n + 1)
+            for group in combinations(bank, n)
+            if len(set(group)) > 1
+        }
+        # Packed gate/up sources stride by 2*K, so K=8 mod 16 has its own alignment class.
+        widths = {1 if k == 1 else (64 if k % 16 == 0 else 72 if k % 8 == 0 else 65) for _, k in siblings}
         warm_lora_dropout_linear(
             device,
             dtype,
-            branch_counts=_DEFAULT_WARMUP_BRANCH_COUNTS,
-            ranks=tuple(sorted(lora_ranks)) if lora_ranks else _DEFAULT_WARMUP_RANKS,
-            dropout_modes=tuple(sorted(dropout_modes)) if dropout_modes else (False, True),
-            k_values=(64, 65) if (lora_unaligned_k if lora_ranks else base_unaligned_k) else (64,),
-            **({"norm_weight_dtypes": (dtype, *extra_norm)} if extra_norm else {}),
+            branch_counts=tuple(range(1, max_n + 1)),
+            ranks=ranks,
+            dropout_modes=(False, True) if not entries or any(e[-1] for e in entries) else (False,),
+            k_values=tuple(sorted(widths)) or ((64, 65) if unaligned else (64,)),
+            _mixed_ranks=tuple(sorted(mixed)),
+            norm_weight_dtypes=(dtype, *sorted(norm_dtypes - {dtype}, key=str)),
         )

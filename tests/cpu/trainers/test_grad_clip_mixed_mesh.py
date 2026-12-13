@@ -3,6 +3,7 @@
 It would skip the global norm over EP/TP/FSDP groups, the deferred EP sweep and the TP-replicated sync."""
 
 from types import SimpleNamespace
+from unittest.mock import patch
 
 import pytest
 import torch
@@ -75,36 +76,19 @@ def test_premise_hf_alone_takes_its_own_branch_on_mixed_grads(mixed_grads):
     assert me.accelerator.clip_calls == []
 
 
-@pytest.mark.parametrize(
-    ("dist_type", "accelerate_fsdp"),
-    [
-        (DistributedType.FSDP, False),
-        (DistributedType.DEEPSPEED, False),
-        (DistributedType.XLA, False),
-        (DistributedType.MULTI_GPU, True),
-    ],
-    ids=["fsdp", "deepspeed", "xla", "accelerate_manages_fsdp"],
-)
-def test_clip_grad_norm_delegates_to_super_under_framework_managed_distributed_types(dist_type, accelerate_fsdp):
-    delegated = []
+_DELEGATE = (DistributedType.FSDP, DistributedType.DEEPSPEED, DistributedType.XLA)
+_MANAGED = ((DistributedType.MULTI_GPU, True, False), (DistributedType.MULTI_GPU, False, True))
 
-    class _RecordingBase:
-        def _clip_grad_norm(self, model):
-            delegated.append(model)
-            return torch.tensor(3.0)
 
-    class _ComposedDelegate(GradientClippingMixin, _RecordingBase):
-        pass
-
-    me = _trainer(_ComposedDelegate)
+@pytest.mark.parametrize("dist_type,managed,fp16", [*((dt, False, False) for dt in _DELEGATE), *_MANAGED])
+def test_clip_delegates_to_trainer(dist_type, managed, fp16):
+    me = _trainer(_Composed)
     me.accelerator.distributed_type = dist_type
-    me._accelerate_manages_fsdp = accelerate_fsdp
-
-    result = me._clip_grad_norm(me.model)
-
-    assert delegated == [me.model]
-    assert me.accelerator.clip_calls == []
-    assert float(result) == 3.0
+    me._accelerate_manages_fsdp, me.args.fp16 = managed, fp16
+    with patch.object(_HFBase, "_clip_grad_norm", autospec=True, return_value=torch.tensor(3.0)) as delegated:
+        assert me._clip_grad_norm(me.model) == 3
+        delegated.assert_called_once_with(me, me.model)
+    assert not me.accelerator.clip_calls
 
 
 if __name__ == "__main__":

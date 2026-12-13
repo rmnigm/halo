@@ -1,656 +1,347 @@
-#!/usr/bin/env python
-"""CPU eager fallback, gradcheck, dense packing parity, warmup, patches, and env toggles for Muse Glimmer kernels."""
+"""Muse Glimmer eager math, activation producers, packed PEFT lifecycle and patched dispatch."""
 
-from __future__ import annotations
-
-import copy
-import functools
-import inspect
-from types import SimpleNamespace
+from copy import deepcopy
+from functools import partial
+from inspect import signature
+from operator import attrgetter
 from unittest.mock import patch
 
 import pytest
 import torch
 from peft import LoraConfig, get_peft_model
-from safetensors.torch import load_file as st_load
-from safetensors.torch import save_file as st_save
+from safetensors.torch import load_file, save_file
+from torch import nn
 from torch.distributed.fsdp import FSDPModule
-from transformers.integrations import flash_attention as fa_mod
-from transformers.models.muse_glimmer import modeling_muse_glimmer
+from transformers.integrations import flash_attention as fa
 
-import halo.env as _env
-from halo.kernels import frozen_lora_linear as _fl
-from halo.kernels import fused_glu as _fg
-from halo.kernels import muse_glimmer as _mk
-from halo.kernels.frozen_lora_linear import FrozenLinearWithLoRA
-from halo.kernels.lora_dropout_linear import (
-    X_SRC_CENTERED_RMSNORM,
-    X_SRC_PACKED_SILU_MUL,
-    X_SRC_PACKED_SILU_MUL_FP8,
-    X_SRC_SIGMOID_MUL,
-)
+from halo import env
+from halo.kernels import frozen_lora_linear as fl
+from halo.kernels import lora_dropout_linear as lora
+from halo.kernels import muse_glimmer as mk
 from halo.kernels.muse_glimmer_head import _SPARSE_COMPACTION_MIN_TOKENS
-from halo.models import packed_lora as _pl
-from halo.models.families import muse_glimmer as _mg
-from tests.common.tiny_models import TINY_DENSE_FAMILIES, tiny_family_model
+from halo.models import packed_lora as pl
+from halo.models.families import muse_glimmer as mg
+from tests.common import muse_glimmer_fixtures as fx
+from tests.common.triton_inspection import assert_bytes
 
-_close, _gc = torch.testing.assert_close, torch.autograd.gradcheck
-_P_MLP, _P_ATTN = _mg._PACKED_MLP_ATTR, _mg._PACKED_ATTN_ATTR
-_res, _fwd = _pl.resolve_packable_projections, _pl.forward_packed_projections
-
-
-def _f64(*shape: int, grad: bool = True, scale: float = 1.0) -> torch.Tensor:
-    return (torch.randn(*shape, dtype=torch.float64) * scale).requires_grad_(grad)
-
-
-def _ref_rms(x: torch.Tensor, w: torch.Tensor, eps: float) -> torch.Tensor:
-    wd = torch.float64 if x.dtype == torch.float64 else torch.float32
-    xf = x.to(wd)
-    return ((xf * torch.rsqrt(xf.pow(2).mean(dim=-1, keepdim=True) + eps)) * (1.0 + w.to(wd))).to(x.dtype)
-
-
-def _ref_qk(q, k, cos, sin, eps, scale, *, head_first=True):
-    wd = torch.float64 if q.dtype == torch.float64 else torch.float32
-    qf, kf = q.to(wd), k.to(wd)
-    uq = qf * torch.rsqrt(qf.pow(2).mean(dim=-1, keepdim=True) + eps) * scale
-    uk = kf * torch.rsqrt(kf.pow(2).mean(dim=-1, keepdim=True) + eps)
-    if cos is not None and sin is not None:
-        cf, sf, h = cos.to(wd).unsqueeze(2), sin.to(wd).unsqueeze(2), q.shape[-1] // 2
-        uq = uq * cf + torch.cat((-uq[..., h:], uq[..., :h]), dim=-1) * sf
-        uk = uk * cf + torch.cat((-uk[..., h:], uk[..., :h]), dim=-1) * sf
-    out = (uq.transpose(1, 2), uk.transpose(1, 2)) if head_first else (uq, uk)
-    return out[0].to(q.dtype), out[1].to(k.dtype)
-
-
-def _unique_bytes(module: torch.nn.Module, extra: tuple[torch.Tensor, ...] = ()) -> int:
-    return sum(
-        {t.untyped_storage().data_ptr(): t.untyped_storage().nbytes() for t in (*module.parameters(), *extra)}.values()
-    )
-
-
-def _fp8_producer(kind: str, values, *, fused: bool):
-    if kind == "norm":
-        x, w = values
-        y, rstd, *rest = (
-            _mk.centered_rms_norm_with_fp8(x, w, 1e-5) if fused else _mk.centered_rms_norm_with_rstd(x, w, 1e-5)
-        )
-        return (y,), tuple(rest) or None, (X_SRC_CENTERED_RMSNORM, x, w, rstd)
-    if kind == "sandwich":
-        x, residual, w, w_pre = values
-        fn = _mk.fused_post_norm_add_pre_norm_with_fp8 if fused else _mk.fused_post_norm_add_pre_norm_with_rstd
-        h, y, rstd, *rest = fn(x, residual, w, 1e-8, w_pre, 1e-5)
-        return (h, y), tuple(rest) or None, (X_SRC_CENTERED_RMSNORM, h, w_pre, rstd)
-    if kind == "sigmoid":
-        x, gate = values
-        y, *rest = _mk.sigmoid_mul_with_fp8(x, gate) if fused else (_mk.sigmoid_mul(x, gate),)
-        return (y,), tuple(rest) or None, (X_SRC_SIGMOID_MUL, x, gate)
-    (packed,) = values
-    y, *rest = _mk.packed_silu_mul_with_fp8(packed) if fused else (_fg.GluCombine.silu().packed(packed),)
-    return (y,), tuple(rest) or None, (X_SRC_PACKED_SILU_MUL, packed)
-
-
-def _fp8_inputs(kind: str, width: int, *, nonfinite: bool) -> tuple[torch.Tensor, ...]:
-    gen = torch.Generator().manual_seed(83)
-    x = torch.randn(6, width, generator=gen, dtype=torch.bfloat16)
-    other = torch.randn(6, width, generator=gen, dtype=torch.bfloat16)
-    w = torch.randn(width, generator=gen, dtype=torch.bfloat16) * 0.1
-    x[1].zero_()
-    if nonfinite:
-        x[2, -1], x[3, 0], x[4, -1] = float("nan"), float("inf"), -float("inf")
-    if kind == "norm":
-        return x, w
-    if kind == "sandwich":
-        other[1].zero_()
-        return x, other, w, w.clone()
-    return (x, other) if kind == "sigmoid" else (torch.cat((other, x), dim=-1),)
-
-
-def _assert_bytes(a: torch.Tensor, b: torch.Tensor) -> None:
-    assert a.shape == b.shape and a.dtype == b.dtype
-    assert torch.equal(a.contiguous().reshape(-1).view(torch.uint8), b.contiguous().reshape(-1).view(torch.uint8))
+BF16 = torch.bfloat16
+_MLP, _ATTN = mg._PACKED_MLP_ATTR, mg._PACKED_ATTN_ATTR
+_resolve = partial(pl.resolve_packable_projections, require_cuda=False)
+_zeros = partial(torch.zeros, dtype=BF16)
+_double = partial(torch.randn, dtype=torch.float64, requires_grad=True)
+_close = torch.testing.assert_close
+_layers = attrgetter("model.language_model.layers")
 
 
 @pytest.mark.parametrize("kind", ["norm", "sandwich", "sigmoid", "silu"])
-def test_fp8_producer_cpu_fallback_nonfinite_and_empty(kind):
-    values = tuple(t.requires_grad_(True) for t in _fp8_inputs(kind, 31, nonfinite=False))
-    refs = tuple(t.detach().clone().requires_grad_(True) for t in values)
-    outputs, pair, _ = _fp8_producer(kind, values, fused=True)
-    expected, _, _ = _fp8_producer(kind, refs, fused=False)
-    for out, ref in zip(outputs, expected, strict=True):
-        _assert_bytes(out, ref)
-    q, scale = _fl.quantize_rowwise_fp8(expected[-1])
-    _assert_bytes(pair[0], q)
-    _assert_bytes(pair[1], scale)
-    assert not pair[0].requires_grad and not pair[1].requires_grad
-    grads = tuple(torch.ones_like(out) for out in outputs)
-    torch.autograd.backward(outputs, grads)
-    torch.autograd.backward(expected, grads)
-    for value, ref in zip(values, refs, strict=True):
-        _assert_bytes(value.grad, ref.grad)
-
-    nf_out, nf_pair, _ = _fp8_producer(kind, _fp8_inputs(kind, 31, nonfinite=True), fused=True)
-    nf_exp, _, _ = _fp8_producer(kind, _fp8_inputs(kind, 31, nonfinite=True), fused=False)
-    for actual, ref in zip((*nf_out, *nf_pair), (*nf_exp, *_fl.quantize_rowwise_fp8(nf_exp[-1])), strict=True):
-        _assert_bytes(actual, ref)
-    assert torch.isnan(nf_pair[0][2].float()).all() and torch.isnan(nf_pair[1][2]).all()
-
-    e_out, e_pair, _ = _fp8_producer(
-        kind, tuple(t[:0] if t.ndim == 2 else t for t in _fp8_inputs(kind, 31, nonfinite=False)), fused=True
-    )
-    assert all(out.shape == (0, 31) for out in e_out) and e_pair[0].shape == (0, 31) and e_pair[1].shape == (0, 1)
+@pytest.mark.parametrize("case", ["finite", "nonfinite", "empty"])
+def test_fp8_producer(kind, case):
+    values = fx.fp8_inputs(kind, 31, nonfinite=case == "nonfinite")
+    values = tuple(t[:0] if case == "empty" and t.ndim == 2 else t.requires_grad_(case == "finite") for t in values)
+    refs = deepcopy(values)
+    out, pair, _ = fx.fp8_producer(kind, values, fused=True)
+    ref, _, _ = fx.fp8_producer(kind, refs, fused=False)
+    assert not any(t.requires_grad for t in pair)
+    assert_bytes((*out, *pair), (*ref, *fl.quantize_rowwise_fp8(ref[-1].detach())))
+    if case == "empty":
+        assert all(t.shape == (0, 31) for t in (*out, pair[0])) and pair[1].shape == (0, 1)
+    elif case == "nonfinite":
+        assert all(torch.isnan(t[2].float()).all() for t in pair)
+    else:
+        torch.autograd.backward(out + ref, tuple(map(torch.ones_like, out + ref)))
+        assert_bytes((a.grad for a in values), (b.grad for b in refs))
 
 
-def test_fp8_saved_and_inplace_guards():
-    x = torch.zeros(2, 16, dtype=torch.bfloat16)
-    weight = _fl.FrozenFP8Weight.from_tensor(torch.zeros(16, 16, dtype=torch.bfloat16))
+def test_fp8_saved_guards(monkeypatch):
+    x, w = _zeros(2048, 16, requires_grad=True), _zeros(16)
+    fw, train = fl.FrozenFP8Weight.from_tensor(_zeros(16, 16)), w.clone().requires_grad_()
     with pytest.raises(ValueError, match="CUDA"):
-        _fl.fp8_rowwise_forward(x, weight, prequant_fp8=_fl.quantize_rowwise_fp8(x))
+        fl.fp8_rowwise_forward(x[:2], fw, fl.quantize_rowwise_fp8(x[:2].detach()))
     for shape in ((), (3,), (2, 0), (2, 65538), (2, 16)):
         with pytest.raises(ValueError, match="even last dimension|CUDA BF16/FP16"):
-            _mk.packed_silu_mul_with_fp8_saved(torch.zeros(shape, dtype=torch.bfloat16))
-    for dtype in (torch.float32, torch.float64):
-        with (
-            patch.object(_mk, "_can_run_triton", return_value=True),
-            pytest.raises(ValueError, match="CUDA BF16/FP16"),
-        ):
-            _mk.packed_silu_mul_with_fp8_saved(torch.zeros(2, 16, dtype=dtype))
-    for width in (0, 1, 127, 19968, 32768, 32769):
-        gu = torch.empty(0, 2 * width, dtype=torch.bfloat16)
-        assert not _mk.supports_fp8_saved_gate_up(gu)
-        with patch.object(_mk, "_can_run_triton", return_value=True):
-            assert _mk.supports_fp8_saved_gate_up(gu) == (0 < width <= 32768)
-
-    w_fr, w_tr = torch.zeros(16, dtype=torch.bfloat16), torch.zeros(16, dtype=torch.bfloat16, requires_grad=True)
-    x_hat = torch.zeros(2048, 16, dtype=torch.bfloat16)
-    assert not _mk._can_save_fp8_norm_hat(x_hat, w_fr, 16)
-    with (
-        patch.object(torch.Tensor, "is_cuda", True),
-        patch.object(_mk, "supports_frozen_fp8_device", return_value=True),
-    ):
-        assert _mk._can_save_fp8_norm_hat(x_hat, w_fr, 16) and not _mk._can_save_fp8_norm_hat(x_hat[:2047], w_fr, 16)
-        assert not _mk._can_save_fp8_norm_hat(x_hat, w_tr, 16)
-        assert not _mk._can_save_fp8_norm_hat(x_hat.float(), w_fr, 16) and not _mk._can_save_fp8_norm_hat(
-            x_hat, w_fr, 0
-        )
+            mk.packed_silu_mul_with_fp8_saved(_zeros(shape))
+    gates = [_zeros(0, 2 * width) for width in (0, 1, 127, 19968, 32768, 32769)]
+    assert not any(map(mk.supports_fp8_saved_gate_up, gates))
+    with patch.object(mk, "_can_run_triton", return_value=True):
+        assert list(map(mk.supports_fp8_saved_gate_up, gates)) == [False, True, True, True, True, False]
+        for dt in (torch.float32, torch.float64):
+            with pytest.raises(ValueError, match="CUDA BF16/FP16"):
+                mk.packed_silu_mul_with_fp8_saved(torch.zeros(2, 16, dtype=dt))
+    save, fuse = mk._can_save_fp8_norm_hat, mk.can_fuse_norm_nvfp4_bwd
+    assert not save(x, w, 16) and not fuse(x, w, fw)
+    for name in ("supports_frozen_fp8_device", "supports_frozen_nvfp4_device", "fp8_weight_uses_nvfp4_bwd"):
+        monkeypatch.setattr(mk, name, lambda _: True)
+    with patch.object(torch.Tensor, "is_cuda", True):
+        for a, b in ((x, w), (x[:-1], w), (x, train), (x.float(), w)):
+            assert save(a, b, 16) == fuse(a, b, fw) == (a is x and b is w)
+        assert not save(x, w, 0) and not fuse(x, w, fw, train)
         with torch.no_grad():
-            assert not _mk._can_save_fp8_norm_hat(x_hat, w_fr, 16)
-            assert _mk._can_save_fp8_norm_hat(x_hat, w_fr, 16, grad_enabled=True)
-        with _env.env_pinned("HALO_FROZEN_FP8_BASE", "0"):
-            assert not _mk._can_save_fp8_norm_hat(x_hat, w_fr, 16)
+            assert not save(x, w, 16) and save(x, w, 16, grad_enabled=True)
+        with env.env_pinned("HALO_FROZEN_FP8_BASE", "0"):
+            assert not save(x, w, 16)
 
-    qkvg_dims, qkvg = (32, 16, 16, 32), torch.zeros(1, 4, 96, dtype=torch.bfloat16)
-    cos, sin = torch.ones(1, 4, 16, dtype=torch.bfloat16), torch.zeros(1, 4, 16, dtype=torch.bfloat16)
-    assert not _mk.can_fuse_qkvg_norm_rope_inplace(qkvg, cos, sin, head_dim=16, qk_scale_factor=3.87)
+
+def test_qkvg_guards():
+    x, c, s = _zeros(1, 4, 96), torch.ones(1, 4, 16, dtype=BF16), _zeros(1, 4, 16)
+    fuse = partial(mk.can_fuse_qkvg_norm_rope_inplace, head_dim=16, qk_scale_factor=3.87)
+    split = partial(mk.qkvg_split_norm_rope_inplace, eps=1e-5, qkvg_dims=(32, 16, 16, 32), **fuse.keywords)
+    assert not fuse(x, c, s)
     with pytest.raises(ValueError, match="contiguous CUDA BF16/FP16"):
-        _mk.qkvg_split_norm_rope_inplace(qkvg, cos, sin, 1e-5, 3.87, qkvg_dims=qkvg_dims, head_dim=16)
-    with patch.object(_mk, "_can_run_triton", return_value=True):
-        assert _mk.can_fuse_qkvg_norm_rope_inplace(qkvg, cos, sin, head_dim=16, qk_scale_factor=3.87)
-        assert _mk.can_fuse_qkvg_norm_rope_inplace(qkvg, None, None, head_dim=16, qk_scale_factor=3.87)
-        assert not _mk.can_fuse_qkvg_norm_rope_inplace(qkvg.float(), cos, sin, head_dim=16, qk_scale_factor=3.87)
-        assert not _mk.can_fuse_qkvg_norm_rope_inplace(qkvg[..., ::2], cos, sin, head_dim=16, qk_scale_factor=3.87)
-        assert not _mk.can_fuse_qkvg_norm_rope_inplace(
-            qkvg, cos.clone().requires_grad_(True), sin, head_dim=16, qk_scale_factor=3.87
-        )
+        split(x, c, s)
+    with patch.object(mk, "_can_run_triton", return_value=True):
+        assert fuse(x, c, s) and fuse(x, None, None)
+        assert not fuse(x.float(), c, s) and not fuse(x[..., ::2], c, s) and not fuse(x, c.clone().requires_grad_(), s)
         with pytest.raises(ValueError, match="incompatible"):
-            _mk.qkvg_split_norm_rope_inplace(qkvg, cos, sin, 1e-5, 3.87, qkvg_dims=(32, 32, 16, 32), head_dim=16)
-        empty_qkvg = torch.empty(1, 0, 96, dtype=torch.bfloat16, requires_grad=True)
-        e_outs = _mk.qkvg_split_norm_rope_inplace(empty_qkvg, None, None, 1e-5, 3.87, qkvg_dims=qkvg_dims, head_dim=16)
-        assert [t.shape for t in e_outs] == [(1, 0, 2, 16), (1, 0, 1, 16), (1, 0, 1, 16), (1, 0, 32)]
-        assert all(t._base is None for t in e_outs)
-
-    fw16, x_big = (
-        _fl.FrozenFP8Weight.from_tensor(torch.zeros(16, 16, dtype=torch.bfloat16)),
-        torch.zeros(2048, 16, dtype=torch.bfloat16, requires_grad=True),
-    )
-    assert not _mk.can_fuse_norm_nvfp4_bwd(x_big, w_fr, fw16)
-    with (
-        patch.object(torch.Tensor, "is_cuda", True),
-        patch.object(_mk, "supports_frozen_nvfp4_device", return_value=True),
-        patch.object(_mk, "fp8_weight_uses_nvfp4_bwd", return_value=True),
-    ):
-        assert _mk.can_fuse_norm_nvfp4_bwd(x_big, w_fr, fw16) and not _mk.can_fuse_norm_nvfp4_bwd(
-            x_big[:2047], w_fr, fw16
-        )
-        assert not _mk.can_fuse_norm_nvfp4_bwd(x_big, w_tr, fw16) and not _mk.can_fuse_norm_nvfp4_bwd(
-            x_big, w_fr, fw16, w_tr
-        )
+            split(x, c, s, qkvg_dims=(32, 32, 16, 32))
+        out = split(_zeros(1, 0, 96, requires_grad=True), None, None)
+        assert [t.shape for t in out] == [(1, 0, 2, 16), (1, 0, 1, 16), (1, 0, 1, 16), (1, 0, 32)]
+        assert all(t._base is None for t in out)
 
 
 @pytest.mark.parametrize("case", ["flag_off", "cpu", "owner_hook", "projection_hook", "trainable", "fp8_off"])
 def test_fp8_consumer_guards(case):
-    owner = torch.nn.Module()
-    owner.proj = torch.nn.Linear(64, 32, bias=False, dtype=torch.bfloat16)
-    owner.proj.weight.requires_grad_(case == "trainable")
-    hook = (
-        (owner if case == "owner_hook" else owner.proj).register_forward_hook(lambda *_a: None)
-        if "hook" in case
-        else None
-    )
-    try:
-        with (
-            patch.object(torch.Tensor, "is_cuda", case != "cpu"),
-            _env.env_pinned("HALO_MUSE_GLIMMER_KERNELS", "0" if case == "flag_off" else "1"),
-            _env.env_pinned("HALO_FROZEN_FP8_BASE", "0" if case == "fp8_off" else "1"),
-            patch.object(
-                _mg, "resolve_packable_projections", wraps=functools.partial(_res, require_cuda=False)
-            ) as resolve,
-        ):
-            assert (
-                _mg._resolve_fp8_consumer(
-                    owner, "_halo_test_fp8", (owner.proj,), torch.zeros(2, 64, dtype=torch.bfloat16)
-                )
-                is None
-            )
-            assert resolve.call_count == int(case in ("projection_hook", "trainable"))
-    finally:
-        if hook is not None:
-            hook.remove()
+    owner = nn.ModuleDict({"proj": nn.Linear(64, 32, bias=False, dtype=BF16)}).requires_grad_(case == "trainable")
+    if "hook" in case:
+        (owner if case == "owner_hook" else owner.proj).register_forward_hook(lambda *_: None)
+    with (
+        patch.object(torch.Tensor, "is_cuda", case != "cpu"),
+        env.env_pinned("HALO_MUSE_GLIMMER_KERNELS", str(int(case != "flag_off"))),
+        env.env_pinned("HALO_FROZEN_FP8_BASE", str(int(case != "fp8_off"))),
+        patch.object(mg, "resolve_packable_projections", wraps=_resolve) as resolve,
+    ):
+        assert mg._resolve_fp8_consumer(owner, "_fp8", (owner.proj,), _zeros(2, 64)) is None
+        assert resolve.call_count == int(case in ("projection_hook", "trainable"))
 
 
-@pytest.mark.parametrize("has_fp8_consumer", [False, True])
-@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16, torch.float32])
-def test_mlp_fused_glu_and_fp8_saved_dispatch(has_fp8_consumer, dtype):
-    cls = _mg._resolve_mlp_class()
-    original = cls.forward
-    try:
-        _mg._patch_mlp()
-        model = tiny_family_model(TINY_DENSE_FAMILIES["muse_glimmer"]).to(dtype=dtype)
-        mlp = model.model.language_model.layers[0].mlp
-        x = torch.zeros(2, 3, model.config.text_config.hidden_size, dtype=dtype)
-        width = model.config.text_config.intermediate_size
-        gate_up, y = torch.zeros(6, 2 * width, dtype=dtype), torch.zeros(6, width, dtype=dtype)
-        q, scale = torch.empty_like(y, dtype=torch.float8_e4m3fn), torch.ones(6, 1)
-        gu_fp8, gu_scale = torch.empty_like(gate_up, dtype=torch.float8_e4m3fn), torch.ones(6, 2)
-        use_saved = has_fp8_consumer and dtype != torch.float32
-        fused_ret = (y, (q, scale) if has_fp8_consumer else None, (gu_fp8, gu_scale) if use_saved else None)
-        consumer = object() if has_fp8_consumer else None
-        with (
-            patch.object(torch.Tensor, "is_cuda", True),
-            patch.object(_mk, "_can_run_triton", return_value=True),
-            patch.object(_mg, "fused_glu_enabled", return_value=True),
-            patch.object(_mg, "_resolve_fp8_consumer", return_value=consumer),
-            patch.object(_mg, "run_packed_projection", side_effect=(gate_up, x)) as project,
-            patch.object(_mg, "packed_silu_mul_fused", return_value=fused_ret) as fused,
-        ):
-            assert mlp(x) is x
-        assert (
-            fused.call_args.kwargs["emit_fp8"] is has_fp8_consumer
-            and fused.call_args.kwargs["save_fp8_gu"] is use_saved
-        )
-        source = project.call_args.kwargs["x_source"]
-        assert source[0] == (X_SRC_PACKED_SILU_MUL_FP8 if use_saved else X_SRC_PACKED_SILU_MUL)
-        assert source[1] is (gu_fp8 if use_saved else gate_up) and project.call_args.kwargs["packed_info"] is consumer
-    finally:
-        cls.forward = original
+def _check(fn, ref, *inputs):
+    _close(fn(*inputs), ref, atol=1e-12, rtol=1e-12)
+    assert torch.autograd.gradcheck(fn, inputs)
 
 
-def test_eager_norms_qk_rope_sigmoid_and_lora_gradcheck():
+@pytest.mark.parametrize("train", [False, True])
+def test_norm_gradcheck(train):
     torch.manual_seed(0)
     for shape in ((2, 7, 13), (3, 16)):
-        for tw in (False, True):
-            x, w = _f64(*shape), _f64(shape[-1], grad=tw, scale=0.2)
-            out = _mk.centered_rms_norm(x, w, 1e-5)
-            _close(out, _ref_rms(x, w, 1e-5), atol=1e-12, rtol=1e-12)
-            assert (
-                _gc(lambda a, b: _mk.centered_rms_norm(a, b, 1e-5), (x, w))
-                if tw
-                else _gc(lambda a: _mk.centered_rms_norm(a, w, 1e-5), (x,))
-            )
+        x, w = _double(*shape), (_double(shape[-1], requires_grad=False) * 0.2).requires_grad_(train)
+        _check(partial(mk.centered_rms_norm, eps=1e-5), fx.ref_rms(x, w, 1e-5), x, w)
+    s, r = _double(2, 4, 15), _double(2, 4, 15)
+    wp, pre = ((_double(15, requires_grad=False) * 0.2).requires_grad_(train) for _ in range(2))
+    h = r + fx.ref_rms(s, wp, 1e-8)
+    _check(partial(mk.fused_post_norm_add, eps_post=1e-8), h, s, r, wp)
+    ref = h, fx.ref_rms(h, pre, 1e-5)
+    _check(lambda a, b, c, d: mk.fused_post_norm_add_pre_norm(a, b, c, 1e-8, d, 1e-5), ref, s, r, wp, pre)
 
-    for tw in (False, True):
-        s, r = _f64(2, 4, 15), _f64(2, 4, 15)
-        wp, wpr = _f64(15, grad=tw, scale=0.2), _f64(15, grad=tw, scale=0.2)
-        out, ref_h = _mk.fused_post_norm_add(s, r, wp, 1e-8), r + _ref_rms(s, wp, 1e-8)
-        h_mid, pre = _mk.fused_post_norm_add_pre_norm(s, r, wp, 1e-8, wpr, 1e-5)
-        _close(out, ref_h, atol=1e-12, rtol=1e-12)
-        _close(h_mid, ref_h, atol=1e-12, rtol=1e-12)
-        _close(pre, _ref_rms(ref_h, wpr, 1e-5), atol=1e-12, rtol=1e-12)
-        if tw:
-            assert _gc(lambda a, b, c: _mk.fused_post_norm_add(a, b, c, 1e-8), (s, r, wp))
-            assert _gc(lambda a, b, c, d: _mk.fused_post_norm_add_pre_norm(a, b, c, 1e-8, d, 1e-5), (s, r, wp, wpr))
-        else:
-            assert _gc(lambda a, b: _mk.fused_post_norm_add(a, b, wp, 1e-8), (s, r))
-            assert _gc(lambda a, b: _mk.fused_post_norm_add_pre_norm(a, b, wp, 1e-8, wpr, 1e-5), (s, r))
 
-    B, S, Hq, Hk, D = 2, 5, 4, 2, 8
-    for hf in (True, False):
-        for has_rope in (True, False):
-            for bcast in (False, True) if has_rope else (False,):
-                q, k = _f64(B, S, Hq, D), _f64(B, S, Hk, D)
-                ang = torch.randn(1 if bcast else B, S, D // 2, dtype=torch.float64) if has_rope else None
-                cos = torch.cat([ang.cos(), ang.cos()], dim=-1) if has_rope else None
-                sin = torch.cat([ang.sin(), ang.sin()], dim=-1) if has_rope else None
-                oq, ok = _mk.qk_norm_rope(q, k, cos, sin, 1e-5, 3.87, head_first=hf)
-                rq, rk = _ref_qk(q, k, cos, sin, 1e-5, 3.87, head_first=hf)
-                _close(oq, rq, atol=1e-12, rtol=1e-12)
-                _close(ok, rk, atol=1e-12, rtol=1e-12)
-                assert _gc(lambda a, b: _mk.qk_norm_rope(a, b, cos, sin, 1e-5, 3.87, head_first=hf), (q, k))
+@pytest.mark.parametrize("head_first", [True, False])
+@pytest.mark.parametrize("rope_batch", [0, 1, 2])
+def test_qk_gradcheck(head_first, rope_batch):
+    torch.manual_seed(0)
+    q, k = (_double(2, 5, h, 8) for h in (4, 2))
+    angle = _double(rope_batch, 5, 4, requires_grad=False).repeat(1, 1, 2)
+    rope = (angle.cos(), angle.sin()) if rope_batch else (None, None)
+    ref = fx.ref_qk(q, k, *rope, 1e-5, 3.87, head_first=head_first)
+    _check(lambda a, b: mk.qk_norm_rope(a, b, *rope, 1e-5, 3.87, head_first=head_first), ref, q, k)
 
-    res, sub, cot = _f64(2, 5, 19), _f64(2, 5, 19), _f64(2, 5, 19, grad=False)
+
+def test_eager_gradients_empty_and_invalid_inputs():
+    torch.manual_seed(0)
+    res, sub, cot = _double(2, 5, 19), _double(2, 5, 19), _double(2, 5, 19, requires_grad=False)
     snap = cot.clone()
-    (res + _mk.centered_rms_norm(sub, _f64(19, grad=False, scale=0.1), 1e-8)).backward(cot)
-    assert torch.equal(cot, snap) and torch.allclose(res.grad, snap, atol=1e-12, rtol=1e-12)
-
-    a = _f64(2, 5, 13)
-    for g in (_f64(2, 5, 13), _f64(2, 5, 32, grad=False)[..., 19:].requires_grad_(True)):
-        _close(_mk.sigmoid_mul(a, g), a * torch.sigmoid(g), atol=1e-12, rtol=1e-12)
-        assert _gc(_mk.sigmoid_mul, (a, g))
-
-    bf = torch.bfloat16
-    ex = torch.empty(2, 0, 16, dtype=bf, requires_grad=True)
-    er, w16 = torch.empty(2, 0, 16, dtype=bf, requires_grad=True), torch.zeros(16, dtype=bf, requires_grad=True)
-    assert _mk.centered_rms_norm(ex, w16, 1e-5).shape == _mk.fused_post_norm_add(ex, er, w16, 1e-8).shape == (2, 0, 16)
-    assert _mk.sigmoid_mul(ex, er).shape == _mk.fused_post_norm_add_pre_norm(ex, er, w16, 1e-8, w16, 1e-5)[0].shape
-    eq_in, ek_in = torch.empty(2, 0, 4, 8, dtype=bf), torch.empty(2, 0, 2, 8, dtype=bf)
-    ec_in = torch.empty(2, 0, 8, dtype=bf)
-    eq, ek = _mk.qk_norm_rope(eq_in, ek_in, ec_in, ec_in, 1e-5, 3.87)
-    assert eq.shape == (2, 4, 0, 8) and ek.shape == (2, 2, 0, 8)
-    for pat, fn in (
-        ("weight shape", lambda: _mk.centered_rms_norm(torch.randn(2, 16), torch.randn(15), 1e-5)),
-        (
-            "does not match",
-            lambda: _mk.fused_post_norm_add(torch.randn(2, 16), torch.randn(3, 16), torch.randn(16), 1e-8),
-        ),
-        (
-            "both cos and sin",
-            lambda: _mk.qk_norm_rope(
-                torch.randn(1, 2, 4, 8), torch.randn(1, 2, 2, 8), torch.ones(1, 2, 8), None, 1e-5, 3.87
-            ),
-        ),
-        (
-            "even head_dim",
-            lambda: _mk.qk_norm_rope(
-                torch.randn(1, 2, 4, 7), torch.randn(1, 2, 2, 7), torch.ones(1, 2, 7), torch.zeros(1, 2, 7), 1e-5, 3.87
-            ),
-        ),
-        ("does not match", lambda: _mk.sigmoid_mul(torch.randn(2, 4, 8), torch.randn(2, 4, 16))),
+    (res + mk.centered_rms_norm(sub, _double(19, requires_grad=False) * 0.1, 1e-8)).backward(cot)
+    assert torch.equal(cot, snap) and torch.equal(res.grad, snap)
+    a = _double(2, 5, 13)
+    for g in (_double(2, 5, 13), _double(2, 5, 32, requires_grad=False)[..., 19:].requires_grad_()):
+        _check(mk.sigmoid_mul, a * g.sigmoid(), a, g)
+    x, w = _double(2, 3, 6), _double(9, 6, requires_grad=False)
+    a, b, c, d = _double(2, 3, 2), _double(4, 2), _double(2, 3, 3), _double(5, 3)
+    apply = fl.FrozenLinearWithLoRA.apply
+    ref = x @ w.T + torch.cat([2 * (a @ b.T), 0.75 * (c @ d.T)], -1)
+    _check(lambda x, *args: apply(x, w, ((0, 4, 2.0), (4, 5, 0.75)), *args), ref, x, a, b, c, d)
+    out = apply(_double(2, 0, 6), w, ((0, 4, 1.5),), _double(2, 0, 2), b)
+    out.sum().backward()
+    assert out.shape == (2, 0, 9) and torch.equal(b.grad, torch.zeros_like(b))
+    x, r, w = (_zeros(shape, requires_grad=True) for shape in ((2, 0, 16), (2, 0, 16), (16,)))
+    assert mk.centered_rms_norm(x, w, 1e-5).shape == mk.fused_post_norm_add(x, r, w, 1e-8).shape == x.shape
+    assert mk.sigmoid_mul(x, r).shape == mk.fused_post_norm_add_pre_norm(x, r, w, 1e-8, w, 1e-5)[0].shape == x.shape
+    q, k, c = _zeros(2, 0, 4, 8), _zeros(2, 0, 2, 8), _zeros(2, 0, 8)
+    a, b = mk.qk_norm_rope(q, k, c, c, 1e-5, 3.87)
+    assert a.shape == (2, 4, 0, 8) and b.shape == (2, 2, 0, 8)
+    q, k, c = torch.randn(1, 2, 4, 8), torch.randn(1, 2, 2, 8), torch.ones(1, 2, 8)
+    for fn, args, why in (
+        (mk.centered_rms_norm, (torch.randn(2, 16), w[:15], 1e-5), "weight shape"),
+        (mk.fused_post_norm_add, (torch.randn(2, 16), torch.randn(3, 16), w, 1e-8), "does not match"),
+        (mk.qk_norm_rope, (q, k, c, None, 1e-5, 3.87), "both cos and sin"),
+        (mk.qk_norm_rope, (q[..., :7], k[..., :7], c[..., :7], c[..., :7], 1e-5, 3.87), "even head_dim"),
+        (mk.sigmoid_mul, (torch.randn(2, 4, 8), torch.randn(2, 4, 16)), "does not match"),
     ):
-        with pytest.raises(ValueError, match=pat):
-            fn()
-
-    xl, pw = _f64(2, 3, 6), _f64(9, 6, grad=False)
-    a0, wb0, a1, wb1 = _f64(2, 3, 2), _f64(4, 2), _f64(2, 3, 3), _f64(5, 3)
-    specs = ((0, 4, 2.0), (4, 5, 0.75))
-    ref_lora = torch.nn.functional.linear(xl, pw) + torch.cat([2.0 * (a0 @ wb0.t()), 0.75 * (a1 @ wb1.t())], dim=-1)
-    _close(FrozenLinearWithLoRA.apply(xl, pw, specs, a0, wb0, a1, wb1), ref_lora, atol=1e-12, rtol=1e-12)
-    assert _gc(lambda *ts: FrozenLinearWithLoRA.apply(ts[0], pw, specs, *ts[1:]), (xl, a0, wb0, a1, wb1))
-    wb_e = _f64(4, 2)
-    ex6 = torch.empty(2, 0, 6, dtype=torch.float64, requires_grad=True)
-    ea2 = torch.empty(2, 0, 2, dtype=torch.float64, requires_grad=True)
-    o0 = FrozenLinearWithLoRA.apply(ex6, pw, ((0, 4, 1.5),), ea2, wb_e)
-    o0.sum().backward()
-    assert o0.shape == (2, 0, 9) and torch.equal(wb_e.grad, torch.zeros_like(wb_e))
+        with pytest.raises(ValueError, match=why):
+            fn(*args)
 
 
-@pytest.mark.parametrize("lora_dropout", [0.0, 0.05], ids=["no_dropout", "dropout_0.05"])
-def test_zero_copy_packing_plain_lora_safetensors_guards_and_mixed_adapters(tmp_path, lora_dropout):
-    torch.manual_seed(11)
-    base = tiny_family_model(TINY_DENSE_FAMILIES["muse_glimmer"]).float()
-    for p in base.parameters():
-        p.requires_grad_(False)
-    layer0 = base.model.language_model.layers[0]
-    x = torch.randn(2, 6, base.config.text_config.hidden_size, requires_grad=True)
-
-    for mod, rmod, attr, names in (
-        (copy.deepcopy(layer0.mlp), layer0.mlp, _P_MLP, ("gate_proj", "up_proj")),
-        (copy.deepcopy(layer0.self_attn), layer0.self_attn, _P_ATTN, ("q_proj", "k_proj", "v_proj", "gate_proj")),
-    ):
-        projs, rprojs = tuple(getattr(mod, k) for k in names), tuple(getattr(rmod, k) for k in names)
-        before, sd_before = _unique_bytes(mod), {k: v.clone() for k, v in mod.state_dict().items()}
-        pw, dims, flags = _res(mod, attr, projs, x, require_cuda=False)
-        assert _unique_bytes(mod, (pw,)) == before and all(
-            torch.equal(v, sd_before[k]) for k, v in mod.state_dict().items()
-        )
-        _close(_fwd(x, pw, projs, dims, flags), torch.cat([p(x) for p in rprojs], dim=-1), atol=1e-5, rtol=1e-5)
-
-    if lora_dropout == 0.0:
-        save_m = copy.deepcopy(base)
-        sm = save_m.model.language_model.layers[0].mlp
-        pw_s, _, _ = _res(sm, _P_MLP, (sm.gate_proj, sm.up_proj), x, require_cuda=False)
-        sd = save_m.state_dict()
-        gk, uk = (
-            "model.language_model.layers.0.mlp.gate_proj.weight",
-            "model.language_model.layers.0.mlp.up_proj.weight",
-        )
-        ptrs = {sd[k].untyped_storage().data_ptr() for k in (gk, uk)}
-        assert len(ptrs) == 2 and pw_s.untyped_storage().data_ptr() not in ptrs
-        st_path = str(tmp_path / "plain.safetensors")
-        st_save(sd, st_path)
-        assert torch.equal(st_load(st_path)[gk], sm.gate_proj.weight)
-        save_m.save_pretrained(tmp_path / "hf")
-        assert torch.equal(
-            type(save_m).from_pretrained(tmp_path / "hf").model.language_model.layers[0].mlp.gate_proj.weight,
-            sm.gate_proj.weight,
-        )
-        save_m.cpu()
-        assert not hasattr(sm, _P_MLP) and sm.gate_proj.weight.storage_offset() == 0
-
-    pat = (
-        r".*language_model\.layers\.\d+\.(self_attn\.(q_proj|k_proj|v_proj|o_proj)|mlp\.(gate_proj|up_proj|down_proj))"
-    )
-    peft_m = get_peft_model(
-        copy.deepcopy(base), LoraConfig(r=4, lora_alpha=12, lora_dropout=lora_dropout, target_modules=pat)
-    ).train()
-    with torch.no_grad():
-        for n, p in peft_m.named_parameters():
-            if "lora_B" in n:
-                p.normal_(std=0.05)
-    ref_peft = copy.deepcopy(peft_m)
-    for mname, attr, pnames in (
-        ("mlp", _P_MLP, ("gate_proj", "up_proj")),
-        ("self_attn", _P_ATTN, ("q_proj", "k_proj", "v_proj", "gate_proj")),
-    ):
-        mod = getattr(peft_m.base_model.model.model.language_model.layers[0], mname)
-        rmod = getattr(ref_peft.base_model.model.model.language_model.layers[0], mname)
-        projs, rprojs = tuple(getattr(mod, k) for k in pnames), tuple(getattr(rmod, k) for k in pnames)
-        xr, xp = x.detach().clone().requires_grad_(True), x.detach().clone().requires_grad_(True)
-        cot = torch.randn(2, 6, sum(p.out_features for p in rprojs))
-        torch.manual_seed(1234)
-        ro = torch.cat([p(xr) for p in rprojs], dim=-1)
-        ro.backward(cot)
-        torch.manual_seed(1234)
-        pw, dims, flags = _res(mod, attr, projs, xp, require_cuda=False)
-        po = _fwd(xp, pw, projs, dims, flags)
-        po.backward(cot)
-        _close(po, ro, atol=1e-5, rtol=1e-5)
-        _close(xp.grad, xr.grad, atol=1e-5, rtol=1e-5)
-        rparams = dict(rmod.named_parameters())
-        for n, p in mod.named_parameters():
-            assert (
-                p.grad is None
-                if rparams[n].grad is None
-                else (_close(p.grad, rparams[n].grad, atol=1e-5, rtol=1e-5) or True)
-            )
-
-    if lora_dropout == 0.0:
-        mlp = peft_m.base_model.model.model.language_model.layers[0].mlp
-        projs, gp = (mlp.gate_proj, mlp.up_proj), mlp.gate_proj
-        for setup, teardown in (
-            (lambda: gp.base_layer.weight.requires_grad_(True), lambda: gp.base_layer.weight.requires_grad_(False)),
-            (gp.merge, gp.unmerge),
-            (lambda: gp.enable_adapters(False), lambda: gp.enable_adapters(True)),
-        ):
-            setup()
-            try:
-                assert _res(mlp, _P_MLP, projs, x, require_cuda=False) is None
-            finally:
-                teardown()
-        hk = gp.register_forward_hook(lambda *_a: None)
-        try:
-            assert _res(mlp, _P_MLP, projs, x, require_cuda=False) is None
-        finally:
-            hk.remove()
-        fsdp_m = copy.deepcopy(layer0.mlp)
-        fsdp_m.gate_proj.__class__ = type("FSDPLinear", (FSDPModule, type(fsdp_m.gate_proj)), {})
-        assert (
-            _pl.is_fsdp_module(fsdp_m.gate_proj)
-            and _res(fsdp_m, _P_MLP, (fsdp_m.gate_proj, fsdp_m.up_proj), x, require_cuda=False) is None
-        )
-        st_save(copy.deepcopy(peft_m).merge_and_unload().state_dict(), str(tmp_path / "merged.safetensors"))
+@pytest.mark.parametrize("dropout", [None, 0.0, 0.05])
+def test_packing_and_safetensors(tmp_path, dropout):
+    base = fx.tiny_muse(seed=11).requires_grad_(False)
+    model = base if dropout is None else fx.muse_lora(base, dropout, alpha=12)
+    layer = _layers(model if dropout is None else model.base_model.model)[0]
+    x = torch.randn(2, 6, layer.hidden_size, requires_grad=True)
+    fx.check_packed(layer.mlp, _MLP, fx.gate_up, x)
+    fx.check_packed(layer.self_attn, _ATTN, fx.qkvg, x)
+    mlp, gate = layer.mlp, layer.mlp.gate_proj
+    if dropout is None:
+        sd = model.state_dict()
+        g, u = (f"model.language_model.layers.0.mlp.{p}_proj.weight" for p in ("gate", "up"))
+        assert len({t.untyped_storage().data_ptr() for t in (sd[g], sd[u], getattr(mlp, _MLP))}) == 3
+        save_file(sd, tmp_path / "plain.safetensors")
+        assert torch.equal(load_file(tmp_path / "plain.safetensors")[g], gate.weight)
+        model.save_pretrained(tmp_path / "hf")
+        assert torch.equal(_layers(type(model).from_pretrained(tmp_path / "hf"))[0].mlp.gate_proj.weight, gate.weight)
+        model.cpu()
+        assert not hasattr(mlp, _MLP) and gate.weight.storage_offset() == 0
+        gate.__class__ = type("FSDPLinear", (FSDPModule, type(gate)), {})
+        assert pl.is_fsdp_module(gate) and _resolve(mlp, _MLP, fx.gate_up(mlp), x) is None
+    elif not dropout:
+        resolve = partial(_resolve, mlp, _MLP, fx.gate_up(mlp), x)
+        for fn, state in ((gate.base_layer.weight.requires_grad_, False), (gate.enable_adapters, True)):
+            fn(not state)
+            assert resolve() is None
+            fn(state)
+        gate.merge()
+        assert resolve() is None
+        gate.unmerge()
+        with gate.register_forward_hook(lambda *_: None):
+            assert resolve() is None
+        save_file(deepcopy(model).merge_and_unload().state_dict(), tmp_path / "merged.safetensors")
 
 
-def test_packed_multi_adapter_warmup_patches_and_env():
-    torch.manual_seed(37)
-    base = tiny_family_model(TINY_DENSE_FAMILIES["muse_glimmer"]).to(torch.bfloat16)
-    for p in base.parameters():
-        p.requires_grad_(False)
-    pat = r".*language_model\.layers\.0\.mlp\.(gate_proj|up_proj)"
-    pm = get_peft_model(copy.deepcopy(base), LoraConfig(r=4, lora_alpha=8, target_modules=pat), adapter_name="a_bf16")
-    pm.add_adapter("a_fp32", LoraConfig(r=4, lora_alpha=12, target_modules=pat))
+def test_mixed_adapter_order():
+    base = fx.tiny_muse(BF16, seed=37).requires_grad_(False)
+    config = partial(LoraConfig, r=4, target_modules=r".*language_model\.layers\.0\.mlp\.(gate_proj|up_proj)")
+    pm = get_peft_model(base, config(lora_alpha=8), adapter_name="a_bf16")
+    pm.add_adapter("a_fp32", config(lora_alpha=12))
     with torch.no_grad():
         for n, p in pm.named_parameters():
             if "lora_" in n:
-                p.normal_(std=0.1)
-                p.data = p.data.to(torch.bfloat16 if "a_bf16" in n else torch.float32)
-    mlp, hdim = pm.base_model.model.model.language_model.layers[0].mlp, base.config.text_config.hidden_size
+                p.data = p.normal_(std=0.1).to(BF16 if "a_bf16" in n else torch.float32)
+    mlp = _layers(pm.base_model.model)[0].mlp
+    ps = fx.gate_up(mlp)
     for order in (["a_bf16", "a_fp32"], ["a_fp32", "a_bf16"]):
-        for pr in (mlp.gate_proj, mlp.up_proj):
-            pr.set_adapter(order)
-        pm.train()
-        pm.zero_grad(set_to_none=True)
-        ref_mlp = copy.deepcopy(mlp)
-        xr = torch.randn(2, 5, hdim, dtype=torch.bfloat16, requires_grad=True)
-        xp = xr.detach().clone().requires_grad_(True)
-        cot = torch.randn(2, 5, mlp.gate_proj.out_features + mlp.up_proj.out_features, dtype=torch.bfloat16)
-        torch.cat([ref_mlp.gate_proj(xr), ref_mlp.up_proj(xr)], dim=-1).backward(cot)
-        pw, dims, flags = _res(mlp, _P_MLP, (mlp.gate_proj, mlp.up_proj), xp, require_cuda=False, use_fp8=False)
-        _fwd(xp, pw, (mlp.gate_proj, mlp.up_proj), dims, flags).backward(cot)
-        _close(xp.grad, xr.grad, atol=5e-2, rtol=2e-2)
+        for proj in ps:
+            proj.set_adapter(order)
+        x = torch.randn(2, 5, mlp.hidden_size, dtype=BF16, requires_grad=True)
+        ref = torch.cat([p(x) for p in deepcopy(ps)], -1)
+        out = pl.run_packed_projection(mlp, _MLP, ps, x, require_cuda=False, use_fp8=False)
+        grad = partial(torch.autograd.grad, inputs=x, grad_outputs=torch.randn_like(ref))
+        _close(grad(out), grad(ref), atol=0.05, rtol=0.02)
 
-    model = tiny_family_model(TINY_DENSE_FAMILIES["muse_glimmer"]).float()
-    seen_res, seen_gate, seen_dts = [], [], set()
-    orig_sw, orig_sg = _mk.fused_post_norm_add_pre_norm, _mk.sigmoid_mul
+
+def test_warmup_and_env():
+    model = fx.tiny_muse()
     with (
-        _env.env_pinned("HALO_FROZEN_FP8_BASE", "0"),
+        env.env_pinned("HALO_FROZEN_FP8_BASE", "0"),
         patch.object(torch.cuda, "is_available", return_value=True),
-        patch.object(_mk, "_device_supports_bf16", return_value=True),
-        patch.object(_mk, "_model_cuda_dtypes", return_value=(torch.device("cpu"), torch.float32, torch.float32)),
-        patch.object(
-            _mk, "centered_rms_norm", side_effect=lambda x, w, e: (seen_dts.add(x.dtype), x * (1.0 + w.to(x.dtype)))[1]
-        ),
-        patch.object(
-            _mk,
-            "fused_post_norm_add_pre_norm",
-            side_effect=lambda s, r, *a, **kw: (seen_res.append(r.requires_grad), orig_sw(s, r, *a, **kw))[1],
-        ),
-        patch.object(
-            _mk, "sigmoid_mul", side_effect=lambda a, g: (seen_gate.append(g.requires_grad), orig_sg(a, g))[1]
-        ),
+        patch.object(mk, "_device_supports_bf16", return_value=True),
+        patch.object(mk, "_model_cuda_dtypes", return_value=(torch.device("cpu"), torch.float32, torch.float32)),
+        patch.object(mk, "centered_rms_norm", wraps=mk.centered_rms_norm) as norm,
+        patch.object(mk, "fused_post_norm_add_pre_norm", wraps=mk.fused_post_norm_add_pre_norm) as sandwich,
+        patch.object(mk, "sigmoid_mul", wraps=mk.sigmoid_mul) as gate,
     ):
-        _mk.warm_muse_glimmer_kernels(model)
-    assert (
-        {False, True} <= set(seen_res)
-        and {False, True} <= set(seen_gate)
-        and seen_dts == {torch.float32, torch.bfloat16}
-    )
+        mk.warm_muse_glimmer_kernels(model)
+    assert all({c.args[1].requires_grad for c in spy.call_args_list} == {True, False} for spy in (sandwich, gate))
+    assert {c.args[0].dtype for c in norm.call_args_list} == {torch.float32, BF16}
+    flags = env.muse_glimmer_kernels_enabled, env.muse_glimmer_fused_head_enabled, env.frozen_fp8_base_enabled
+    for fn in (*flags, env.frozen_fp8_bwd_nvfp4_enabled):
+        for raw in ("", "0", "1"):
+            with env.env_pinned("HALO_" + fn.__name__.removesuffix("_enabled").upper(), raw):
+                assert fn() is (raw != "0")
+    assert env.DEFAULT_SELECTIVE_GC_BUDGET_FRACTION == 0.9 and _SPARSE_COMPACTION_MIN_TOKENS == 2048
 
-    dcls = modeling_muse_glimmer.MuseGlimmerTextDecoderLayer
-    orig_d, orig_p, called_o, called_s = dcls.forward, tuple(inspect.signature(dcls.forward).parameters), [], []
 
-    def spy_d(
-        self, hidden_states, position_embeddings=None, attention_mask=None, position_ids=None, cache=None, **kwargs
+@pytest.mark.parametrize("consumer", [None, object()])
+@pytest.mark.parametrize("dtype", [BF16, torch.float16, torch.float32])
+def test_mlp_dispatch_and_activation_replacement(consumer, dtype):
+    mlp = _layers(fx.tiny_muse(dtype))[0].mlp
+    x = torch.randn(2, 3, mlp.hidden_size, dtype=dtype)
+    gu = torch.zeros(6, 2 * mlp.intermediate_size, dtype=dtype)
+    save = consumer is not None and dtype != torch.float32
+    saved = (gu.to(torch.float8_e4m3fn), torch.ones(6, 2)) if save else None
+    y = gu.chunk(2, -1)[0]
+    pair = fl.quantize_rowwise_fp8(y) if consumer else None
+    with (
+        patch.object(type(mlp), "forward", type(mlp).forward),
+        patch.object(torch.Tensor, "is_cuda", True),
+        patch.object(mg, "fused_glu_enabled", return_value=True),
+        patch.object(mg, "_resolve_fp8_consumer", return_value=consumer),
+        patch.object(mg, "run_packed_projection", side_effect=(gu, x)) as project,
+        patch.object(mg, "packed_silu_mul_fused", return_value=(y, pair, saved)) as fused,
     ):
-        called_o.append(kwargs)
-        return hidden_states
+        mg._patch_mlp()
+        assert mlp(x) is x
+        flags, opts = fused.call_args.kwargs, project.call_args.kwargs
+        assert flags["emit_fp8"] is (consumer is not None) and flags["save_fp8_gu"] is save
+        kind, t, *_ = opts["x_source"]
+        assert kind == (lora.X_SRC_PACKED_SILU_MUL_FP8 if save else lora.X_SRC_PACKED_SILU_MUL)
+        assert t is (saved[0] if save else gu) and opts["packed_info"] is consumer and opts["prequant_fp8"] is pair
+        mlp.act_fn = nn.ReLU()
+        assert torch.equal(mlp(x), mlp.down_proj(mlp.gate_proj(x).relu() * mlp.up_proj(x)))
 
-    try:
-        dcls.forward = spy_d
-        _mg._patch_decoder_layer()
-        assert tuple(inspect.signature(dcls.forward).parameters) == orig_p
-        layer = model.eval().model.language_model.layers[0]
-        fx = SimpleNamespace(is_cuda=True, dtype=torch.bfloat16, device=torch.device("cpu"), data=torch.empty(0))
-        with (
-            patch.object(_mg, "_can_fuse_sandwich_norm", return_value=True),
-            patch.object(_mg, "run_sandwich_decoder_block", side_effect=lambda *a, **kw: called_s.append(1) or fx),
-        ):
-            assert layer(fx, None, None, None, None, output_attentions=False) is fx and len(called_s) == 1
-            assert (
-                layer(fx, None, None, None, None, output_attentions=True) is fx
-                and called_o[0]["output_attentions"] is True
-            )
-    finally:
-        dcls.forward = orig_d
 
-    acls = modeling_muse_glimmer.MuseGlimmerTextAttention
-    orig_a, a_orig, a_qk = acls.forward, [], []
-    try:
-        attn, cfg = model.train().model.language_model.layers[0].self_attn, model.config.text_config
-        acls.forward = lambda self, hidden_states, position_embeddings=None, attention_mask=None, **kw: (
-            a_orig.append(1),
-            (hidden_states, None),
-        )[1]
-        _mg._patch_attention()
-        x = torch.randn(1, 4, cfg.hidden_size)
-        cos, sin = torch.ones(1, 4, cfg.head_dim), torch.zeros(1, 4, cfg.head_dim)
-        with (
-            patch.object(torch.Tensor, "is_cuda", True),
-            patch.object(
-                _mg,
-                "qk_norm_rope",
-                side_effect=lambda q, k, *a, **kw: (a_qk.append(1), (q.transpose(1, 2), k.transpose(1, 2)))[1],
-            ),
-            patch.object(_mg, "sigmoid_mul", side_effect=lambda a, g: a),
-            patch.object(_mg, "resolve_packable_projections", return_value=None),
-            patch.object(_mg, "run_packed_projection", return_value=None),
-        ):
-            attn(x, position_embeddings=(cos, sin), attention_mask=None)
-            hk = attn.qk_norm.register_forward_hook(lambda *_a: None)
-            try:
-                attn(x, position_embeddings=(cos, sin), attention_mask=None)
-            finally:
-                hk.remove()
-            assert len(a_qk) == 1 and len(a_orig) == 1
-
-        q_dim, k_dim = cfg.num_attention_heads * cfg.head_dim, cfg.num_key_value_heads * cfg.head_dim
-        dims, x_bf = (q_dim, k_dim, k_dim, q_dim), x.bfloat16()
-        q_bf = torch.zeros(1, 4, cfg.num_attention_heads, cfg.head_dim, dtype=torch.bfloat16)
-        kv_bf = torch.zeros(1, 4, cfg.num_key_value_heads, cfg.head_dim, dtype=torch.bfloat16)
+def test_decoder_and_attention_dispatch():
+    layer = _layers(fx.tiny_muse())[0].eval()
+    attn, cfg = layer.self_attn, layer.config
+    x, d = torch.randn(1, 4, cfg.hidden_size), cfg.head_dim
+    rope = torch.ones(1, 4, d), torch.zeros(1, 4, d)
+    with pytest.raises(RuntimeError, match="expects"):
+        mg._verify_forward_prefix(nn.Linear, ("self", "x"), "linear", exact=True)
+    params = signature(type(layer).forward).parameters
+    with (
+        patch.object(type(layer), "forward", autospec=True, return_value=x) as old,
+        patch.object(type(attn), "forward", autospec=True, return_value=(x, None)) as original,
+        patch.object(mg, "_eligible_input", return_value=True),
+        patch.object(mg, "run_sandwich_decoder_block", return_value=x) as block,
+        patch.object(mg, "qk_norm_rope", wraps=mk.qk_norm_rope) as qk,
+    ):
+        mg._patch_decoder_layer()
+        assert tuple(signature(type(layer).forward).parameters) == tuple(params)
+        assert all(layer(x, None, None, None, None, output_attentions=b) is x for b in (False, True))
+        assert block.call_count == old.call_count == 1 and old.call_args.kwargs["output_attentions"] is True
+        mg._patch_attention()
+        attn.train()(x, rope, None)
+        with attn.qk_norm.register_forward_hook(lambda *_: None):
+            attn(x, rope, None)
+        assert qk.call_count == original.call_count == 1
+        q, k = cfg.num_attention_heads * d, cfg.num_key_value_heads * d
+        dims, xb = (q, k, k, q), x.bfloat16()
+        qt, kt = (_zeros(1, 4, n // d, d) for n in (q, k))
         attn.config._attn_implementation = "flash_attention_2"
         with (
-            patch.object(torch.Tensor, "is_cuda", True),
-            patch.object(_mg, "resolve_packable_projections", return_value=(object(), dims, (False,) * 4)),
-            patch.object(
-                _mg, "forward_packed_projections", return_value=torch.zeros(1, 4, sum(dims), dtype=torch.bfloat16)
-            ),
-            patch.object(_mg, "can_fuse_qkvg_norm_rope_inplace", return_value=True),
-            patch.object(
-                _mg,
-                "qkvg_split_norm_rope_inplace",
-                return_value=(q_bf, kv_bf, kv_bf, torch.zeros(1, 4, q_dim, dtype=torch.bfloat16)),
-            ) as qkvg_ip,
-            patch.object(_mg, "_run_bshd_flash_attention", return_value=q_bf),
-            patch.object(_mg, "_resolve_fp8_consumer", return_value=None),
-            patch.object(_mg, "sigmoid_mul", side_effect=lambda a, g: a),
-            patch.object(_mg, "run_packed_projection", return_value=x_bf),
+            patch.object(mg, "resolve_packable_projections", return_value=(object(), dims, (False,) * 4)),
+            patch.object(mg, "forward_packed_projections", return_value=_zeros(1, 4, sum(dims))),
+            patch.object(mg, "can_fuse_qkvg_norm_rope_inplace", return_value=True),
+            patch.object(mg, "qkvg_split_norm_rope_inplace", return_value=(qt, kt, kt, _zeros(1, 4, q))) as split,
+            patch.object(mg, "run_packed_projection", return_value=xb),
+            patch.object(fa, "_flash_attention_forward", return_value=qt) as flash,
         ):
-            out_attn, _ = attn(x_bf, position_embeddings=(cos.bfloat16(), sin.bfloat16()), attention_mask=None)
-        assert out_attn is x_bf and qkvg_ip.call_count == 1 and qkvg_ip.call_args.kwargs["qkvg_dims"] == dims
-    finally:
-        acls.forward = orig_a
+            assert attn(xb, tuple(t.bfloat16() for t in rope), None)[0] is xb
+            opts = split.call_args.kwargs
+            assert split.call_count == 1 and opts["qkvg_dims"] == dims and opts["_owned"]
+            attn.config._attn_implementation = "flash_attention_4"
+            attn.is_causal, attn.attention_dropout, attn.scaling, attn.layer_idx = True, 0.1, 0.25, 3
+            qkv = (torch.randn(2, 5, h, 8) for h in (4, 2, 2))
+            mg._run_bshd_flash_attention(attn.bfloat16(), *qkv, None, {"sliding_window": 128})
+            kw = flash.call_args.kwargs
+            assert (kw["query_length"], kw["dropout"], kw["sliding_window"]) == (5, 0.1, 128)
 
-    da = torch.nn.Module().train()
-    da.q_proj = torch.nn.Linear(8, 32, bias=False, dtype=torch.bfloat16)
-    da.is_causal, da.attention_dropout, da.scaling, da.layer_idx = True, 0.1, 0.25, 3
-    da.config = SimpleNamespace(_attn_implementation="flash_attention_4")
-    q, k, v, cap = torch.randn(2, 5, 4, 8), torch.randn(2, 5, 2, 8), torch.randn(2, 5, 2, 8), {}
-    with patch.object(
-        fa_mod,
-        "_flash_attention_forward",
-        side_effect=lambda q_, k_, v_, _m, **kw: (cap.update(kw=kw), torch.zeros_like(q_))[1],
-    ):
-        _mg._run_bshd_flash_attention(da, q, k, v, None, {"sliding_window": 128})
-    assert cap["kw"]["query_length"] == 5 and cap["kw"]["dropout"] == 0.1 and cap["kw"]["sliding_window"] == 128
 
-    for var, fn in (
-        ("HALO_MUSE_GLIMMER_KERNELS", _env.muse_glimmer_kernels_enabled),
-        ("HALO_MUSE_GLIMMER_FUSED_HEAD", _env.muse_glimmer_fused_head_enabled),
-        ("HALO_FROZEN_FP8_BASE", _env.frozen_fp8_base_enabled),
-        ("HALO_FROZEN_FP8_BWD_NVFP4", _env.frozen_fp8_bwd_nvfp4_enabled),
-    ):
-        for raw, exp in (("", True), ("0", False), ("1", True)):
-            with _env.env_pinned(var, raw):
-                assert fn() is exp
-    assert _env.DEFAULT_SELECTIVE_GC_BUDGET_FRACTION == 0.90 and _SPARSE_COMPACTION_MIN_TOKENS == 2048
+@pytest.mark.parametrize("accept", [False, True])
+def test_cp_attention(accept, monkeypatch):
+    layer = _layers(fx.tiny_muse())[0]
+    norm, layer.self_attn = layer.input_layernorm, nn.ModuleDict({"original_attention": layer.self_attn})
+    layer.self_attn.forward = lambda hidden_states: (hidden_states, None)
+    x = torch.randn(1, 4, layer.hidden_size)
+    monkeypatch.setattr(mg, "_can_accept_x_source", lambda _: accept)
+    monkeypatch.setattr(mg, "_can_fuse_attention", lambda *_: True)
+    with patch.object(mg, "_resolve_fp8_consumer", side_effect=AssertionError("CP owns its projections")):
+        assert torch.equal(mg._attention_input_and_forward(layer, x, {}), fx.ref_rms(x, norm.weight, norm.eps))
 
 
 if __name__ == "__main__":

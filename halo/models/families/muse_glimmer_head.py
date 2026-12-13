@@ -6,20 +6,22 @@ import dataclasses
 import functools
 import inspect
 import logging
-from typing import Any
 
 import torch
 import torch.nn as nn
 from transformers.modeling_outputs import CausalLMOutputWithPast
 from transformers.models.muse_glimmer import modeling_muse_glimmer
 
-from halo.env import muse_glimmer_fused_head_enabled
-from halo.kernels.muse_glimmer_head import fused_muse_head_loss
+from halo.env import frozen_fp8_base_enabled, muse_glimmer_fused_head_enabled
+from halo.kernels.muse_glimmer_head import fused_muse_head_loss, warm_muse_head_ce
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.head_transform import MuseHeadTransform
+from halo.models.introspection.config_access import model_type_matches
+from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.packed_lora import (
     FrozenQuantizedPackedBase,
-    has_module_hooks,
+    has_custom_forward,
+    is_plain_projection,
     resolve_packable_projections,
     restore_packed_base_weights,
 )
@@ -45,32 +47,30 @@ _HEAD_ONLY_ARGS = frozenset(
 
 
 def _can_fuse_lm_head(lm_head: nn.Module | None) -> bool:
-    return (
-        type(lm_head) is nn.Linear
-        and lm_head.bias is None
-        and type(lm_head.weight) is nn.Parameter
-        and type(lm_head.weight.data) is torch.Tensor
-        and not has_module_hooks(lm_head)
-        and lm_head.weight.is_cuda
-        and lm_head.weight.dtype in _FUSED_DTYPES
-    )
+    if not is_plain_projection(lm_head):
+        return False
+    w = lm_head.weight
+    return type(w) is nn.Parameter and type(w.data) is torch.Tensor and w.is_cuda and w.dtype in _FUSED_DTYPES
+
+
+def _warm_muse_head(model: nn.Module) -> None:
+    if not (torch.cuda.is_available() and muse_glimmer_fused_head_enabled() and frozen_fp8_base_enabled()):
+        return
+    head = getattr(model, "lm_head", None)
+    if not model_type_matches(getattr(model, "config", None), "muse_glimmer") or not _can_fuse_lm_head(head):
+        return
+    if head.weight.ndim == 2 and head.weight.dtype in (torch.float16, torch.bfloat16):
+        warm_muse_head_ce(head.weight, MuseHeadTransform.transform(model.config).softcap)
 
 
 def _shares_input_embeddings(model: nn.Module, lm_head: nn.Linear) -> bool:
     get_emb = getattr(model, "get_input_embeddings", None)
-    if (emb := get_emb() if callable(get_emb) else None) is None:
-        return False
-    hw = lm_head.weight
-    hptr = hw.untyped_storage().data_ptr() if (type(hw.data) is torch.Tensor and hw.numel() > 0) else None
+    emb = get_emb() if callable(get_emb) else None
     params = emb.parameters() if isinstance(emb, nn.Module) else (getattr(emb, "weight", None),)
+    hw = lm_head.weight
+    ptr = hw.untyped_storage().data_ptr() if hw.numel() else None
     return any(
-        w is hw
-        or (
-            hptr is not None
-            and type(w.data) is torch.Tensor
-            and w.numel() > 0
-            and w.untyped_storage().data_ptr() == hptr
-        )
+        w is hw or (ptr and type(w.data) is torch.Tensor and w.untyped_storage().data_ptr() == ptr)
         for w in params
         if w is not None
     )
@@ -79,29 +79,18 @@ def _shares_input_embeddings(model: nn.Module, lm_head: nn.Linear) -> bool:
 def _resolve_quantized_lm_head(
     model: nn.Module, lm_head: nn.Linear, hidden_states: torch.Tensor
 ) -> FrozenQuantizedPackedBase | None:
-    if _shares_input_embeddings(model, lm_head):
-        return None
-    info = resolve_packable_projections(model, _PACKED_LM_HEAD_ATTR, (lm_head,), hidden_states)
-    if info is not None and isinstance(info[0], FrozenQuantizedPackedBase):
-        return info[0]
-    if lm_head.weight.numel() == 0:
+    if not _shares_input_embeddings(model, lm_head):
+        info = resolve_packable_projections(model, _PACKED_LM_HEAD_ATTR, (lm_head,), hidden_states)
+        if info is not None and isinstance(info[0], FrozenQuantizedPackedBase):
+            return info[0]
+    if not lm_head.weight.numel():
         restore_packed_base_weights(model, _PACKED_LM_HEAD_ATTR)
     return None
 
 
-def _build_output(output_cls: type, fields: frozenset[str], outputs: object, *, loss, logits, token_accuracy):
-    res = output_cls(
-        loss=loss,
-        logits=logits,
-        **{n: getattr(outputs, n) for n in fields if n not in ("loss", "logits") and hasattr(outputs, n)},
-    )
-    if token_accuracy is not None:
-        res.token_accuracy = token_accuracy
-    return res
-
-
 def apply_muse_glimmer_head_patch() -> None:
     """Idempotent. Patch ``MuseGlimmerForConditionalGeneration.forward`` onto chunked softcapped linear CE."""
+    register_kernel_warmup(_warm_muse_head)
     model_cls = modeling_muse_glimmer.MuseGlimmerForConditionalGeneration
     if getattr(model_cls.forward, _PATCHED_ATTR, False):
         return
@@ -113,71 +102,57 @@ def apply_muse_glimmer_head_patch() -> None:
     bb_params = inspect.signature(modeling_muse_glimmer.MuseGlimmerModel.forward).parameters
     bb_var_kw = any(p.kind is inspect.Parameter.VAR_KEYWORD for p in bb_params.values())
     out_cls = getattr(modeling_muse_glimmer, "MuseGlimmerCausalLMOutputWithPast", CausalLMOutputWithPast)
-    out_fields = frozenset(f.name for f in dataclasses.fields(out_cls))
+    out_fields = tuple(f.name for f in dataclasses.fields(out_cls) if f.name not in ("loss", "logits"))
 
     @functools.wraps(orig_fwd)
     def forward(self, *args, **kwargs):
         lm_head = getattr(self, "lm_head", None)
-        if not (
-            muse_glimmer_fused_head_enabled()
-            and self.training
-            and torch.is_grad_enabled()
-            and _can_fuse_lm_head(lm_head)
-        ):
+        training = self.training and torch.is_grad_enabled()
+        if not training or not muse_glimmer_fused_head_enabled() or not _can_fuse_lm_head(lm_head):
+            if type(lm_head) is nn.Linear and has_custom_forward(lm_head) and not lm_head.weight.numel():
+                restore_packed_base_weights(self, _PACKED_LM_HEAD_ATTR)
             return orig_fwd(self, *args, **kwargs)
-        bound = orig_sig.bind(self, *args, **kwargs)
-        extra = dict(bound.arguments.get(var_kw, ())) if var_kw else {}
-
-        def _arg(name: str, default=None):
-            return bound.arguments.get(name, extra.get(name, default))
-
-        labels, shift_labels = _arg("labels"), _arg("shift_labels")
-        ltk, ret_dict = _arg("logits_to_keep", 0), _arg("return_dict")
+        bound = orig_sig.bind(self, *args, **kwargs).arguments
+        bound.pop("self")
+        if var_kw:
+            bound.update(bound.pop(var_kw, {}))
+        labels, shift_labels = bound.get("labels"), bound.get("shift_labels")
+        keep, ret_dict = bound.get("logits_to_keep", 0), bound.get("return_dict")
         if (
             (labels is None and shift_labels is None)
-            or _arg("skip_logits") is False
-            or not (isinstance(ltk, int) and not isinstance(ltk, bool) and ltk == 0)
+            or bound.get("skip_logits") is False
+            or type(keep) is not int
+            or keep != 0
             or ret_dict is False
             or (ret_dict is None and not getattr(self.config, "use_return_dict", True))
-            or _arg("use_token_scaling", False)
-            or _arg("ignore_index", -100) != -100
-            or _arg("label_smoothing", 0.0) != 0
+            or bound.get("use_token_scaling", False)
+            or bound.get("ignore_index", -100) != -100
+            or bound.get("label_smoothing", 0.0) != 0
         ):
             return orig_fwd(self, *args, **kwargs)
 
-        bb_kw: dict[str, Any] = {
-            **{n: v for n, v in bound.arguments.items() if n not in ("self", var_kw) and n not in _HEAD_ONLY_ARGS},
-            **{n: v for n, v in extra.items() if n not in _HEAD_ONLY_ARGS},
-        }
+        bb_kw = {n: v for n, v in bound.items() if n not in _HEAD_ONLY_ARGS}
         if not bb_var_kw and any(n not in bb_params for n in bb_kw):
             return orig_fwd(self, *args, **kwargs)
 
         outputs = self.model(**bb_kw)
         hidden = outputs.last_hidden_state
-        transform, n_items = MuseHeadTransform.transform(self.config), _arg("num_items_in_batch")
+        transform, n_items = MuseHeadTransform.transform(self.config), bound.get("num_items_in_batch")
+        head_args = {"labels": labels, "shift_labels": shift_labels, "num_items_in_batch": n_items}
+        fields = {n: getattr(outputs, n) for n in out_fields if hasattr(outputs, n)}
         if hidden.is_cuda and hidden.dtype in _FUSED_DTYPES:
             qb = _resolve_quantized_lm_head(self, lm_head, hidden)
+            head_args.update(output_multiplier=transform.logit_scale, softcap=transform.softcap)
             loss, acc = fused_muse_head_loss(
-                hidden,
-                lm_head.weight,
-                labels,
-                shift_labels=shift_labels,
-                output_multiplier=transform.logit_scale,
-                softcap=transform.softcap,
-                num_items_in_batch=n_items,
-                quantized_weight=qb.weight if qb is not None else None,
+                hidden, lm_head.weight, quantized_weight=qb.weight if qb else None, **head_args
             )
-            return _build_output(out_cls, out_fields, outputs, loss=loss, logits=None, token_accuracy=acc)
+            result = out_cls(loss=loss, logits=None, **fields)
+            result.token_accuracy = acc
+            return result
 
         logits = transform.project(lm_head, hidden)
-        loss = self.loss_function(
-            logits=logits,
-            labels=labels,
-            shift_labels=shift_labels,
-            vocab_size=self.config.get_text_config().vocab_size,
-            num_items_in_batch=n_items,
-        )
-        return _build_output(out_cls, out_fields, outputs, loss=loss, logits=logits, token_accuracy=None)
+        loss = self.loss_function(logits=logits, vocab_size=self.config.get_text_config().vocab_size, **head_args)
+        return out_cls(loss=loss, logits=logits, **fields)
 
     setattr(forward, _PATCHED_ATTR, True)
     patch_layer_forward(model_cls, forward)

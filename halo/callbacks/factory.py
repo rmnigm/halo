@@ -22,6 +22,7 @@ from halo.models.introspection.module_tree import media_module_names
 from halo.models.introspection.unwrapping import base_transformers_model
 from halo.models.moe.balancing import BIAS_UPDATE_MODES, BalancingMode
 from halo.models.moe.config_fields import resolve_moe_routing
+from halo.runtime.ranks import is_global_main_process
 
 logger = logging.getLogger(__name__)
 
@@ -34,48 +35,11 @@ def _metric_log_period(training_config) -> int:
 
 
 def _resolve_max_batch_tokens(training_config, max_seq_len: int | None, trainer_cls: type | None = None) -> int:
-    declared = (
-        trainer_cls.declared_row_length(training_config)
-        if trainer_cls is not None and hasattr(trainer_cls, "declared_row_length")
-        else getattr(training_config, "max_length", None)
-    )
-    seq_len = max_seq_len or declared or 0
-    batch_size = getattr(training_config, "per_device_train_batch_size", 1) or 1
-    rows_per_example = getattr(trainer_cls, "FORWARD_ROWS_PER_EXAMPLE", 1) if trainer_cls is not None else 1
-    return int(batch_size) * int(rows_per_example) * int(seq_len) if seq_len > 0 else 0
-
-
-def _is_selective_gc_eligible(
-    args,
-    training_config,
-    base_model,
-    parallelism_config: ParallelismConfig,
-    *,
-    packed_rows: bool,
-    max_tokens: int,
-    multimodal_rows: bool | None,
-    trainer_cls: type | None,
-) -> bool:
-    gc_kwargs = getattr(training_config, "gradient_checkpointing_kwargs", None) or {}
-    cfg = getattr(base_model, "config", None)
-    return (
-        selective_gc_enabled()
-        and getattr(args, "gradient_checkpointing_plan", "off") == "off"
-        and bool(getattr(training_config, "gradient_checkpointing", False))
-        and (packed_rows or max_tokens > 0)
-        and "every_n_layers" not in gc_kwargs
-        and not gc_kwargs.get("offload", False)
-        and parallelism_config.pp_size == 1
-        and getattr(parallelism_config, "ep_group_size", 1) == 1
-        and not getattr(training_config, "torch_compile", False)
-        and not getattr(training_config, "auto_find_batch_size", False)
-        and not multimodal_rows
-        and not getattr(trainer_cls, "SYNCS_TO_EXTERNAL_GENERATOR", False)
-        and torch.cuda.is_available()
-        and isinstance(base_model, torch.nn.Module)
-        and not (cfg is not None and is_looped(cfg))
-        and len(plan_layers(base_model)) > 0
-    )
+    declared = getattr(trainer_cls, "declared_row_length", None)
+    length = max_seq_len or (declared(training_config) if declared else getattr(training_config, "max_length", 0))
+    batch = getattr(training_config, "per_device_train_batch_size", 1) or 1
+    rows = getattr(trainer_cls, "FORWARD_ROWS_PER_EXAMPLE", 1)
+    return int(batch) * int(rows) * max(0, int(length or 0))
 
 
 def build_run_callbacks(
@@ -118,12 +82,10 @@ def build_run_callbacks(
     # PP stage's bare-tensor forward populate; BalancingBiasCallback emits moe/* there instead.
     if args.enable_moe_metrics and routing.routes_between_experts and balancing_mode not in BIAS_UPDATE_MODES:
         if parallelism_config.pp_size > 1:
-            logger.info(
-                "MoEMetricsCallback disabled under pipeline parallelism (pp_size="
-                f"{parallelism_config.pp_size}): stage forwards return bare tensors without "
-                "router_logits. Under PP, moe/* load metrics come from moe_balancing=bias_update, on a family "
-                "whose EP layers export the bias."
-            )
+            if is_global_main_process():
+                logger.info(
+                    "Pipeline stages return no router logits. Use moe_balancing=bias_update for PP load metrics."
+                )
         else:
             callbacks.append(
                 MoEMetricsCallback(
@@ -157,33 +119,39 @@ def build_run_callbacks(
             )
         )
 
-    base_model = base_transformers_model(model)
+    base = base_transformers_model(model)
     if (
-        offload_unused_vision_enabled()
-        and multimodal_rows is False
-        and not getattr(trainer_cls, "SYNCS_TO_EXTERNAL_GENERATOR", False)
+        multimodal_rows
+        or getattr(trainer_cls, "SYNCS_TO_EXTERNAL_GENERATOR", False)
+        or not isinstance(base, torch.nn.Module)
+    ):
+        return callbacks
+    if (
+        multimodal_rows is False
+        and offload_unused_vision_enabled()
         and generate_callback is None
-        and isinstance(base_model, torch.nn.Module)
-        and media_module_names(base_model)
+        and media_module_names(base)
     ):
         callbacks.append(UnusedMediaOffloadCallback())
 
-    max_tokens = _resolve_max_batch_tokens(training_config, max_seq_len, trainer_cls)
-    if _is_selective_gc_eligible(
-        args,
-        training_config,
-        base_model,
-        parallelism_config,
-        packed_rows=packed_rows,
-        max_tokens=max_tokens,
-        multimodal_rows=multimodal_rows,
-        trainer_cls=trainer_cls,
+    gc = getattr(training_config, "gradient_checkpointing_kwargs", None) or {}
+    if (
+        selective_gc_enabled()
+        and getattr(args, "gradient_checkpointing_plan", "off") == "off"
+        and getattr(training_config, "gradient_checkpointing", False)
+        and "every_n_layers" not in gc
+        and not gc.get("offload")
+        and parallelism_config.pp_size == 1
+        and getattr(parallelism_config, "ep_group_size", 1) == 1
+        and not getattr(training_config, "torch_compile", False)
+        and not getattr(training_config, "auto_find_batch_size", False)
+        and torch.cuda.is_available()
+        and not (getattr(base, "config", None) is not None and is_looped(base.config))
+        and plan_layers(base)
     ):
-        callbacks.append(
-            SelectiveCheckpointingCallback(
-                max_tokens=max_tokens,
-            )
-        )
+        max_tokens = _resolve_max_batch_tokens(training_config, max_seq_len, trainer_cls)
+        if packed_rows or max_tokens:
+            callbacks.append(SelectiveCheckpointingCallback(max_tokens=max_tokens))
     return callbacks
 
 

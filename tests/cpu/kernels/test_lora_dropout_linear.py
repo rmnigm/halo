@@ -1,298 +1,166 @@
-#!/usr/bin/env python
-"""CPU tests for ``halo/kernels/lora_dropout_linear.py``: support predicates, seeds, validation, eager fallback,
-``x_source`` contracts, AOT compilation for sm_90..120, SM120 zero-spill PTX checks, and warmup."""
-
-from __future__ import annotations
+"""LoRA dropout validation, deterministic seeds, launch specialization and PTX budgets."""
 
 import re
-import subprocess
+from itertools import product
+from unittest.mock import Mock
 
 import pytest
 import torch
 import torch.nn.functional as F
 import triton
-from triton.backends.compiler import GPUTarget
-from triton.compiler import ASTSource
 
-from halo.kernels import lora_dropout_linear as kernels
+from halo.kernels import lora_dropout_linear as ld
+from tests.common.triton_inspection import assert_no_spills, compile_ptx
 
-BF16, FP16, FP32 = torch.bfloat16, torch.float16, torch.float32
-_TARGETS = tuple(GPUTarget("cuda", arch, 32) for arch in (90, 100, 103, 120))
+BF16, FP16, FP32, FP8 = torch.bfloat16, torch.float16, torch.float32, torch.float8_e4m3fn
+_FWD, _DWA, _DX = ld._lora_dropout_fwd_kernel, ld._lora_dropout_dwa_kernel, ld._lora_dropout_dx_kernel
+_SOURCES = (ld.X_SRC_CENTERED_RMSNORM, ld.X_SRC_PACKED_SILU_MUL, ld.X_SRC_SIGMOID_MUL, ld.X_SRC_PACKED_SILU_MUL_FP8)
 
 
 class _ReportsCuda(torch.Tensor):
-    @property
-    def is_cuda(self) -> bool:
-        return True
+    is_cuda = True
 
 
-def _fc(t: torch.Tensor) -> torch.Tensor:
-    return t.as_subclass(_ReportsCuda)
+def _cuda(*shape, dt=BF16):
+    return torch.empty(shape, dtype=dt).as_subclass(_ReportsCuda)
 
 
-def _fe(*shape: int, dt: torch.dtype = BF16) -> torch.Tensor:
-    return _fc(torch.empty(shape, dtype=dt))
+def test_support_dx_boundaries_and_fp8_sources(monkeypatch):
+    sup, x, w = ld.supports_fused_lora_dropout_linear, _cuda(8, 64), _cuda(16, 64)
+    assert not sup(x.as_subclass(torch.Tensor), [w.as_subclass(torch.Tensor)], 0.05) and not sup(x, [w], 0.05)
+    monkeypatch.setattr(ld, "is_plain_tensor", torch.is_tensor)
+    for dt, n, p in product((BF16, FP16, FP32), (1, 2, 3), (0.0, 0.05)):
+        assert sup(_cuda(8, 64, dt=dt), [_cuda(64, 64, dt=dt) for _ in range(n)], p)
+    assert not sup(x, [w.float()]) and sup(x, [w.float()], allow_fp32_weights=True)
+    invalid = (([], 0.05), ([w] * 4, 0.05), ([_cuda(129, 64)], 0.0), ([w], -0.01), ([w], 1.0))
+    assert not any(sup(x, ws, p) for ws, p in invalid)
+    assert not sup(_cuda(2, 4, 64), [w]) and not sup(_cuda(64, 8).t(), [w])
+    with pytest.raises(ValueError, match="dx_base: expected non-overlapping rows"):
+        ld.fused_add_dropout_lora_a_dx_(x[:1].expand_as(x), [_cuda(8, 16)], [w], 0.05, [1])
+    with pytest.raises(ValueError, match="dx_base must not alias"):
+        ld.fused_add_dropout_lora_a_dx_(x, [x[:, :16]], [w], 0.05, [1])
+    for shape in ((2, 3, 0), (0, 3, 0), (0,)):
+        z = torch.empty(shape)
+        assert ld.try_view_2d_row_major(z).shape == ld.as_2d_row_major(z).shape == (z.shape[:-1].numel(), 0)
+    assert not ld.fused_dropout_lora_a_fwd(_cuda(8, 0), [_cuda(16, 0)], 0.05, [1])[0].count_nonzero()
+    gu, sc, kind = _cuda(8, 128, dt=FP8), _cuda(8, 2, dt=FP32), ld.X_SRC_PACKED_SILU_MUL_FP8
+    rms = (ld.X_SRC_CENTERED_RMSNORM, _cuda(8, 64, dt=FP8), _cuda(64), _cuda(8, dt=FP32))
+    for src in (rms, (kind, gu, sc)):
+        transform, saved = ld.prepare_x_source_for_save(x, src, True)
+        resolved = ld._resolve_dwa_x_source(None, src, x.device, BF16, 8)
+        assert transform == src[0] and resolved[:2] == (transform, 64)
+        for tensors in (saved, resolved[2 : 1 + len(src)]):
+            assert tensors[0] is src[1] and tensors[1] is src[2]
+            assert tensors[-1].shape == src[-1].shape and tensors[-1].data_ptr() == src[-1].data_ptr()
+        assert ld.prepare_x_source_for_save(x, src, False) == (ld.X_SRC_IDENTITY, ())
+    invalid = (gu.to(BF16), gu[:, :-1], _cuda(8, 256, dt=FP8)[:, ::2], torch.empty(8, 128, dtype=FP8), None)
+    bad_scales = (sc.to(BF16), sc[:, 0], _cuda(2, 8, dt=FP32).t())
+    for bad in ((gu,), *((v, sc) for v in invalid), *((gu, s) for s in bad_scales)):
+        assert ld.prepare_x_source_for_save(x, (kind, *bad), True) == (ld.X_SRC_IDENTITY, ())
+        with pytest.raises(ValueError, match="x_source"):
+            ld._resolve_dwa_x_source(None, (kind, *bad), x.device, BF16, 8)
 
 
-def _plain_cuda_mock(monkeypatch) -> None:
-    monkeypatch.setattr(kernels, "is_plain_tensor", lambda t: isinstance(t, (_ReportsCuda, torch.Tensor)))
-
-
-def test_supports_predicate_seeds_splits_and_validation(monkeypatch):
-    sup = kernels.supports_fused_lora_dropout_linear
-    x_cpu, w_cpu = torch.empty((8, 64), dtype=BF16), torch.empty((16, 64), dtype=BF16)
-    assert not sup(x_cpu, [w_cpu], p=0.05) and not sup(_fc(x_cpu), [_fc(w_cpu)], p=0.05)
-
-    _plain_cuda_mock(monkeypatch)
-    for dt in (BF16, FP16, FP32):
-        for nb in (1, 2, 3):
-            x, ws = _fe(8, 64, dt=dt), [_fe(64, 64, dt=dt) for _ in range(nb)]
-            assert sup(x, ws, p=0.0) and sup(x, ws, p=0.05)
-    x, w = _fc(x_cpu), _fc(w_cpu)
-    assert not sup(x, [_fe(16, 64, dt=FP32)], p=0.0) and sup(x, [_fe(16, 64, dt=FP32)], p=0.0, allow_fp32_weights=True)
-    for bx, bws, bp in (
-        (x, [], 0.05),
-        (x, [w] * 4, 0.05),
-        (x, [w], -0.01),
-        (x, [w], 1.0),
-        (x, [_fe(129, 64)], 0.0),
-        (_fe(2, 4, 64), [w], 0.0),
-        (_fc(torch.empty((64, 8), dtype=BF16).t()), [w], 0.0),
-    ):
-        assert not sup(bx, bws, p=bp)
-
-    g1, g2 = torch.Generator().manual_seed(12345), torch.Generator().manual_seed(12345)
-    assert kernels.sample_lora_dropout_seeds(3, generator=g1) == kernels.sample_lora_dropout_seeds(3, generator=g2)
+def test_seeds_and_splits():
+    draw = ld.sample_lora_dropout_seeds
+    assert len({draw(3, generator=torch.Generator().manual_seed(12345)) for _ in range(2)}) == 1
     torch.manual_seed(77)
-    s_a = kernels.sample_lora_dropout_seeds(2)
-    rng_state = torch.get_rng_state()
-    s_b = kernels.sample_lora_dropout_seeds(3)
-    torch.set_rng_state(rng_state)
-    assert kernels.sample_lora_dropout_seeds(3) == s_b
+    first, state, second = draw(2), torch.get_rng_state(), draw(3)
+    torch.set_rng_state(state)
+    assert draw(3) == second
     torch.manual_seed(77)
-    assert kernels.sample_lora_dropout_seeds(2) == s_a and all(0 <= v < (1 << 63) for v in s_a)
-    for raw, norm in ((0, 0), (1 << 63, -(1 << 63)), ((1 << 64) - 1, -1)):
-        assert kernels._normalize_seed(raw) == norm
-    for p, th in ((0.0, 0), (1.0, 65536), (0.05, round(0.05 * 65536))):
-        assert kernels._dropout_thresh_u16(p) == th
+    assert draw(2) == first and all(0 <= s < 1 << 63 for s in first)
+    assert list(map(ld._normalize_seed, (0, 1 << 63, (1 << 64) - 1))) == [0, -(1 << 63), -1]
+    assert list(map(ld._dropout_thresh_u16, (0.0, 1.0, 0.05))) == [0, 65536, round(0.05 * 65536)]
     for k in (4096, 6656, 19968):
-        sk, ktps = kernels._resolve_fwd_split_k(4096, k, 64, 64)
-        sm, mtps = kernels._resolve_dwa_split_m(4096, k, 64, 64)
-        assert sk >= 2 and (sk - 1) * ktps < triton.cdiv(k, 64) <= sk * ktps
-        assert (sm == 1 if k == 19968 else sm >= 2) and (sm - 1) * mtps < triton.cdiv(4096, 64) <= sm * mtps
-    assert kernels._resolve_fwd_split_k(4096, 6656, 64, 32)[0] == 4
-    assert kernels._resolve_fwd_split_k(4096, 19968, 32, 128)[0] == 4
-    assert kernels._resolve_fwd_split_k(8192, 6656, 64, 32)[0] == 1
-    assert kernels._resolve_fwd_split_k(10240, 19968, 32, 128)[0] == 1
-    assert kernels._resolve_tile_config(64, 1, BF16) == (32, 128, 64, 4, 2)
-    assert kernels._resolve_tile_config(64, 3, BF16) == (64, 32, 64, 4, 3)
-    assert kernels._resolve_tile_config(64, 1, BF16, is_dx=True) == (32, 128, 64, 8, 2)
-    assert kernels._resolve_tile_config(64, 3, BF16, is_dx=True, large_m=False) == (64, 64, 64, 4, 1)
-    assert kernels._resolve_tile_config(64, 3, BF16, is_dx=True, large_m=True) == (32, 128, 64, 8, 1)
+        sk, kt = ld._resolve_fwd_split_k(4096, k, 64, 64)
+        sm, mt = ld._resolve_dwa_split_m(4096, k, 64, 64)
+        assert sk >= 2 and (sk - 1) * kt < triton.cdiv(k, 64) <= sk * kt
+        assert (sm == 1 if k == 19968 else sm >= 2) and (sm - 1) * mt < 64 <= sm * mt
+    for k, bm, bk, long in ((6656, 64, 32, 8192), (19968, 32, 128, 10240)):
+        assert [ld._resolve_fwd_split_k(m, k, bm, bk)[0] for m in (4096, long)] == [4, 1]
+    tile = ld._resolve_tile_config
+    assert tile(64, 1, BF16) == (32, 128, 64, 4, 2) and tile(64, 3, BF16) == (64, 32, 64, 4, 3)
+    assert tile(64, 1, BF16, is_dx=True) == (32, 128, 64, 8, 2)
+    assert tile(64, 3, BF16, is_dx=True, large_m=False) == (64, 64, 64, 4, 1)
+    assert tile(64, 3, BF16, is_dx=True, large_m=True) == (32, 128, 64, 8, 1)
 
-    xe, wse = torch.randn(12, 32, requires_grad=True), [torch.randn(r, 32, requires_grad=True) for r in (8, 16)]
-    outs = kernels.fused_dropout_lora_a_group(xe, wse, p=0.5, training=False)
-    for o, wi in zip(outs, wse, strict=True):
-        torch.testing.assert_close(o, F.linear(xe, wi), atol=1e-6, rtol=1e-6)
+
+def test_eager_fallback():
+    x = torch.randn(12, 32, requires_grad=True)
+    ws = [torch.randn(r, 32, requires_grad=True) for r in (8, 16)]
+    outs = ld.fused_dropout_lora_a_group(x, ws, p=0.5, training=False)
+    torch.testing.assert_close(outs, tuple(F.linear(x, w) for w in ws), atol=1e-6, rtol=1e-6)
     sum(o.sum() for o in outs).backward()
-    assert xe.grad is not None and all(wi.grad is not None for wi in wse)
+    assert all(t.grad is not None for t in (x, *ws))
     with pytest.raises(ValueError, match="dropout probability"):
-        kernels.fused_dropout_lora_a_group(xe, wse, p=1.0, training=True)
+        ld.fused_dropout_lora_a_group(x, ws, p=1.0)
     with pytest.raises(ValueError, match="CUDA tensor"):
-        kernels.fused_dropout_lora_a_fwd(xe.detach(), [wi.detach() for wi in wse], 0.05, [1, 2])
+        ld.fused_dropout_lora_a_fwd(x, ws, 0.05, [1, 2])
 
 
-def test_fp8_gate_up_x_source_contract_and_prepare(monkeypatch):
-    _plain_cuda_mock(monkeypatch)
-    m, k, kind = 8, 64, kernels.X_SRC_PACKED_SILU_MUL_FP8
-    x = _fe(m, k)
-    gu, scales = _fe(m, 2 * k, dt=torch.float8_e4m3fn), _fe(m, 2, dt=FP32)
-    source = (kind, gu, scales)
-    resolved = kernels._resolve_dwa_x_source(None, source, gu.device, BF16, m)
-    assert resolved[:2] == (kind, k) and resolved[2] is gu and resolved[3] is scales
-    # X_SRC_CENTERED_RMSNORM also accepts CUDA row-major float8_e4m3fn x_hat_fp8 with fp32 scale.
-    xh_fp8, w_norm, xh_sc = _fe(m, k, dt=torch.float8_e4m3fn), _fe(k, dt=BF16), _fe(m, dt=FP32)
-    rms_src = (kernels.X_SRC_CENTERED_RMSNORM, xh_fp8, w_norm, xh_sc)
-    rms_kind, rms_saved = kernels.prepare_x_source_for_save(x, rms_src, True)
-    assert rms_kind == kernels.X_SRC_CENTERED_RMSNORM and rms_saved[0] is xh_fp8 and rms_saved[1] is w_norm
-    assert rms_saved[2].shape == (m,) and rms_saved[2].data_ptr() == xh_sc.data_ptr()
-    r_rms = kernels._resolve_dwa_x_source(None, rms_src, xh_fp8.device, BF16, m)
-    assert r_rms[:2] == (kernels.X_SRC_CENTERED_RMSNORM, k) and r_rms[2] is xh_fp8
-    assert r_rms[4].shape == (m,) and r_rms[4].data_ptr() == xh_sc.data_ptr()
-    saved_kind, tensors = kernels.prepare_x_source_for_save(x, source, True)
-    assert saved_kind == kind and tensors == (gu, scales)
-    assert kernels.prepare_x_source_for_save(x, source, False) == (kernels.X_SRC_IDENTITY, ())
-    for bad in (
-        (kind, gu),
-        (kind, gu.to(BF16), scales),
-        (kind, gu[:, :-1], scales),
-        (kind, _fe(m, 4 * k, dt=gu.dtype)[:, ::2], scales),
-        (kind, gu, scales.to(BF16)),
-        (kind, gu, scales[:, 0]),
-        (kind, gu, _fe(2, m, dt=FP32).t()),
-        (kind, torch.empty((m, 2 * k), dtype=gu.dtype), scales),
-        (kind, None, scales),
-    ):
-        assert kernels.prepare_x_source_for_save(x, bad, True) == (kernels.X_SRC_IDENTITY, ())
-        with pytest.raises(ValueError):
-            kernels._resolve_dwa_x_source(None, bad, gu.device, BF16, m)
+def _compile(fn, arch, n, dt=BF16, *, drop=True, flag=True, xt=0, large=False, i64=False, aligned=False):
+    opts = {"is_dx": fn is _DX, "is_dwa": fn is _DWA, "x_transform": xt, "large_m": large}
+    bm, bk, br, warps, stages = ld._resolve_tile_config(64, n, dt, **opts)
+    ce = {"NUM_BRANCHES": n, "HAS_DROPOUT": drop, "EVEN_R": True, "USE_I64_OFFSET": i64}
+    split = {_DWA: "HAS_SPLIT_M", _FWD: "HAS_SPLIT_K", _DX: "ACCUMULATE_DX"}[fn]
+    ce.update({split: flag}, BM=bm, BK=bk, BLOCK_R=br)
+    ty = {BF16: "*bf16", FP16: "*fp16", FP32: "*fp32"}[dt]
+    out = ("*fp32" if flag else ty,) * 3
+    ptrs = (ty,) * 4 + ((ty,) * 3 if fn is _DX else out)
+    if fn is _DWA:
+        ce["X_TRANSFORM"] = xt
+        src = (ty, ty, "*fp32" if xt == ld.X_SRC_CENTERED_RMSNORM else ty)
+        if xt == ld.X_SRC_PACKED_SILU_MUL_FP8:
+            src = ("*fp8e4nv", "*fp32", "*fp8e4nv")
+        ptrs = src + (ty,) * 3 + out
+    return compile_ptx(fn, arch, ptrs, ce, aligned=aligned, num_warps=warps, num_stages=stages)
 
 
-def _compile_kernel(target, kernel, dt, pty, nb, has_drop, flag, *, xt=0, i64=False, aligned=False, large_m=False):
-    bm, bk, br, warps, stages = kernels._resolve_tile_config(
-        64,
-        nb,
-        dt,
-        is_dx=kernel is kernels._lora_dropout_dx_kernel,
-        is_dwa=kernel is kernels._lora_dropout_dwa_kernel,
-        x_transform=xt,
-        large_m=large_m,
-    )
-    ce = {
-        "NUM_BRANCHES": nb,
-        "HAS_DROPOUT": has_drop,
-        "EVEN_R": True,
-        "USE_I64_OFFSET": i64,
-        "BM": bm,
-        "BK": bk,
-        "BLOCK_R": br,
-    }
-    if kernel is kernels._lora_dropout_fwd_kernel:
-        ce["HAS_SPLIT_K"], out_ty = flag, ("*fp32" if flag else pty)
-    elif kernel is kernels._lora_dropout_dwa_kernel:
-        ce["HAS_SPLIT_M"], ce["X_TRANSFORM"], out_ty = flag, xt, ("*fp32" if flag else pty)
-    else:
-        ce["ACCUMULATE_DX"], out_ty = flag, None
-    sig = {}
-    for p in kernel.params:
-        if p.name in ce:
-            sig[p.name] = "constexpr"
-        elif p.name.endswith("_ptr"):
-            is_out = out_ty and (p.name.startswith("h") or p.name.startswith("dwa"))
-            sig[p.name] = "*fp32" if (p.name == "src2_ptr" and xt == 1) else (out_ty if is_out else pty)
-            if xt == kernels.X_SRC_PACKED_SILU_MUL_FP8:
-                sig[p.name] = (
-                    "*fp8e4nv"
-                    if p.name in ("x_ptr", "src2_ptr")
-                    else ("*fp32" if p.name == "src1_ptr" else sig[p.name])
-                )
-        else:
-            sig[p.name] = p.annotation_type or "i32"
-    attrs = {
-        (kernel.arg_names.index(name),): [["tt.divisibility", 16]]
-        for name in sig
-        if aligned and (name.endswith("_ptr") or name.startswith("stride_") or name == "K")
-    }
-    compiled = triton.compile(
-        ASTSource(fn=kernel, signature=sig, constexprs=ce, attrs=attrs),
-        target=target,
-        options={"num_warps": warps, "num_stages": stages},
-    )
-    assert f'ttg.target = "cuda:{target.arch}"' in compiled.asm["ttgir"] and compiled.metadata.shared <= 98304
-    return compiled
+@pytest.mark.parametrize("arch", [90, 100, 103, 120])
+def test_compile_supported_architectures(arch):
+    for fn, (dt, n) in product((_FWD, _DX, _DWA), ((BF16, 1), (BF16, 2), (BF16, 3), (FP16, 3), (FP32, 3))):
+        _compile(fn, arch, n, dt, drop=n > 1, flag=n > 1)
+    for xt in _SOURCES:
+        _compile(_DWA, arch, 3 if xt == ld.X_SRC_CENTERED_RMSNORM else 1, xt=xt)
+    _compile(_FWD, arch, 1, flag=False, i64=True)
+    _compile(_DX, arch, 3, large=True)
 
 
-@pytest.mark.parametrize("target", _TARGETS, ids=lambda t: f"sm_{t.arch}")
-def test_kernels_compile_for_supported_architectures(target):
-    for dt, pty, variants in (
-        (BF16, "*bf16", ((1, False, False), (2, True, True), (3, True, True))),
-        (FP16, "*fp16", ((3, True, True),)),
-        (FP32, "*fp32", ((3, True, True),)),
-    ):
-        for nb, drop, flag in variants:
-            for k in (
-                kernels._lora_dropout_fwd_kernel,
-                kernels._lora_dropout_dwa_kernel,
-                kernels._lora_dropout_dx_kernel,
-            ):
-                _compile_kernel(target, k, dt, pty, nb, drop, flag)
-    for xt in (
-        kernels.X_SRC_CENTERED_RMSNORM,
-        kernels.X_SRC_PACKED_SILU_MUL,
-        kernels.X_SRC_SIGMOID_MUL,
-        kernels.X_SRC_PACKED_SILU_MUL_FP8,
-    ):
-        _compile_kernel(
-            target, kernels._lora_dropout_dwa_kernel, BF16, "*bf16", 3 if xt == 1 else 1, True, True, xt=xt
-        )
-    _compile_kernel(target, kernels._lora_dropout_fwd_kernel, BF16, "*bf16", 1, True, False, i64=True)
-    _compile_kernel(target, kernels._lora_dropout_dx_kernel, BF16, "*bf16", 3, True, True, large_m=True)
-
-
-@pytest.mark.parametrize("num_branches", (1, 2, 3))
+@pytest.mark.parametrize("n", (1, 2, 3))
 @pytest.mark.parametrize(
-    ("kernel", "x_transform", "large_m"),
-    (
-        (kernels._lora_dropout_fwd_kernel, kernels.X_SRC_IDENTITY, False),
-        (kernels._lora_dropout_dx_kernel, kernels.X_SRC_IDENTITY, False),
-        (kernels._lora_dropout_dx_kernel, kernels.X_SRC_IDENTITY, True),
-        (kernels._lora_dropout_dwa_kernel, kernels.X_SRC_IDENTITY, False),
-        (kernels._lora_dropout_dwa_kernel, kernels.X_SRC_CENTERED_RMSNORM, False),
-        (kernels._lora_dropout_dwa_kernel, kernels.X_SRC_PACKED_SILU_MUL, False),
-        (kernels._lora_dropout_dwa_kernel, kernels.X_SRC_SIGMOID_MUL, False),
-        (kernels._lora_dropout_dwa_kernel, kernels.X_SRC_PACKED_SILU_MUL_FP8, False),
-    ),
-    ids=("fwd", "dx", "dx-large-m", "dwa", "dwa-rmsnorm", "dwa-silu", "dwa-sigmoid", "dwa-silu-fp8"),
+    "fn,xt,large", [(_FWD, 0, False), (_DX, 0, False), (_DX, 0, True), *((_DWA, x, False) for x in (0, *_SOURCES))]
 )
-def test_sm120_aligned_kernels_vectorize_without_spills(tmp_path, kernel, x_transform, large_m, num_branches):
-    compiled = _compile_kernel(
-        GPUTarget("cuda", 120, 32),
-        kernel,
-        BF16,
-        "*bf16",
-        num_branches,
-        True,
-        True,
-        xt=x_transform,
-        aligned=True,
-        large_m=large_m,
-    )
-    ptx = compiled.asm["ptx"]
+def test_sm120_vectorization_and_spills(tmp_path, fn, xt, large, n):
+    ptx = _compile(fn, 120, n, xt=xt, aligned=True, large=large)
     assert re.search(r"ld\.global(?:\.[a-z]+)*\.v4\.", ptx) or re.search(
         r"cp\.async\.(?:ca|cg)\.shared\.global\s+\[[^]]+\],\s*\[[^]]+\],\s*(?:16|0x10)[,;]", ptx
     )
     assert re.search(r"st\.global(?:\.[a-z]+)*\.v4\.", ptx)
-    ptx_path = tmp_path / "kernel.ptx"
-    ptx_path.write_text(ptx)
-    res = subprocess.run(
-        [
-            triton.knobs.nvidia.ptxas.path,
-            "-v",
-            "--regAllocOptLevel=2",
-            "--gpu-name=sm_120a",
-            str(ptx_path),
-            "-o",
-            str(tmp_path / "kernel.cubin"),
-        ],
-        capture_output=True,
-        text=True,
-        check=True,
-    )
-    spills = re.findall(r"(\d+) bytes spill stores, (\d+) bytes spill loads", res.stderr)
-    assert spills and all(s == l == "0" for s, l in spills), res.stderr
+    assert_no_spills(ptx, tmp_path)
 
 
-def test_do_not_specialize_and_warmup_norm_dtype(monkeypatch):
+def test_specialization_and_warmup(monkeypatch):
     common = {"M", "oct_stride", "r0", "r1", "r2", "seed0", "seed1", "seed2", "row_offset", "thresh_u16"}
-    for kernel, req in (
-        (kernels._lora_dropout_fwd_kernel, common | {"inv_keep", "k_tiles_per_split"}),
-        (kernels._lora_dropout_dwa_kernel, common | {"scale0", "scale1", "scale2", "m_tiles_per_split"}),
-        (kernels._lora_dropout_dx_kernel, common | {"scale0", "scale1", "scale2"}),
-    ):
-        no_spec = {p.name for p in kernel.params if p.do_not_specialize}
-        assert req <= no_spec and "K" not in no_spec
+    scales, fwd = {"scale0", "scale1", "scale2"}, {"inv_keep", "k_tiles_per_split"}
+    for fn, extra in ((_FWD, fwd), (_DWA, scales | {"m_tiles_per_split"}), (_DX, scales)):
+        no_spec = {p.name for p in fn.params if p.do_not_specialize}
+        assert common | extra <= no_spec and "K" not in no_spec
 
-    _plain_cuda_mock(monkeypatch)
+    monkeypatch.setattr(torch.Tensor, "is_cuda", True)
     monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
-    fm = torch.nn.Module()
-    fm.input_layernorm = torch.nn.Module()
-    fm.input_layernorm.weight = torch.nn.Parameter(_fc(torch.zeros(64, dtype=FP32)))
-    fm.proj = torch.nn.Linear(64, 64, bias=False)
-    fm.proj.weight = torch.nn.Parameter(_fc(torch.zeros((64, 64), dtype=BF16)))
-    rec: list[dict] = []
-    monkeypatch.setattr(kernels, "warm_lora_dropout_linear", lambda dev, dt, **kw: rec.append({"dtype": dt, **kw}))
-    kernels.warm_lora_dropout_kernels(fm)
-    assert len(rec) == 1 and rec[0]["dtype"] == BF16 and rec[0]["norm_weight_dtypes"] == (BF16, FP32)
+    norm, proj = torch.nn.LayerNorm(64), torch.nn.Linear(64, 64, bias=False, dtype=BF16)
+    model, spy = torch.nn.ModuleDict({"input_layernorm": norm, "proj": proj}), Mock()
+    monkeypatch.setattr(ld, "warm_lora_dropout_linear", spy)
+    ld.warm_lora_dropout_kernels(model)
+    assert spy.call_count == 1 and spy.call_args.args[1] == BF16
+    assert spy.call_args.kwargs["norm_weight_dtypes"] == (BF16, FP32)
+    proj.lora_A = torch.nn.ModuleDict({str(r): torch.nn.Linear(64, r, bias=False) for r in (48, 64)})
+    proj.lora_dropout = torch.nn.ModuleDict({str(r): torch.nn.Identity() for r in (48, 64)})
+    ld.warm_lora_dropout_kernels(model)
+    kw = spy.call_args.kwargs
+    assert spy.call_count == 2 and spy.call_args.args[1] == BF16 and kw["ranks"] == (48, 64)
+    assert kw["branch_counts"] == (1, 2) and kw["_mixed_ranks"] == ((48, 64),) and kw["dropout_modes"] == (False,)
 
 
 if __name__ == "__main__":

@@ -6,6 +6,7 @@ import collections
 import math
 import re
 import types
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -88,7 +89,7 @@ _GLOBAL_ACCESS = re.compile(r"^\s+(?:@%p\d+\s+)?((?:ld|st)\.global[\w.]*)", re.M
 _FLOAT_OP = re.compile(r"^\s*(?:@%p\d+\s+)?((?:fma|mul|add|sub|div|sqrt|rcp|cvt|max|min|neg|abs|mad)\.[\w.]+)\s", re.M)
 _TABLE_LOADS = ("ld.global.b64", "ld.global.v2.b64", "ld.global.v4.b64", "ld.global.b32")
 _SKIP_FLAG_LOAD = "ld.global.b8"
-# (grad dtype, grad scale, _FusedUpdate.divisible, skip flag): what step() meets, two other partial alignments, and none.
+# Grad dtype, scale, _FusedUpdate.divisible and skip flag cover step(), two partial alignments and no alignment.
 _SPECIALIZATIONS = (
     ("bf16", False, (True, True, True, True, True), True),
     ("bf16", True, (False, True, True, True, True), False),
@@ -586,100 +587,61 @@ def test_fused_first_step_matches_the_eager_step_interpreted():
     assert probe_findings(_FUSED_VS_EAGER_PROBE, _FIRST_STEP_MARKER) == []
 
 
-def test_static_launch_table_cache_hits_validation_heterogeneous_hparams_and_stream_isolation(monkeypatch, capability):
-    """Cached launch tables hit on stable pointers (refreshing seeds, grad offsets, and homogeneous/heterogeneous
-    hparams), invalidate on storage swap, reject non-contiguous/mismatched shards, and isolate CUDA streams."""
+def test_launch_table_cache_refresh_and_stream_isolation(monkeypatch, capability):
     capability((12, 0))
-    pin_calls = [0]
+    seen, pins, builds = [], [], Mock(wraps=_launch_tables)
+    monkeypatch.setattr(adamw_bf16, "_launch_tables", builds)
+    monkeypatch.setattr(torch.Tensor, "pin_memory", lambda t: pins.append(t) or t)
 
-    def _spy_pin(self):
-        pin_calls[0] += 1
-        return self
+    def capture(updates, idx, hp, *_):
+        seen.append((idx[_ROW_SEED.value].tolist(), idx[_ROW_GRAD.value].tolist(), hp.clone()))
 
-    monkeypatch.setattr(torch.Tensor, "pin_memory", _spy_pin)
-    builds, orig_tables = [0], adamw_bf16._launch_tables
-
-    def spy_tables(updates):
-        builds[0] += 1
-        return orig_tables(updates)
-
-    seen: list[tuple[list[int], list[int], torch.Tensor]] = []
-    monkeypatch.setattr(adamw_bf16, "_launch_tables", spy_tables)
-    monkeypatch.setattr(
-        adamw_bf16,
-        "_launch_fused",
-        lambda _u, idx, hp, *_r: seen.append(
-            (idx[_ROW_SEED.value].tolist(), idx[_ROW_GRAD.value].tolist(), hp.clone())
-        ),
-    )
-
+    monkeypatch.setattr(adamw_bf16, "_launch_fused", capture)
     params = [_CudaParameter(torch.zeros(32, dtype=torch.bfloat16)) for _ in range(4)]
-    for p in params:
-        p.grad = torch.ones(32, dtype=torch.bfloat16)
     opt = AdamWBF16([(f"w{i}", p) for i, p in enumerate(params)], lr=1e-2)
+    for p in params:
+        p.grad = torch.ones_like(p)
     opt.step()
-    pins_after_first = pin_calls[0]
-    assert builds[0] == 1 and pins_after_first > 0
-
+    assert len(pins) == builds.call_count == 1
     opt.param_groups[0]["lr"] = 5e-3
     opt.step()
-    assert builds[0] == 1 and pin_calls[0] == pins_after_first
     assert len(seen) == 2 and seen[0][0] != seen[1][0] and not torch.equal(seen[0][2], seen[1][2])
     assert seen[1][0] == [sr_seed_pair(_SR_KEY, 2, sr_param_index(f"w{i}"))[0] for i in range(4)]
-
-    new_grads = [torch.full((32,), 2.0, dtype=torch.bfloat16) for _ in range(4)]
-    for p, g in zip(params, new_grads, strict=True):
+    for p, g in zip(params, reversed(torch.full((4, 32), 2.0, dtype=torch.bfloat16).unbind()), strict=True):
         p.grad = g
     opt.step()
-    base_g = new_grads[0].data_ptr()
-    assert builds[0] == 1 and seen[2][1] == [(g.data_ptr() - base_g) // g.element_size() for g in new_grads]
-
-    params[0].data = torch.zeros(32, dtype=torch.bfloat16)
+    assert len(pins) == builds.call_count == 1 and seen[2][1] == [0, -32, -64, -96]
+    params[0].data = torch.zeros_like(params[0])
     opt.step()
-    assert builds[0] == 2
+    assert builds.call_count == 2
+    cache, launch, a = {}, adamw_bf16._fused_adam_bf16_step_cached, _update(params[0].detach(), 1)
+    b = _update(params[1].detach(), 2, hparams=(0.8, 0.99, 0.125, 0.75, 1e-6, 0.9, 0.2, 0.01))
+    launch([a, b], None, None, cache, ("k", 0))
+    a = a._replace(hparams=(0.9, 0.999, 0.25, 0.5, 1e-8, 0.99, 0.1, 0.001), seed=3)
+    b = b._replace(hparams=(0.8, 0.99, 0.0625, 0.8, 1e-6, 0.95, 0.2, 0.01), seed=4)
+    launch([a, b], None, None, cache, ("k", 0))
+    assert builds.call_count == 3 and torch.equal(seen[-1][2], torch.tensor([a.hparams, b.hparams]).T)
 
-    # Non-contiguous or size-mismatched shard rejects signature and falls through to _launch_tables error.
-    p = torch.zeros((4, 8), dtype=torch.bfloat16)
-    good = _update(p, 1)
+    cuda_type = type("CudaTensor", (torch.Tensor,), {"device": torch.device("cuda", 0)})
+    monkeypatch.setattr(torch.Tensor, "to", lambda t, *args, **kw: t)
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda _: types.SimpleNamespace(cuda_stream=sid))
+    tensors = tuple(t.as_subclass(cuda_type) for t in a.tensors)
+    for sid in (101, 202):
+        launch([a._replace(param=tensors[0], tensors=tensors)], None, None, cache, ("k", 0))
+        assert (("k", 0), sid) in cache
+    assert builds.call_count == 5
+
+
+def test_cache_rejects_malformed_local_shards():
+    good = _update(torch.zeros(4, 8, dtype=torch.bfloat16), 1)
     assert adamw_bf16._launch_signature([good]) is not None
-    bad_t, bad_n = torch.zeros((8, 4), dtype=torch.bfloat16).t(), torch.zeros(31, dtype=torch.bfloat16)
+    ts = good.tensors
     for role in range(4):
-        for bad in (bad_t, bad_n):
-            ts = list(good.tensors)
-            ts[role] = bad
-            bad_u = _FusedUpdate(p, tuple(ts), good.hparams, 2, good.divisible)
-            assert adamw_bf16._launch_signature([bad_u]) is None
+        for bad in (good.param.new_zeros(8, 4).T, good.param.new_zeros(31)):
+            updates = [good._replace(tensors=(*ts[:role], bad, *ts[role + 1 :]))]
+            assert adamw_bf16._launch_signature(updates) is None
             with pytest.raises(ValueError, match="contiguous, element-aligned local shards"):
-                adamw_bf16._fused_adam_bf16_step_cached([bad_u], None, None, {}, ("k", 0))
-
-    # Heterogeneous hparams cache hit updates hparams_dev in place.
-    builds[0] = 0
-    seen.clear()
-    u1 = _update(torch.zeros(32, dtype=torch.bfloat16), 1, hparams=(0.9, 0.999, 0.5, 0.25, 1e-8, 1.0, 0.1, 0.001))
-    u2 = _update(torch.zeros(32, dtype=torch.bfloat16), 2, hparams=(0.8, 0.99, 0.125, 0.75, 1e-6, 0.9, 0.2, 0.01))
-    cache: dict = {}
-    adamw_bf16._fused_adam_bf16_step_cached([u1, u2], None, None, cache, ("k", 0))
-    u1_b = _FusedUpdate(u1.param, u1.tensors, (0.9, 0.999, 0.25, 0.5, 1e-8, 0.99, 0.1, 0.001), 3, u1.divisible)
-    u2_b = _FusedUpdate(u2.param, u2.tensors, (0.8, 0.99, 0.0625, 0.8, 1e-6, 0.95, 0.2, 0.01), 4, u2.divisible)
-    adamw_bf16._fused_adam_bf16_step_cached([u1_b, u2_b], None, None, cache, ("k", 0))
-    assert builds[0] == 1 and torch.equal(seen[1][2][:, 0], torch.tensor(u1_b.hparams, dtype=torch.float32))
-    assert torch.equal(seen[1][2][:, 1], torch.tensor(u2_b.hparams, dtype=torch.float32))
-
-    # Stream key isolation when device.type == "cuda".
-    class _FakeTensor(torch.Tensor):
-        @property
-        def device(self):
-            return torch.device("cuda", 0)
-
-    sid = [101]
-    monkeypatch.setattr(torch.Tensor, "to", lambda self, *a, **kw: self)
-    monkeypatch.setattr(torch.cuda, "current_stream", lambda _d: types.SimpleNamespace(cuda_stream=sid[0]))
-    ft = tuple(t.as_subclass(_FakeTensor) for t in u1.tensors)
-    fu, sc = _FusedUpdate(ft[0], ft, u1.hparams, 10, u1.divisible), {}
-    adamw_bf16._fused_adam_bf16_step_cached([fu], None, None, sc, ("k", 0))
-    sid[0] = 202
-    adamw_bf16._fused_adam_bf16_step_cached([fu], None, None, sc, ("k", 0))
-    assert (("k", 0), 101) in sc and (("k", 0), 202) in sc and builds[0] == 3
+                adamw_bf16._fused_adam_bf16_step_cached(updates, None, None, {}, ("k", 0))
 
 
 if __name__ == "__main__":

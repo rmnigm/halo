@@ -638,65 +638,40 @@ def test_a_composite_whose_every_sub_model_takes_flash_keeps_it():
     assert resolved == "flash_attention_4"
 
 
-def test_sm120_routes_auto_detection_live_sinks_and_broken_fa2():
-    """SM120 selects native FA2 (falling back to FA4 when absent or ABI-broken), routes unpinned live-sinks to
-    ``flex_attention``, honors explicit pins, and keeps SM100 on FA4."""
-    cfg = Qwen3Config(
-        num_hidden_layers=1, hidden_size=64, intermediate_size=128, num_attention_heads=4, num_key_value_heads=2
-    )
-    sinks_cfg = CONFIG_MAPPING["gpt_oss"](
-        num_hidden_layers=1,
-        hidden_size=64,
-        intermediate_size=128,
-        num_attention_heads=4,
-        num_key_value_heads=2,
-        head_dim=16,
-    )
-
-    def _run(cap, fk):
-        return (
-            patch.object(hardware.torch.cuda, "is_available", lambda: True),
-            patch.object(hardware.torch.cuda, "get_device_capability", lambda *a, **k: cap),
-            patch.object(attention_mod, "flash_kernel", fk),
-            patch.object(attention_mod.logger, "info"),
-        )
-
-    def _ok(impl, varlen=True):
+@pytest.mark.parametrize(
+    "major,failure,expected",
+    [
+        (12, None, "flash_attention_2"),
+        (12, ImportError("no fa2"), "flash_attention_4"),
+        (12, RuntimeError("ABI mismatch"), "flash_attention_4"),
+        (10, None, "flash_attention_4"),
+    ],
+)
+def test_blackwell_flash_detection_and_live_sinks(major, failure, expected, monkeypatch):
+    def kernel(impl, varlen=True):
+        if failure and impl == "flash_attention_2":
+            raise failure
         return object()
 
-    def _fail_fa2(exc):
-        def _impl(impl: str, varlen: bool = True):
-            if impl == "flash_attention_2":
-                raise exc
-            return object()
-
-        return _impl
-
-    res = attention_mod.resolve_attn_implementation
-    p0, p1, p2, p3 = _run((12, 0), _ok)
-    with p0, p1, p2, p3:
-        assert hardware.is_sm120_gpu() is True
-        assert attention_mod.preferred_flash_impl() == attention_mod._detect_attention_impl() == "flash_attention_2"
-        assert res(cfg, None, torch.bfloat16, sinks_policy=SinksPolicy.NEUTRALIZED) == "flash_attention_2"
-        assert (
-            res(cfg, "flash_attention_4", torch.bfloat16, sinks_policy=SinksPolicy.NEUTRALIZED) == "flash_attention_4"
-        )
-        assert res(sinks_cfg, None, torch.bfloat16, sinks_policy=SinksPolicy.LIVE) == "flex_attention"
-        assert res(sinks_cfg, None, torch.bfloat16, sinks_policy=SinksPolicy.NEUTRALIZED) == "flash_attention_2"
-
-    p0, p1, p2, p3 = _run((12, 0), _fail_fa2(ImportError("no fa2")))
-    with p0, p1, p2, p3:
-        assert attention_mod.preferred_flash_impl() == attention_mod._detect_attention_impl() == "flash_attention_4"
-
-    p0, p1, p2, p3 = _run((12, 0), _fail_fa2(RuntimeError("ABI mismatch")))
-    with p0, p1, p2, p3, patch.object(attention_mod.logger, "warning") as warn:
-        assert attention_mod.preferred_flash_impl() == attention_mod._detect_attention_impl() == "flash_attention_4"
-    assert warn.call_count >= 1 and "ABI mismatch" in warn.call_args.args[0]
-
-    p0, p1, p2, p3 = _run((10, 0), _ok)
-    with p0, p1, p2, p3:
-        assert hardware.is_sm120_gpu() is False
-        assert attention_mod.preferred_flash_impl() == attention_mod._detect_attention_impl() == "flash_attention_4"
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **kw: (major, 0))
+    monkeypatch.setattr(attention_mod, "flash_kernel", kernel)
+    with patch.object(attention_mod.logger, "warning") as warn:
+        assert hardware.is_sm120_gpu() is (major == 12)
+        assert attention_mod.preferred_flash_impl() == attention_mod._detect_attention_impl() == expected
+        if isinstance(failure, RuntimeError):
+            assert warn.called and "ABI mismatch" in warn.call_args.args[0]
+        else:
+            warn.assert_not_called()
+    if expected == "flash_attention_2":
+        dims = {"num_hidden_layers": 1, "hidden_size": 64, "intermediate_size": 128}
+        dims.update(num_attention_heads=4, num_key_value_heads=2)
+        qwen, sinks = Qwen3Config(**dims), CONFIG_MAPPING["gpt_oss"](**dims, head_dim=16)
+        resolve, policy = attention_mod.resolve_attn_implementation, SinksPolicy.NEUTRALIZED
+        assert resolve(qwen, None, torch.bfloat16, sinks_policy=policy) == expected
+        assert resolve(qwen, "flash_attention_4", torch.bfloat16, sinks_policy=policy) == "flash_attention_4"
+        assert resolve(sinks, None, torch.bfloat16, sinks_policy=SinksPolicy.LIVE) == "flex_attention"
+        assert resolve(sinks, None, torch.bfloat16, sinks_policy=policy) == expected
 
 
 if __name__ == "__main__":

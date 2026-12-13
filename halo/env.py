@@ -11,8 +11,8 @@ from typing import TypeGuard, overload
 
 logger = logging.getLogger(__name__)
 
-_TRUE_VALUES = {"1", "true", "yes", "on"}
-_FALSE_VALUES = {"0", "false", "no", "off"}
+_TRUE_VALUES = frozenset(("1", "true", "yes", "on"))
+_FALSE_VALUES = frozenset(("0", "false", "no", "off"))
 
 DEFAULT_NCCL_TIMEOUT_MINUTES = 30
 # Past this fraction of the NCCL watchdog, a rollout straggler leaves the cancelled rank too little margin to unwind.
@@ -21,7 +21,6 @@ WATCHDOG_WARN_FRACTION = 0.8
 DEFAULT_STORE_TIMEOUT_HOURS = 4
 # NFS's default ``acdirmax``: a cached negative lookup can hide a peer's new file this long.
 DEFAULT_FS_PROBE_TIMEOUT_SECONDS = 60
-# Default device memory fraction selective gradient checkpointing may fill on dense runs.
 DEFAULT_SELECTIVE_GC_BUDGET_FRACTION = 0.90
 
 # Per name, as some flags are read on every call.
@@ -186,43 +185,34 @@ def is_accelerate_launch() -> bool:
 
 
 def muse_glimmer_kernels_enabled() -> bool:
-    """Fused CUDA norms, MLP, attention, FP8 activation epilogues, FP8-saved gate/up, and GLU-NVFP4 backward for Muse
-    Glimmer."""
     return env_flag("HALO_MUSE_GLIMMER_KERNELS", default=True)
 
 
 def muse_glimmer_fused_head_enabled() -> bool:
-    """Fused chunked softcapped linear cross-entropy (with sparse token compaction on frozen heads) for Muse Glimmer."""
     return env_flag("HALO_MUSE_GLIMMER_FUSED_HEAD", default=True)
 
 
 def offload_unused_vision_enabled() -> bool:
-    """Move frozen unused media towers and projectors to CPU on text-only runs."""
     return env_flag("HALO_OFFLOAD_UNUSED_VISION", default=True)
 
 
 def selective_gc_enabled() -> bool:
-    """Relax per-layer gradient checkpointing from step 2's measured memory, preferring full-attention layers kept."""
     return env_flag("HALO_SELECTIVE_GC", default=True)
 
 
 def selective_gc_budget_fraction() -> float:
-    """Device memory fraction selective gradient checkpointing may fill (in ``(0, 1]``); out-of-range warns."""
-    value = env_positive_float("HALO_SELECTIVE_GC_BUDGET_FRACTION", DEFAULT_SELECTIVE_GC_BUDGET_FRACTION)
-    if value > 1.0:
-        logger.warning(
-            f"Ignoring HALO_SELECTIVE_GC_BUDGET_FRACTION={value!r} (expected a fraction in (0, 1]); "
-            f"using {DEFAULT_SELECTIVE_GC_BUDGET_FRACTION}."
-        )
-        return DEFAULT_SELECTIVE_GC_BUDGET_FRACTION
-    return value
+    """Base fraction before accounting for allocator slack and non-Torch memory."""
+    default = DEFAULT_SELECTIVE_GC_BUDGET_FRACTION
+    value = env_positive_float("HALO_SELECTIVE_GC_BUDGET_FRACTION", default)
+    if 0 < value <= 1.0:
+        return value
+    logger.warning(f"Ignoring HALO_SELECTIVE_GC_BUDGET_FRACTION={value!r} (expected (0, 1]). Using {default}.")
+    return default
 
 
 def frozen_fp8_base_enabled() -> bool:
-    """Row-wise FP8 E4M3 quantization for frozen packed/standalone LoRA base weights on CUDA SM90+."""
     return env_flag("HALO_FROZEN_FP8_BASE", default=True)
 
 
 def frozen_fp8_bwd_nvfp4_enabled() -> bool:
-    """Cached and streaming Blackwell SM100+ NVFP4 backward weights for ``FrozenFP8Weight``."""
     return env_flag("HALO_FROZEN_FP8_BWD_NVFP4", default=True)

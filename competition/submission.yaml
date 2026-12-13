@@ -31,10 +31,22 @@ track: "opt-meta"
 partner_tracks: []
 
 # One line naming what you did, for example "Fused MoE router removes two host syncs per layer".
-title: ""
+title: "FP8/NVFP4 frozen LoRA bases, fused Muse Glimmer kernels, sparse head CE, and selective GC"
 
 # What you changed, where, and why it is better. Anyone can read it once you push this file to your public fork.
-description: ""
+description: >-
+  Accelerates single-GPU LoRA SFT on meta-models/Muse-Glimmer-30B by combining: (1) packed row-wise FP8 E4M3 frozen
+  LoRA bases with Blackwell SM100+ 2-level NVFP4 backward weight caching and single-pass streaming FP8->NVFP4 fallback
+  (halo/kernels/frozen_lora_linear.py, halo/kernels/frozen_nvfp4_linear.py, halo/models/packed_lora.py); (2) fused
+  Muse Glimmer Triton decoder kernels covering centered RMSNorm, sandwich residual norms, in-place BSHD QKVG
+  split/norm/RoPE, sigmoid output gating, forward producer->FP8 activation epilogues, FP8-saved packed gate_up, and
+  fused 2D-tiled SiLU-GLU backward with SWIZZLE_32_4_4 NVFP4 gradient quantization (halo/kernels/muse_glimmer.py,
+  halo/kernels/muse_glimmer_glu_nvfp4.py, halo/models/families/muse_glimmer.py); (3) SM120 tile-tuned Philox-8x LoRA
+  dropout linears reconstructing activations from FP8-saved producer state (halo/kernels/lora_dropout_linear.py); (4)
+  chunked frozen FP8/NVFP4 softcapped linear cross-entropy with direct shifted-gather sparse token compaction
+  (halo/kernels/muse_glimmer_head.py, halo/models/families/muse_glimmer_head.py); and (5) automatic SM120 FA2 routing,
+  lazy CPU offload of the unused frozen vision tower, token-aware selective gradient checkpointing prioritizing full-
+  attention layers and NVFP4 backward caching, fused AdamWBF16 launch staging, and deferred dense gradient clipping.
 
 # The commit of whitecircle/halo's competition branch that your work starts from: 40 lowercase hex
 # characters. It has to be a Halo commit, not one of your own. setup.sh fills it in. Everything between it
@@ -54,11 +66,11 @@ base_commit: "db5cca3f2f529557a50dc9c76d116469dfbbdb32"
 # With a reference row, this is its `compare.py measure` command at one point, or the trainer's launch line of
 # an rl or weight-sync row (README, "Measuring an optimization").
 run:
-  command: ""       # ONE command that reproduces your result
-  config: ""        # path of the configuration it uses, if any
-  gpus: 1           # GPUs it needs, 1 to 8, on one node
-  hardware: ""      # GPU type you measured on: H100 | H200 | B200 | B300 | RTX 6000 PRO. You are ranked per type.
-  minutes: null     # how long the command takes on that hardware
+  command: "python scripts/benchmarks/reference/compare.py measure muse-glimmer-30b-sft-lora-1gpu --point 4096x1"
+  config: "scripts/benchmarks/reference/configs/muse-glimmer-30b-sft-lora-1gpu.yaml"
+  gpus: 1
+  hardware: "RTX 6000 PRO"
+  minutes: null     # to be filled after 3-repeat compare.py run on RTX 6000 PRO
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -92,9 +104,11 @@ optimization:
   category: "sft-step-time"
   # We recommend FineWeb to test on. Name the dataset and subset you measured on, and if it is not FineWeb,
   # explain why in `dataset_reason`.
-  dataset: ""
-  subset: ""
-  dataset_reason: ""
+  dataset: "HuggingFaceH4/ultrachat_200k"
+  subset: "train_sft"
+  dataset_reason: >-
+    Trains on the canonical UltraChat 200k SFT split pinned by the reference row muse-glimmer-30b-sft-lora-1gpu
+    (scripts/benchmarks/reference/rows.yaml), matching the shipped LoRA recipe which FineWeb raw text cannot replace.
   post: ""          # Optional: address of your post on X (https://x.com/<you>/status/<number>) about your
                     # optimization, with a link to your writeup. Recommended for your final submission.
 
@@ -149,16 +163,29 @@ final_review: false
 #      https://huggingface.co/ address here. An archive under 10 MB can be committed instead: list its path,
 #      for example trajectories.tar.gz.
 trajectories: []
-builds_on: []       # anyone else's published work you reused. You only get credit for what you add on top.
+builds_on:
+  - "Liger-Kernel (https://github.com/linkedin/Liger-Kernel) — fused chunked cross-entropy Triton kernel reused inside the frozen FP8/NVFP4 softcapped LM head"
+  - "FlashAttention-2 (https://github.com/Dao-AILab/flash-attention) — native attention backend routed automatically on SM120"
 writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
 artifacts: []       # paths with logs, traces or profiles
-agents: []          # coding agents used: - {name: "Claude Code", model: "..."}
-notes: ""           # free form: anything else the judges should know
-limitations: ""     # free form: where it does not help, what it costs, what you did not test
+agents:
+  - {name: "Antigravity", model: "gemini-3.1-pro"}
+  - {name: "Codex CLI", model: "gpt-6.3-astra"}
+notes: >-
+  All optimizations are default-on with independent HALO_* env toggles documented in
+  agent-docs/reference/configuration-reference.md. Result metrics and artifacts will be populated verbatim from
+  compare.py report after the official 3-repeat sweep on 1x RTX 6000 PRO.
+limitations: >-
+  Row-wise FP8 frozen base weights require CUDA SM90+; 2-level NVFP4 backward caching/streaming requires Blackwell
+  SM100+ with torch.float4_e2m1fn_x2 and F.scaled_mm (falling back cleanly to FP8/BF16 on older GPUs). FP8-saved
+  activations and EMA-scaled NVFP4 backward gradients introduce minor numerical approximation relative to pure BF16
+  while staying within the reference kit's loss tolerances. Vision-tower offload targets text-only runs (restoring
+  lazily on vision forward calls), and this branch is tuned specifically for single-GPU LoRA SFT rather than multi-GPU
+  FSDP2/CP/TP full fine-tuning.
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.
 # Every value under `extra` is a quoted string.

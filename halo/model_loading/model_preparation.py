@@ -48,11 +48,7 @@ from halo.models.families.nemotron_h import apply_nemotron_h_patches
 from halo.models.families.qwen4_exp.forwards import apply_qwen4_exp_patches, verify_qwen4_exp_patched
 from halo.models.families.zaya import apply_zaya_patches
 from halo.models.hyper_connections import apply_hyper_connection_patches
-from halo.models.introspection.config_access import (
-    drop_toolkit_stamps,
-    model_type_matches,
-    narrow_to_text_config,
-)
+from halo.models.introspection.config_access import drop_toolkit_stamps, model_type_matches, narrow_to_text_config
 from halo.models.introspection.model_classes import auto_map_references, mapped_model_class
 from halo.models.moe.family_specs import find_moe_family_spec
 from halo.runtime.ranks import is_global_main_process
@@ -200,7 +196,7 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
     # Else its router matmuls fp32 hidden states against the weight the run dtype cast to bf16.
     if model_type_matches(model_config, "inkling2"):
         apply_inkling2_patches()
-    # Else its residual gates, which transformers keeps in fp32, mix the residual stream in bf16 after the run dtype cast.
+    # Else the run dtype cast makes residual gates that transformers keeps in fp32 mix the residual stream in bf16.
     if model_type_matches(model_config, "muse_spark"):
         apply_muse_spark_patches()
     # Else Muse Glimmer materializes a full [B, S, 202048] fp32 logits plane and runs 52 eager decoder layers.
@@ -215,7 +211,7 @@ def apply_family_patches(model_config, attn_implementation: str | None) -> str |
     # sparse layer reads a [T, T] mask, and packed documents leak through the per-layer embedding.
     if model_type_matches(model_config, "qwen4_exp"):
         apply_qwen4_exp_patches(model_config)
-    # Else the DSA layers run stock SDPA over their [T, T] mask: mem-efficient on Blackwell, whose backward grows to most
+    # Else DSA layers run stock SDPA over their [T, T] mask, mem-efficient on Blackwell, whose backward grows to most
     # of a long step, and cuDNN on Hopper (mem-efficient under the guard above).
     if attn_implementation == "sdpa" and model_type_matches(model_config, "glm5_next") and dsa_matmul_enabled():
         install_glm5_next_masked_matmul()

@@ -15,28 +15,43 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## What changed and why
 
-<!-- Three to six sentences: what you changed, where in Halo, and why it is better. -->
+This submission accelerates single-GPU LoRA SFT on `meta-models/Muse-Glimmer-30B` across `halo/kernels/`, `halo/models/`, `halo/callbacks/`, `halo/optimizers/`, and `halo/trainers/parallelism/grad_clipping.py`:
+
+- **Packed FP8 frozen LoRA bases + Blackwell NVFP4 backward (`frozen_lora_linear.py`, `frozen_nvfp4_linear.py`, `packed_lora.py`):** Quantizes frozen packed QKVG, gate/up, O, down, and LM-head bases to row-wise FP8 E4M3 on SM90+, with SM100+ 2-level NVFP4 backward `dX` caching (plus single-pass streaming FP8→NVFP4 fallback) and L2-friendly backward ordering.
+- **Fused Muse Glimmer decoder, GLU-NVFP4, and LoRA dropout kernels (`muse_glimmer.py`, `muse_glimmer_glu_nvfp4.py`, `lora_dropout_linear.py`, `families/muse_glimmer.py`):** Fuses centered RMSNorm, sandwich residual norms, in-place BSHD QKVG split/norm/RoPE, sigmoid output gating, forward producer→FP8 activation epilogues, FP8-saved packed `gate_up`, 2D-tiled SiLU-GLU backward with `SWIZZLE_32_4_4` NVFP4 gradient quantization, and SM120 tile-tuned Philox-8x LoRA dropout linears that reconstruct activations from FP8-saved producer state.
+- **Fused sparse softcapped head CE (`muse_glimmer_head.py`, `families/muse_glimmer_head.py`):** Runs chunked frozen FP8/NVFP4 linear cross-entropy with direct shifted-gather compaction of `-100` masked tokens and low-VRAM chunked FP32 backward scaling.
+- **Memory headroom, attention routing, and optimizer/clipping (`selective_checkpointing.py`, `media_offload.py`, `selection.py`, `adamw_bf16.py`, `grad_clipping.py`):** Routes SM120 to native `flash_attention_2`, offloads the unused frozen vision tower to CPU with lazy restore, uses a token-aware step-2 memory probe to relax gradient checkpointing (keeping full-attention layers uncheckpointed first) and cache NVFP4 backward weights in leftover VRAM, consolidates fused `AdamWBF16` launch staging, and defers dense gradient clipping into the optimizer step.
 
 ## Result
 
-<!-- The headline number without and with your change, the unit, and the conditions that fix it: GPU type and
-count, model, sequence length, batch size, seed, repeats. Then one line per measured point, slowdowns included. -->
+Pending final 3-repeat `compare.py run` measurement on `1× NVIDIA RTX 6000 PRO` (`final_review: false`). This section and `competition/submission.yaml` will be populated verbatim from `compare.py report` once the clean-tree 3-repeat sweep completes.
 
 ## How to reproduce
 
 ```bash
-# the one command from run.command in submission.yaml
+python scripts/benchmarks/reference/compare.py measure muse-glimmer-30b-sft-lora-1gpu --point 4096x1
 ```
 
-<!-- GPUs it needs, the GPU type you measured on, and how many minutes it takes. -->
+Full reference comparison sweep against `base_commit`:
+
+```bash
+python scripts/benchmarks/reference/compare.py run muse-glimmer-30b-sft-lora-1gpu --base db5cca3f2f529557a50dc9c76d116469dfbbdb32
+```
+
+- GPUs: 1 (`RTX 6000 PRO`)
+- Config: `scripts/benchmarks/reference/configs/muse-glimmer-30b-sft-lora-1gpu.yaml`
+- Wall-clock minutes: pending 3-repeat measurement.
 
 ## What it builds on
 
-<!-- Anyone else's published work you reused, with links, or "nothing". The same entries as builds_on. -->
+- [Liger-Kernel](https://github.com/linkedin/Liger-Kernel) — fused chunked cross-entropy Triton kernel reused inside the frozen FP8/NVFP4 softcapped LM head.
+- [FlashAttention-2](https://github.com/Dao-AILab/flash-attention) — native attention backend routed automatically on SM120.
 
 ## Limits
 
-<!-- Where it does not help, what it costs, what you did not test. -->
+- Row-wise FP8 frozen bases require CUDA SM90+; 2-level NVFP4 backward caching/streaming requires Blackwell SM100+ with `torch.float4_e2m1fn_x2` and `F.scaled_mm` (cleanly falling back to FP8/BF16 on older GPUs).
+- FP8-saved activations and EMA-scaled NVFP4 backward gradients introduce minor numerical approximation relative to pure BF16 while staying within the reference kit's loss checks.
+- Vision-tower CPU offload targets text-only runs (with lazy auto-restore on vision forward calls), and this branch targets single-GPU LoRA SFT rather than multi-GPU FSDP2/CP/TP full fine-tuning.
 
 ## Acknowledgment
 

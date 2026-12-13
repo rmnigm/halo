@@ -132,14 +132,12 @@ class GradientClippingMixin:
         self.accelerator.clip_grad_norm_ = qlora_clip_grad_norm_
 
     def _install_dense_clip(self) -> None:
-        """Install deferred-scale L2 clipping for single-GPU dense runs so ``AdamWBF16`` folds the clip scale into
-        its fused step instead of launching a separate ``_foreach_mul_`` pass over every parameter's gradients."""
+        """Let AdamWBF16 fold the dense clip coefficient into its fused update."""
 
         def sync(_params: list) -> None:
-            if getattr(self.accelerator, "scaler", None) is not None and hasattr(
-                self.accelerator, "unscale_gradients"
-            ):
-                self.accelerator.unscale_gradients()
+            unscale = getattr(self.accelerator, "unscale_gradients", None)
+            if getattr(self.accelerator, "scaler", None) is not None and unscale is not None:
+                unscale()
 
         self.accelerator.clip_grad_norm_ = self._global_norm_clip("Dense", sync, defer_to_optimizer=True)
 
@@ -293,31 +291,19 @@ class GradientClippingMixin:
             f"expected a 1D full-shard mesh or a 2D HSDP mesh carrying {MeshDim.DP_SHARD!r}."
         )
 
-    def _cached_clip_params(self, model: nn.Module) -> list[nn.Parameter]:
-        if getattr(self, "_fsdp_wrapped", False):
-            return [p for p in model.parameters() if p.requires_grad]
-        first = next(model.parameters(), None)
-        cached = getattr(self, "_clip_all_params_cache", None)
-        if cached is None or cached[0] is not model or cached[1] is not first:
-            all_params = tuple(model.parameters())
-            self._clip_all_params_cache = (model, first, all_params)
-        else:
-            all_params = cached[2]
-        return [p for p in all_params if p.requires_grad]
+    # Keep the mixin entry point, but rediscover adapters even when the first parameter is unchanged.
+    _cached_clip_params = staticmethod(trainable_clip_params)
 
     def _clip_grad_norm(self, model):
-        """Route clipping through the toolkit's accelerator clip using a cached parameter tuple (avoiding a full
-        ``model.modules()`` walk every step while respecting live ``requires_grad`` changes). Delegates to the base
-        Trainer under fp16 or framework-managed FSDP/DeepSpeed/XLA."""
+        """Delegate to Trainer for mixed precision and framework-managed clipping."""
         dist_type = getattr(self.accelerator, "distributed_type", None)
         if (
             getattr(self.args, "fp16", False)
             or getattr(self, "_accelerate_manages_fsdp", False)
             or dist_type in _DELEGATED_CLIP_DISTRIBUTED_TYPES
+            or type(self)._has_mixed_mesh_grads is not GradientClippingMixin._has_mixed_mesh_grads
         ):
             return super()._clip_grad_norm(model)
-        if self._has_mixed_mesh_grads(model):
-            return self._mixed_mesh_grad_norm(model, self.args.max_grad_norm)
         return self.accelerator.clip_grad_norm_(self._cached_clip_params(model), self.args.max_grad_norm)
 
     def _has_mixed_mesh_grads(self, model) -> bool:

@@ -8,6 +8,7 @@ import inspect
 import logging
 import os
 import sys
+from types import MappingProxyType
 
 import torch
 from transformers import AutoModel, AutoModelForCausalLM, AutoModelForImageTextToText
@@ -41,11 +42,13 @@ logger = logging.getLogger(__name__)
 
 # The modules each flash backend's kernels import from, in transformers' dispatch order: FA3 runs
 # through flash_attn_interface first, so a coexisting flash_attn_3 build never answers for it.
-_FLASH_KERNEL_MODULES = {
-    "flash_attention_2": ("flash_attn",),
-    "flash_attention_3": ("flash_attn_interface", "flash_attn_3"),
-    "flash_attention_4": ("flash_attn.cute",),
-}
+_FLASH_KERNEL_MODULES = MappingProxyType(
+    {
+        "flash_attention_2": ("flash_attn",),
+        "flash_attention_3": ("flash_attn_interface", "flash_attn_3"),
+        "flash_attention_4": ("flash_attn.cute",),
+    }
+)
 
 # Varlen backends consume cu_seqlens from packed position_ids; dense backends isolate packed documents only where the
 # model plumbs position_ids into its mask.
@@ -65,7 +68,7 @@ _ATTENTION_CLASS_TABLE_SUFFIX = "_ATTENTION_CLASSES"
 
 
 # The toolkit's own attention implementations a family spec names (``toolkit_attention``), each registered on first use.
-_TOOLKIT_ATTENTION_REGISTRARS = {INKLING2_RELATIVE_FLEX: register_inkling2_relative_flex}
+_TOOLKIT_ATTENTION_REGISTRARS = MappingProxyType({INKLING2_RELATIVE_FLEX: register_inkling2_relative_flex})
 # Beside the varlen flash kernels, the implementations that read a packed row's documents off its position_ids.
 DOCUMENT_ISOLATING_ATTN_IMPLEMENTATIONS = (*VARLEN_ATTN_IMPLEMENTATIONS, INKLING2_RELATIVE_FLEX)
 
@@ -102,28 +105,24 @@ def _flash_build_imports(attn_impl: str) -> bool:
     return True
 
 
-def _sm120_fa2_usable() -> bool:
-    """True when ``flash_attention_2`` imports cleanly on SM120; warns and falls back to FA4 if broken."""
-    try:
-        flash_kernel("flash_attention_2")
-    except ImportError:
-        return False
-    except Exception as e:
-        if is_global_main_process():
-            logger.warning(
-                f"flash_attn IS present on SM120 but unusable ({type(e).__name__}: {e}); falling back to "
-                "FlashAttention-4. Repair the flash_attn install to regain native SM120 FlashAttention-2."
-            )
-        return False
-    return True
+def _warn_broken_flash(impl: str, fallback: str, exc: Exception) -> None:
+    if is_global_main_process():
+        build = _FLASH_KERNEL_MODULES[impl][-1]
+        logger.warning(
+            f"{build} IS present but unusable ({type(exc).__name__}: {exc}). "
+            f"Falling back to {fallback}. Repair the {build} install to regain {impl}."
+        )
 
 
 def preferred_flash_impl(*, allow_fa4: bool = True) -> str:
-    """By GPU architecture (plus FA2 importability on SM120, where FA4's SM120 path lacks local sliding-window
-    support and trails native SM120 FA2); whether a higher-tier build imports is each caller's own probe."""
+    """Prefer native FA2 on SM120 for sliding-window support."""
     if allow_fa4 and is_blackwell_gpu():
-        if is_sm120_gpu() and _sm120_fa2_usable():
-            return "flash_attention_2"
+        if is_sm120_gpu():
+            try:
+                if _flash_build_imports("flash_attention_2"):
+                    return "flash_attention_2"
+            except Exception as exc:
+                _warn_broken_flash("flash_attention_2", "flash_attention_4", exc)
         return "flash_attention_4"
     if is_hopper_gpu():
         return "flash_attention_3"
@@ -151,13 +150,8 @@ def _detect_attention_impl() -> str:
             build_note = f" ({build} installed)"
         except ImportError:
             detected, build_note = "flash_attention_2", f" ({build} not installed)"
-        except Exception as e:
-            if is_global_main_process():
-                logger.warning(
-                    f"{build} IS present but unusable ({type(e).__name__}: {e}); falling back to "
-                    f"FlashAttention-2, which is correct but slower on attention. Repair the {build} install "
-                    f"to regain {preferred}."
-                )
+        except Exception as exc:
+            _warn_broken_flash(preferred, "flash_attention_2", exc)
             return "flash_attention_2"
     if is_global_main_process():
         logger.info(f"{detected} is this GPU's flash backend{build_note}; model-level checks may move a model off it.")
@@ -285,7 +279,7 @@ def select_supported_attn_implementation(
     model_config, attn_impl: str, sinks_policy: SinksPolicy | None = None, *, dtype: torch.dtype | None = None
 ) -> str:
     """``attn_impl`` or the first fallback the class's flags and the sink matrix accept. A neutralized ``sinks_policy``
-    allows SDPA on a sinks model (the dropped column is 0), a live one never; ``None`` reads the verdict recorded on this
+    allows SDPA on a sinks model (the dropped column is 0). Live sinks forbid it. ``None`` reads the verdict on this
     config. A float32 ``dtype`` keeps the fallback off FA3 and FA2, which are half-precision only."""
     has_sinks = uses_gpt_oss_sinks(model_config)
     sinks_reset = None if sinks_policy is None else not sinks_policy.live
@@ -437,20 +431,15 @@ def resolve_attn_implementation(
     pinned = attn_implementation
     attn_implementation = attn_implementation or _detect_attention_impl()
 
-    # On SM120 auto-detection picks FA2, which drops live attention sinks; route live-sink configs to flex_attention
-    # before select_supported_attn_implementation refuses FA2.
     if (
         pinned is None
         and attn_implementation == "flash_attention_2"
         and is_sm120_gpu()
-        and uses_gpt_oss_sinks(model_config)
         and sinks_policy.live
+        and uses_gpt_oss_sinks(model_config)
     ):
         if is_global_main_process():
-            logger.info(
-                "SM120 auto-detected flash_attention_2 drops live attention sinks; selecting "
-                "attn_implementation='flex_attention' instead."
-            )
+            logger.info("Selecting flex_attention on SM120 because flash_attention_2 drops live attention sinks.")
         attn_implementation = "flex_attention"
 
     if dtype == torch.float32 and is_flash_attn_implementation(attn_implementation):

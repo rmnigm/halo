@@ -7,18 +7,20 @@ import torch.nn as nn
 import triton
 import triton.language as tl
 
-from halo.env import frozen_fp8_base_enabled, frozen_fp8_bwd_nvfp4_enabled, muse_glimmer_kernels_enabled
-from halo.kernels.frozen_lora_linear import FrozenFP8Weight
+from halo.env import muse_glimmer_kernels_enabled
+from halo.kernels.frozen_lora_linear import FP8_SUPPORTED_DTYPES, FrozenFP8Weight, fp8_weight_uses_nvfp4_bwd
 from halo.kernels.frozen_nvfp4_linear import (
     NVFP4_GLOBAL_SCALE_FLOOR,
+    allocate_nvfp4_payload,
     nvfp4_div_rn,
     nvfp4_max_nan,
     nvfp4_quantize_blocks,
     nvfp4_scale_offset,
+    nvfp4_warmup_types,
     supports_frozen_nvfp4_device,
 )
 from halo.kernels.fused_glu import fused_glu_enabled
-from halo.kernels.lora_dropout_linear import is_plain_tensor
+from halo.kernels.lora_dropout_linear import SUPPORTED_DTYPES, is_plain_tensor
 
 GLU_NVFP4_BM = 32
 GLU_NVFP4_BN = 64
@@ -28,27 +30,22 @@ GLU_NVFP4_MIN_TOKENS = 2048
 _EMA_GLOBAL_SCALE_DIVISOR = 672.0
 _EMA_ZERO_FALLBACK_SCALE = 1.0 / _EMA_GLOBAL_SCALE_DIVISOR
 _EMA_DECAY = 0.5
-_GLU_NVFP4_DTYPES = (torch.bfloat16, torch.float16)
 
 
-def fp8_weight_uses_nvfp4_bwd(fp8_weight: FrozenFP8Weight) -> bool:
-    return fp8_weight.w_nvfp4_bwd_cache is not None or (
-        fp8_weight.w_col_cache is None and fp8_weight.uses_nvfp4_bwd_cache
-    )
+def supports_glu_nvfp4_width(width: int) -> bool:
+    return width > 0 and width % GLU_NVFP4_BN == 0
 
 
 def can_fuse_glu_nvfp4_bwd(gate_up: torch.Tensor, fp8_weight: FrozenFP8Weight | None) -> bool:
-    packed_width = gate_up.shape[-1] if gate_up.ndim > 0 else 0
-    width = packed_width // 2
-    n_rows = gate_up.numel() // packed_width if packed_width > 0 else 0
-    ok_shape = n_rows >= GLU_NVFP4_MIN_TOKENS and width > 0 and width % GLU_NVFP4_BN == 0
-    ok_tensor = gate_up.is_cuda and is_plain_tensor(gate_up) and gate_up.dtype in _GLU_NVFP4_DTYPES
+    if fp8_weight is None or not (torch.is_grad_enabled() and gate_up.requires_grad):
+        return False
+    packed = gate_up.shape[-1] if gate_up.ndim else 0
+    if packed != fp8_weight.out_features or packed % 2 or not supports_glu_nvfp4_width(packed // 2):
+        return False
+    if gate_up.shape[:-1].numel() < GLU_NVFP4_MIN_TOKENS or gate_up.dtype not in FP8_SUPPORTED_DTYPES:
+        return False
     return (
-        fp8_weight is not None
-        and ok_shape
-        and ok_tensor
-        and torch.is_grad_enabled()
-        and gate_up.requires_grad
+        is_plain_tensor(gate_up)
         and supports_frozen_nvfp4_device(gate_up.device)
         and fp8_weight_uses_nvfp4_bwd(fp8_weight)
     )
@@ -56,14 +53,9 @@ def can_fuse_glu_nvfp4_bwd(gate_up: torch.Tensor, fp8_weight: FrozenFP8Weight | 
 
 @triton.jit
 def _advance_amax_ema_kernel(
-    state_ptr,
-    out_scalar_ptr,
-    FLOOR: tl.constexpr,
-    ZERO_FALLBACK: tl.constexpr,
-    DIVISOR: tl.constexpr = 672.0,
-    DECAY: tl.constexpr = 0.5,
-    INIT: tl.constexpr = False,
-):
+    state_ptr, out_scalar_ptr, FLOOR: tl.constexpr, ZERO_FALLBACK: tl.constexpr,
+    DIVISOR: tl.constexpr = 672.0, DECAY: tl.constexpr = 0.5, INIT: tl.constexpr = False,
+):  # fmt: skip
     actual = tl.load(state_ptr.to(tl.pointer_type(tl.int32)) + 2).to(tl.float32, bitcast=True)
     tl.store(state_ptr + 2, 0.0)
     actual_finite = (actual == actual) & (actual < float("inf"))
@@ -82,13 +74,19 @@ def _advance_amax_ema_kernel(
 
 def prepare_nvfp4_ema_step(fp8_weight: FrozenFP8Weight, device: torch.device) -> tuple[torch.Tensor, bool]:
     state = fp8_weight.dgu_amax_ema
-    return (torch.zeros((3,), device=device, dtype=torch.float32), False) if state is None else (state, True)
+    if fp8_weight.device != device:
+        raise ValueError("NVFP4 weight and gradient must share a device.")
+    if state is None:
+        return torch.zeros(3, device=device, dtype=torch.float32), False
+    if state.device != device or state.dtype != torch.float32 or state.shape != (3,) or not state.is_contiguous():
+        raise ValueError("NVFP4 EMA requires three contiguous FP32 values on the gradient device.")
+    return state, True
 
 
 def finish_nvfp4_ema_step(fp8_weight: FrozenFP8Weight, state: torch.Tensor, *, emit_nvfp4: bool) -> torch.Tensor:
-    out = torch.empty((), device=state.device, dtype=torch.float32)
-    kw = {"FLOOR": NVFP4_GLOBAL_SCALE_FLOOR, "ZERO_FALLBACK": _EMA_ZERO_FALLBACK_SCALE, "INIT": not emit_nvfp4}
-    _advance_amax_ema_kernel[(1,)](state, out, DIVISOR=_EMA_GLOBAL_SCALE_DIVISOR, DECAY=_EMA_DECAY, num_warps=1, **kw)
+    out = state.new_empty(())
+    scales = NVFP4_GLOBAL_SCALE_FLOOR, _EMA_ZERO_FALLBACK_SCALE, _EMA_GLOBAL_SCALE_DIVISOR
+    _advance_amax_ema_kernel[(1,)](state, out, *scales, _EMA_DECAY, not emit_nvfp4, num_warps=1)
     if not emit_nvfp4:
         fp8_weight.dgu_amax_ema = state
     return out
@@ -96,25 +94,12 @@ def finish_nvfp4_ema_step(fp8_weight: FrozenFP8Weight, state: torch.Tensor, *, e
 
 @triton.jit(do_not_specialize=["n_rows", "stride_gus", "k_tiles"])
 def _packed_silu_mul_bwd_nvfp4_kernel(
-    gu_ptr,
-    gu_scale_ptr,
-    dout_ptr,
-    global_scale_ptr,
-    dgu_ptr,
-    q_ptr,
-    scale_ptr,
-    actual_amax_i32_ptr,
-    n_rows,
-    width,
-    stride_gu,
-    stride_gus,
-    stride_dout,
-    k_tiles,
-    BM: tl.constexpr = 32,
-    BN: tl.constexpr = 64,
-    EMIT_NVFP4: tl.constexpr = True,
-    FP8_GATE_UP: tl.constexpr = False,
-):
+    gu_ptr, gu_scale_ptr, dout_ptr, global_scale_ptr,
+    dgu_ptr, q_ptr, scale_ptr, actual_amax_i32_ptr,
+    n_rows, width, stride_gu, stride_gus, stride_dout, k_tiles,
+    BM: tl.constexpr = 32, BN: tl.constexpr = 64,
+    EMIT_NVFP4: tl.constexpr = True, FP8_GATE_UP: tl.constexpr = False,
+):  # fmt: skip
     pid_m, pid_n = tl.program_id(0), tl.program_id(1)
     rows = pid_m * BM + tl.arange(0, BM)
     rows_64 = rows.to(tl.int64)
@@ -189,66 +174,53 @@ def packed_silu_mul_bwd_nvfp4(
     out_dtype: torch.dtype | None = None,
 ):
     """Compute ``d_gate_up`` and, after step-0 EMA bootstrap, swizzled NVFP4 ``(q, scales, global_scale)``."""
-    n_rows, packed_width = gu_2d.shape
-    width = packed_width // 2
-    if packed_width % 2 or width == 0 or width % GLU_NVFP4_BN:
-        raise ValueError(f"packed_silu_mul_bwd_nvfp4 requires width > 0 divisible by {GLU_NVFP4_BN}, got {width}.")
-    is_fp8_gu = gu_scale is not None
-    dgu_dtype = (grad_2d.dtype if out_dtype is None else out_dtype) if is_fp8_gu else (out_dtype or gu_2d.dtype)
-    if is_fp8_gu:
-        if gu_2d.dtype != torch.float8_e4m3fn:
-            raise ValueError(f"FP8 gate_up input must be float8_e4m3fn, got {gu_2d.dtype}.")
-        ok_s = gu_scale.ndim == 2 and gu_scale.shape == (n_rows, 2) and gu_scale.stride(1) == 1
-        gu_scale_2d = gu_scale if ok_s else gu_scale.contiguous().reshape(n_rows, 2)
-        stride_gus = gu_scale_2d.stride(0)
-    else:
-        gu_scale_2d, stride_gus = None, 0
-
-    dgu = torch.empty((n_rows, packed_width), device=gu_2d.device, dtype=dgu_dtype)
-    if n_rows == 0:
+    rows, packed = gu_2d.shape
+    width, device = packed // 2, gu_2d.device
+    if packed % 2 or not supports_glu_nvfp4_width(width):
+        raise ValueError(f"Expected a positive gate width divisible by {GLU_NVFP4_BN}, got packed width {packed}.")
+    if grad_2d.shape != (rows, width) or grad_2d.device != device:
+        raise ValueError(f"grad_2d must have shape {(rows, width)} on {device}.")
+    if gu_2d.stride(-1) != 1 or grad_2d.stride(-1) != 1:
+        raise ValueError("Packed gate/up and grad_2d require unit inner strides.")
+    fp8 = gu_scale is not None
+    if fp8:
+        if gu_2d.dtype != torch.float8_e4m3fn or gu_scale.dtype != torch.float32 or gu_scale.device != device:
+            raise ValueError("FP8 gate/up requires E4M3 values and FP32 scales on the same device.")
+        if gu_scale.shape != (rows, 2) or gu_scale.stride(-1) != 1:
+            raise ValueError(f"gu_scale requires shape {(rows, 2)} and unit inner stride.")
+    dtype = out_dtype or (grad_2d.dtype if fp8 else gu_2d.dtype)
+    dtypes = (grad_2d.dtype, dtype) if fp8 else (gu_2d.dtype, grad_2d.dtype, dtype)
+    if any(dt not in SUPPORTED_DTYPES for dt in dtypes):
+        raise ValueError("Expected BF16, FP16 or FP32 gate/up values and gradients.")
+    dgu = gu_2d.new_empty(gu_2d.shape, dtype=dtype)
+    if not rows:
         return dgu, None, None
-
-    n_tiles = width // GLU_NVFP4_BN
-    state, emit_nvfp4 = prepare_nvfp4_ema_step(fp8_weight, gu_2d.device)
-    if emit_nvfp4:
-        k_tiles, m_swizzle_tiles = triton.cdiv(packed_width // 16, 4), triton.cdiv(n_rows, 128)
-        dy_fp4_u8 = torch.empty((n_rows, width), device=gu_2d.device, dtype=torch.uint8)
-        dy_scale = torch.empty((m_swizzle_tiles * k_tiles * 512,), device=gu_2d.device, dtype=torch.float8_e4m3fn)
-        gs_ptr, grid = state[1:2], (m_swizzle_tiles * (128 // GLU_NVFP4_BM), n_tiles)
-    else:
-        k_tiles, dy_fp4_u8, dy_scale, gs_ptr = 0, None, None, None
-        grid = (triton.cdiv(n_rows, GLU_NVFP4_BM), n_tiles)
-
-    ptrs = (gu_2d, gu_scale_2d, grad_2d, gs_ptr, dgu, dy_fp4_u8, dy_scale, state[2:].view(torch.int32))
-    dims = (n_rows, width, gu_2d.stride(0), stride_gus, grad_2d.stride(0), k_tiles)
-    kw = {"BM": GLU_NVFP4_BM, "BN": GLU_NVFP4_BN, "EMIT_NVFP4": emit_nvfp4, "FP8_GATE_UP": is_fp8_gu}
+    if not supports_frozen_nvfp4_device(device):
+        raise ValueError("Packed NVFP4 backward requires a CUDA device with NVFP4 support.")
+    state, emit = prepare_nvfp4_ema_step(fp8_weight, device)
+    q, scales, kt = allocate_nvfp4_payload(rows, packed, device) if emit else (None, None, 0)
+    # The quantizing path writes all padded swizzle rows.
+    padded = triton.cdiv(rows, 128) * 128 if emit else rows
+    grid = triton.cdiv(padded, GLU_NVFP4_BM), width // GLU_NVFP4_BN
+    ptrs = gu_2d, gu_scale, grad_2d, state[1:2] if emit else None, dgu, q, scales, state[2:].view(torch.int32)
+    dims = rows, width, gu_2d.stride(0), gu_scale.stride(0) if fp8 else 0, grad_2d.stride(0), kt
+    kw = {"BM": GLU_NVFP4_BM, "BN": GLU_NVFP4_BN, "EMIT_NVFP4": emit, "FP8_GATE_UP": fp8}
     _packed_silu_mul_bwd_nvfp4_kernel[grid](
         *ptrs, *dims, num_warps=GLU_NVFP4_NUM_WARPS, num_stages=2, enable_fp_fusion=False, **kw
     )
-    scalar = finish_nvfp4_ema_step(fp8_weight, state, emit_nvfp4=emit_nvfp4)
-    if not emit_nvfp4:
-        return dgu, None, scalar
-    return dgu, (dy_fp4_u8.view(torch.float4_e2m1fn_x2), dy_scale, scalar), None
+    scalar = finish_nvfp4_ema_step(fp8_weight, state, emit_nvfp4=emit)
+    return (dgu, (q.view(torch.float4_e2m1fn_x2), scales, scalar), None) if emit else (dgu, None, scalar)
 
 
 def warm_muse_glimmer_glu_nvfp4_kernels(model: nn.Module) -> None:
-    enabled = muse_glimmer_kernels_enabled() and fused_glu_enabled() and frozen_fp8_base_enabled()
-    if not (torch.cuda.is_available() and enabled and frozen_fp8_bwd_nvfp4_enabled()):
+    if not (muse_glimmer_kernels_enabled() and fused_glu_enabled()):
         return
-    pairs: set[tuple[torch.device, torch.dtype]] = set()
-    for param in model.parameters():
-        if param.is_cuda and is_plain_tensor(param):
-            if param.dtype in _GLU_NVFP4_DTYPES:
-                pairs.add((param.device, param.dtype))
-            elif param.dtype == torch.float32 and torch.cuda.is_bf16_supported():
-                pairs.add((param.device, torch.bfloat16))
-    for device, dtype in sorted(pairs, key=lambda item: (item[0].index or 0, str(item[1]))):
-        if not supports_frozen_nvfp4_device(device):
-            continue
-        gu, dout = torch.zeros((2, 256), device=device, dtype=dtype), torch.zeros((2, 128), device=device, dtype=dtype)
-        gu_fp8 = torch.zeros((2, 256), device=device, dtype=torch.float8_e4m3fn)
-        gu_scale = torch.ones((2, 2), device=device, dtype=torch.float32)
+    for device, dtype in nvfp4_warmup_types(model):
+        gu = torch.zeros((2, 256), device=device, dtype=dtype)
+        dout = gu.new_zeros((2, 128))
+        gu_fp8 = gu.new_zeros(gu.shape, dtype=torch.float8_e4m3fn)
+        gu_scale = gu.new_ones((2, 2), dtype=torch.float32)
         for gu_in, sc in ((gu, None), (gu_fp8, gu_scale)):
-            dummy = FrozenFP8Weight.from_tensor(torch.zeros((256, 128), device=device, dtype=dtype))
+            dummy = FrozenFP8Weight.from_tensor(gu.new_zeros((256, 128)))
             for _ in range(2):
                 packed_silu_mul_bwd_nvfp4(gu_in, dout, dummy, gu_scale=sc, out_dtype=dtype)

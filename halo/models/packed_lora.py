@@ -1,5 +1,4 @@
-"""Model-agnostic frozen-base projection packing and row-wise FP8 quantization for plain and PEFT LoRA linears,
-with FSDP/DTensor/hook guards and ``state_dict``/``load_state_dict``/``_apply``/``merge`` restoration hooks."""
+"""Packing, FP8 quantization and restoration of frozen plain and PEFT LoRA projections."""
 
 from __future__ import annotations
 
@@ -7,11 +6,14 @@ import functools
 import types
 from collections.abc import Iterator
 from dataclasses import dataclass, field
+from itertools import batched
+from typing import NamedTuple
 
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from peft.tuners.lora.layer import Linear as LoraLinear
+from torch import Tensor
 
 from halo.env import frozen_fp8_base_enabled, is_accelerate_fsdp_launch
 from halo.kernels.frozen_lora_linear import (
@@ -34,9 +36,27 @@ FSDP_WRAPPED_ATTR = "_halo_fsdp_wrapped"
 _MAX_FUSED_LORA_BRANCHES = 3
 _CACHE_ATTRS_FIELD = "_halo_packed_cache_attrs"
 _QUANTIZED_BINDING_ATTR = "_halo_quantized_binding"
-_STATE_DICT_HOOK_ATTR = "_halo_packed_state_dict_hooked"
-_APPLY_HOOK_ATTR = "_halo_packed_apply_hooked"
 _ORIG_APPLY_ATTR = "_halo_packed_orig_apply"
+
+
+class _Branch(NamedTuple):
+    spec: tuple[int, int, float]
+    proj: LoraLinear
+    name: str
+    a: nn.Linear
+    b: nn.Linear
+    drop: nn.Module
+
+
+@dataclass(slots=True)
+class _DispatchPlan:
+    autocast: bool
+    p: float
+    specs: tuple
+    weights: tuple
+    overflow: tuple
+    adapters: tuple
+    guards: tuple
 
 
 @dataclass
@@ -52,9 +72,9 @@ class FrozenQuantizedPackedBase:
     in_features: int
     is_lora_flags: tuple[bool, ...] = ()
     base_weights: tuple[nn.Parameter, ...] = ()
-    orig_methods: list[tuple[nn.Module, str, bool, object]] = field(default_factory=list)
+    orig_methods: list[tuple[nn.Module, str, object, object]] = field(default_factory=list)
     hook_handles: list[object] = field(default_factory=list)
-    dispatch_plan: tuple | None = field(default=None, repr=False, compare=False)
+    dispatch_plan: _DispatchPlan | None = field(default=None, repr=False, compare=False)
     restored: bool = False
 
 
@@ -80,77 +100,71 @@ def is_fsdp_module(module: nn.Module) -> bool:
     )
 
 
-def _is_unhooked_non_fsdp(module: nn.Module) -> bool:
-    return not (
-        has_module_hooks(module)
-        or getattr(module, FSDP_WRAPPED_ATTR, False)
-        or getattr(module, "_is_fsdp_managed_module", False)
-    )
-
-
 def _cache_attrs(owner: nn.Module) -> tuple[str, ...]:
-    return tuple(attrs) if (attrs := getattr(owner, _CACHE_ATTRS_FIELD, None)) else ()
+    return tuple(owner.__dict__.get(_CACHE_ATTRS_FIELD, ()))
 
 
 def _packed_storage_ptrs(module: nn.Module) -> set[int]:
     return {
         packed.untyped_storage().data_ptr()
         for attr in _cache_attrs(module)
-        if type(packed := getattr(module, attr, None)) is torch.Tensor
+        if type(packed := getattr(module, attr, None)) is Tensor
     }
 
 
-def _detach_quantized_base(qb: FrozenQuantizedPackedBase, *, overwrite_weights: bool) -> None:
+def _detach_quantized_base(qb: FrozenQuantizedPackedBase) -> None:
     if qb.restored:
         return
-    qb.restored, qb.dispatch_plan = True, None
     qb.weight.clear_col_major_cache()
+    with torch.inference_mode(False), torch.no_grad():
+        offset = 0
+        for base, width in zip(qb.bases, qb.out_dims, strict=True):
+            if not base.weight.numel():
+                base.weight.data = qb.weight.dequantize(offset, width)
+            offset += width
+    qb.restored, qb.dispatch_plan = True, None
     for handle in qb.hook_handles:
         handle.remove()
     qb.hook_handles.clear()
-    for mod, name, had, orig in qb.orig_methods:
-        if had:
-            mod.__dict__[name] = orig
-        else:
-            mod.__dict__.pop(name, None)
-    qb.orig_methods.clear()
-    for mod in (*qb.bases, *qb.projs):
+    for mod, name, original, installed in qb.orig_methods:
+        if getattr(mod.__dict__.get(name), "__func__", None) is installed:
+            if original is None:
+                mod.__dict__.pop(name)
+            else:
+                mod.__dict__[name] = original
         mod.__dict__.pop(_QUANTIZED_BINDING_ATTR, None)
-    if overwrite_weights:
-        with torch.inference_mode(False), torch.no_grad():
-            offset = 0
-            for base, out_f in zip(qb.bases, qb.out_dims, strict=True):
-                if base.weight.numel() == 0:
-                    base.weight.data = qb.weight.dequantize(offset, out_f, out_dtype=qb.weight.orig_dtype)
-                offset += out_f
+    qb.orig_methods.clear()
     if getattr(qb.owner, qb.cache_attr, None) is qb:
         delattr(qb.owner, qb.cache_attr)
 
 
-def _restore_owner(owner: nn.Module, attrs: tuple[str, ...]) -> int:
-    restored = 0
+def _active_bases(owner: nn.Module, attrs):
     for attr in attrs:
-        cached = getattr(owner, attr, None)
-        if isinstance(cached, FrozenQuantizedPackedBase) and not cached.restored:
-            _detach_quantized_base(cached, overwrite_weights=True)
-            restored += 1
-    return restored
+        base = getattr(owner, attr, None)
+        if isinstance(base, FrozenQuantizedPackedBase) and not base.restored:
+            yield attr, base
 
 
 def restore_packed_base_weights(owner: nn.Module, cache_attr: str | None = None) -> None:
     """Dequantize packed base weights into their original dtype and remove quantization caches and hooks."""
-    _restore_owner(owner, (cache_attr,) if cache_attr is not None else _cache_attrs(owner))
+    for _, base in _active_bases(owner, (cache_attr,) if cache_attr is not None else _cache_attrs(owner)):
+        _detach_quantized_base(base)
 
 
 def restore_all_packed_base_weights(model: nn.Module) -> int:
     """Dequantize all packed base weights and remove their caches and hooks; return the bundle count."""
-    return sum(_restore_owner(m, _cache_attrs(m)) for m in model.modules())
+    restored = 0
+    for module in model.modules():
+        for _, base in _active_bases(module, _cache_attrs(module)):
+            _detach_quantized_base(base)
+            restored += 1
+    return restored
 
 
 def _clone_aliasing_params(owner: nn.Module, ptrs: set[int]) -> None:
     with torch.inference_mode(False), torch.no_grad():
         for p in owner.parameters():
-            if type(p.data) is torch.Tensor and p.data.untyped_storage().data_ptr() in ptrs:
+            if type(p.data) is Tensor and p.untyped_storage().data_ptr() in ptrs:
                 p.data = p.data.clone()
 
 
@@ -158,77 +172,71 @@ def iter_frozen_fp8_weights(model: nn.Module) -> Iterator[tuple[str, FrozenFP8We
     """Yield ``(owner_key, fp8_weight)`` for every active FP8-backed packed projection in deterministic order."""
     seen: set[int] = set()
     for name, module in model.named_modules():
-        for attr in sorted(_cache_attrs(module)):
-            cached = getattr(module, attr, None)
-            if (
-                isinstance(cached, FrozenQuantizedPackedBase)
-                and not cached.restored
-                and (wid := id(cached.weight)) not in seen
-            ):
+        for attr, cached in _active_bases(module, sorted(_cache_attrs(module))):
+            if (wid := id(cached.weight)) not in seen:
                 seen.add(wid)
                 yield (f"{name}.{attr}" if name else attr), cached.weight
 
 
-def _unshare_packed_state_dict(module: nn.Module, dest: dict[str, torch.Tensor], prefix: str, _meta: dict) -> None:
+def _unshare_packed_state_dict(module: nn.Module, dest: dict[str, Tensor], prefix: str, _meta: dict) -> None:
     if not (ptrs := _packed_storage_ptrs(module)):
         return
     for key, val in dest.items():
-        if key.startswith(prefix) and type(val) is torch.Tensor and val.untyped_storage().data_ptr() in ptrs:
+        if key.startswith(prefix) and type(val) is Tensor and val.untyped_storage().data_ptr() in ptrs:
             dest[key] = val.clone()
 
 
 def _apply_and_clear_packed(self: nn.Module, fn, *args, **kwargs):
     restore_packed_base_weights(self)
     ptrs = _packed_storage_ptrs(self)
-    orig = getattr(self, _ORIG_APPLY_ATTR, None)
-    result = orig(self, fn, *args, **kwargs) if orig is not None else type(self)._apply(self, fn, *args, **kwargs)
+    result = getattr(self, _ORIG_APPLY_ATTR)(fn, *args, **kwargs)
     if ptrs:
         _clone_aliasing_params(self, ptrs)
         for attr in _cache_attrs(self):
-            if type(getattr(self, attr, None)) is torch.Tensor:
+            if type(getattr(self, attr, None)) is Tensor:
                 delattr(self, attr)
     return result
 
 
-def _register_lifecycle_hooks(owner: nn.Module) -> None:
-    if not getattr(owner, _STATE_DICT_HOOK_ATTR, False):
+def _store_cache(owner: nn.Module, cache_attr: str, value: object) -> None:
+    if _CACHE_ATTRS_FIELD not in owner.__dict__:
         owner.register_state_dict_post_hook(_unshare_packed_state_dict)
-        setattr(owner, _STATE_DICT_HOOK_ATTR, True)
-    if not getattr(owner, _APPLY_HOOK_ATTR, False):
-        if (existing := owner.__dict__.get("_apply")) is not None:
-            orig_fn = (
-                existing.__func__
-                if isinstance(existing, types.MethodType) and existing.__self__ is owner
-                else (lambda _s, fn, *a, **kw: existing(fn, *a, **kw))
-            )
-            setattr(owner, _ORIG_APPLY_ATTR, orig_fn)
+        setattr(owner, _ORIG_APPLY_ATTR, owner._apply)
         owner._apply = types.MethodType(_apply_and_clear_packed, owner)
-        setattr(owner, _APPLY_HOOK_ATTR, True)
+    owner.__dict__.setdefault(_CACHE_ATTRS_FIELD, set()).add(cache_attr)
+    setattr(owner, cache_attr, value)
 
 
 def _detach_bound(module: nn.Module, *_args) -> None:
-    binding = module.__dict__.get(_QUANTIZED_BINDING_ATTR)
-    qb = binding[0] if isinstance(binding, tuple) else binding
-    if isinstance(qb, FrozenQuantizedPackedBase) and not qb.restored:
-        _detach_quantized_base(qb, overwrite_weights=True)
+    if binding := module.__dict__.get(_QUANTIZED_BINDING_ATTR):
+        _detach_quantized_base(binding[0])
 
 
-def _quantized_state_dict_hook(module: nn.Module, dest: dict[str, torch.Tensor], prefix: str, _meta: dict) -> None:
-    if (binding := module.__dict__.get(_QUANTIZED_BINDING_ATTR)) is None:
-        return
-    qb, offset, length = binding
-    key = f"{prefix}weight"
-    if not qb.restored and key in dest and module.weight.numel() == 0:
-        dest[key] = qb.weight.dequantize(offset, length, out_dtype=qb.weight.orig_dtype)
-
-
-def _quantized_fallback_forward(self_base: nn.Linear, x_in: torch.Tensor) -> torch.Tensor:
-    if (binding := self_base.__dict__.get(_QUANTIZED_BINDING_ATTR)) is not None:
+def _bound_weight(base: nn.Linear):
+    if not base.weight.numel() and (binding := base.__dict__.get(_QUANTIZED_BINDING_ATTR)):
         qb, offset, length = binding
-        if not qb.restored and self_base.weight.numel() == 0:
-            w_deq = qb.weight.dequantize(offset, length, out_dtype=qb.weight.orig_dtype)
-            return F.linear(x_in, w_deq, self_base.bias)
-    return F.linear(x_in, self_base.weight, self_base.bias)
+        return qb.weight.dequantize(offset, length)
+    return base.weight
+
+
+def _quantized_state_dict_hook(module: nn.Module, dest: dict[str, Tensor], prefix: str, _meta: dict) -> None:
+    if (key := f"{prefix}weight") in dest and not module.weight.numel():
+        dest[key] = _bound_weight(module)
+
+
+def _quantized_fallback_forward(self_base: nn.Linear, input: Tensor) -> Tensor:
+    return F.linear(input, _bound_weight(self_base), self_base.bias)
+
+
+def has_custom_forward(module: nn.Module) -> bool:
+    """Recognize instance overrides except the fallback installed for a live packed weight."""
+    attrs = vars(module)
+    if "forward" not in attrs:
+        return False
+    fn = attrs["forward"]
+    if _QUANTIZED_BINDING_ATTR not in attrs or not isinstance(fn, types.MethodType):
+        return True
+    return fn.__self__ is not module or fn.__func__ is not _quantized_fallback_forward
 
 
 def _quantized_apply(self_base: nn.Linear, fn, *args, **kwargs):
@@ -243,549 +251,380 @@ def _quantized_merge(self_proj: LoraLinear, *args, **kwargs):
 
 def _install_quantized_hooks(qb: FrozenQuantizedPackedBase) -> None:
     def _override(mod: nn.Module, name: str, fn) -> None:
-        qb.orig_methods.append((mod, name, name in mod.__dict__, mod.__dict__.get(name)))
+        qb.orig_methods.append((mod, name, mod.__dict__.get(name), fn))
         setattr(mod, name, types.MethodType(fn, mod))
 
     offset = 0
     for proj, linear, out_f in zip(qb.projs, qb.bases, qb.out_dims, strict=True):
         linear.__dict__[_QUANTIZED_BINDING_ATTR] = (qb, offset, out_f)
         offset += out_f
-        qb.hook_handles.extend(
-            (
-                linear.register_state_dict_post_hook(_quantized_state_dict_hook),
-                linear.register_load_state_dict_pre_hook(_detach_bound),
-            )
-        )
+        qb.hook_handles.append(linear.register_state_dict_post_hook(_quantized_state_dict_hook))
+        qb.hook_handles.append(linear.register_load_state_dict_pre_hook(_detach_bound))
         _override(linear, "forward", _quantized_fallback_forward)
         _override(linear, "_apply", _quantized_apply)
         if type(proj) is LoraLinear:
-            proj.__dict__[_QUANTIZED_BINDING_ATTR] = qb
+            proj.__dict__[_QUANTIZED_BINDING_ATTR] = linear.__dict__[_QUANTIZED_BINDING_ATTR]
             _override(proj, "merge", _quantized_merge)
 
 
-def _packed_weight_matches(
-    packed: object, bases: list[nn.Linear], out_dims: tuple[int, ...], in_f: int, dev: torch.device, dt: torch.dtype
-) -> bool:
-    if (
-        type(packed) is not torch.Tensor
-        or packed.device != dev
-        or packed.dtype != dt
-        or not packed.is_contiguous()
-        or packed.shape != (sum(out_dims), in_f)
-    ):
+def _packed_weight_matches(packed, bases, dims, in_f, dev, dt) -> bool:
+    if type(packed) is not Tensor or packed.device != dev or packed.dtype != dt or not packed.is_contiguous():
         return False
-    ptr, offset = packed.untyped_storage().data_ptr(), 0
-    for base, out_f in zip(bases, out_dims, strict=True):
-        w = base.weight
-        if (
-            w.untyped_storage().data_ptr() != ptr
-            or w.data_ptr() != packed.narrow(0, offset, out_f).data_ptr()
-            or not w.is_contiguous()
-        ):
-            return False
-        offset += out_f
-    return True
+    return packed.shape == (sum(dims), in_f) and all(
+        base.weight.data_ptr() == view.data_ptr() and base.weight.untyped_storage().data_ptr() == packed.data_ptr()
+        for base, view in zip(bases, packed.split(dims), strict=True)
+    )
 
 
-def _x_matches_base(x: torch.Tensor, dev: torch.device, dt: torch.dtype, in_f: int, *, require_cuda: bool) -> bool:
+def _x_matches_base(x: Tensor, dev: torch.device, dt: torch.dtype, in_f: int, *, require_cuda: bool) -> bool:
     return (
         not (require_cuda and dev.type != "cuda")
-        and x.device == dev
-        and x.dtype == dt
-        and x.ndim >= 1
-        and x.shape[-1] == in_f
+        and (x.device, x.dtype, x.shape[-1:]) == (dev, dt, (in_f,))
         and not (torch.is_autocast_enabled(dev.type) and torch.get_autocast_dtype(dev.type) != dt)
     )
 
 
-def _lora_flags_ok(proj: LoraLinear) -> bool:
+def _eligible(module: nn.Module) -> bool:
+    # Exact class checks reject FSDP mixins. The launch-wide guard runs once on the owner.
     return not (
-        getattr(proj, "merged", False)
-        or getattr(proj, "disable_adapters", False)
-        or getattr(proj, "fan_in_fan_out", False)
-        or (proj.lora_variant and any(a in proj.lora_variant for a in proj.active_adapters))
+        has_module_hooks(module)
+        or has_custom_forward(module)
+        or getattr(module, FSDP_WRAPPED_ATTR, False)
+        or getattr(module, "_is_fsdp_managed_module", False)
     )
 
 
-def _validate_projs(projs: tuple[nn.Module, ...]) -> tuple[list[nn.Linear], list[bool]] | None:
-    bases, is_lora_flags = [], []
+def is_plain_projection(module: nn.Module | None) -> bool:
+    """Only a bias-free linear with its original semantics can be replaced by a frozen matmul."""
+    return type(module) is nn.Linear and module.bias is None and _eligible(module)
+
+
+def _validate_projs(projs):
+    bases, flags = [], []
     for proj in projs:
-        if type(proj) is nn.Linear:
-            base, is_lora = proj, False
-        elif type(proj) is LoraLinear:
-            if has_module_hooks(proj) or is_fsdp_module(proj) or not _lora_flags_ok(proj):
-                return None
-            base, is_lora = proj.base_layer, True
-        else:
+        is_lora = type(proj) is LoraLinear
+        if is_lora and (
+            not _eligible(proj)
+            or proj.merged
+            or proj.disable_adapters
+            or proj.fan_in_fan_out
+            or (proj.lora_variant and any(a in proj.lora_variant for a in proj.active_adapters))
+        ):
             return None
-        if type(base) is not nn.Linear or base.bias is not None or has_module_hooks(base) or is_fsdp_module(base):
+        base = proj.base_layer if is_lora else proj
+        if not is_plain_projection(base):
             return None
         bases.append(base)
-        is_lora_flags.append(is_lora)
-    return bases, is_lora_flags
+        flags.append(is_lora)
+    return tuple(bases), flags
 
 
-def _can_use_fp8(
-    enabled: bool, dev: torch.device, dt: torch.dtype, total_out: int, in_f: int, *, require_cuda: bool
-) -> bool:
-    if (
-        not enabled
-        or dt not in FP8_SUPPORTED_DTYPES
-        or total_out <= 0
-        or in_f <= 0
-        or total_out % FP8_DIM_ALIGNMENT
-        or in_f % FP8_DIM_ALIGNMENT
-    ):
+def _can_use_fp8(dev, dt, total_out, in_f):
+    if dt not in FP8_SUPPORTED_DTYPES or min(total_out, in_f) <= 0:
         return False
-    return supports_frozen_fp8_device(dev) if dev.type == "cuda" else not require_cuda
+    aligned = total_out % FP8_DIM_ALIGNMENT == in_f % FP8_DIM_ALIGNMENT == 0
+    return aligned and (dev.type != "cuda" or supports_frozen_fp8_device(dev))
 
 
-def _clear_prior_and_check_storages(owner: nn.Module, cache_attr: str, bases: list[nn.Linear]) -> bool:
-    if type(prior := getattr(owner, cache_attr, None)) is torch.Tensor:
+def _clear_prior_and_check_storages(owner: nn.Module, cache_attr: str, bases: tuple[nn.Linear, ...]) -> bool:
+    if type(prior := vars(owner).pop(cache_attr, None)) is Tensor:
         _clone_aliasing_params(owner, {prior.untyped_storage().data_ptr()})
-    if hasattr(owner, cache_attr):
-        delattr(owner, cache_attr)
     seen: set[int] = set()
     for base in bases:
         w, st = base.weight, base.weight.untyped_storage()
-        if w.storage_offset() != 0 or st.nbytes() != w.numel() * w.element_size() or (ptr := st.data_ptr()) in seen:
+        if w.storage_offset() != 0 or st.nbytes() != w.nbytes or (ptr := st.data_ptr()) in seen:
             return False
         seen.add(ptr)
-    return True
+    # Rebinding a Parameter would also empty any tied projection registered under this owner.
+    weights = {id(b.weight) for b in bases}
+    return sum(id(w) in weights for _, w in owner.named_parameters(remove_duplicate=False)) <= len(weights)
 
 
-def _store_cache(owner: nn.Module, cache_attr: str, value: object) -> None:
-    setattr(owner, cache_attr, value)
-    owner.__dict__.setdefault(_CACHE_ATTRS_FIELD, set()).add(cache_attr)
-    _register_lifecycle_hooks(owner)
-
-
-def _base_weight_ok(
-    w: object, shape: tuple[int, ...], dev: torch.device, dt: torch.dtype, *, contig: bool = False
-) -> bool:
+def _frozen_weight(w, shape, dev, dt):
     return (
         type(w) is nn.Parameter
-        and type(w.data) is torch.Tensor
+        and type(w.data) is Tensor
         and not w.is_inference()
         and not w.requires_grad
-        and w.shape == shape
-        and w.device == dev
-        and w.dtype == dt
-        and (not contig or w.is_contiguous())
+        and (w.shape, w.device, w.dtype) == (shape, dev, dt)
+        and w.is_contiguous()
     )
-
-
-def _linear_matches(
-    mod: nn.Module,
-    w: nn.Parameter,
-    dev: torch.device,
-    dt: torch.dtype,
-    shape: tuple[int, ...],
-    stride: tuple[int, ...],
-) -> bool:
-    return (
-        type(mod) is nn.Linear
-        and mod.bias is None
-        and mod.weight is w
-        and type(w.data) is torch.Tensor
-        and w.device == dev
-        and w.dtype == dt
-        and w.shape == shape
-        and w.stride() == stride
-        and _is_unhooked_non_fsdp(mod)
-    )
-
-
-def _fast_validate_quantized_base(
-    cached: FrozenQuantizedPackedBase, projs: tuple[nn.Module, ...], dev: torch.device, dt: torch.dtype
-) -> bool:
-    for proj, base, bw, is_lora in zip(projs, cached.bases, cached.base_weights, cached.is_lora_flags, strict=True):
-        if not _linear_matches(base, bw, dev, dt, (0,), (1,)) or bw.is_inference() or bw.requires_grad:
-            return False
-        if is_lora:
-            if (
-                type(proj) is not LoraLinear
-                or proj.base_layer is not base
-                or not _is_unhooked_non_fsdp(proj)
-                or not _lora_flags_ok(proj)
-            ):
-                return False
-        elif type(proj) is not nn.Linear or proj is not base:
-            return False
-    return True
 
 
 def resolve_packable_projections(
     owner: nn.Module,
     cache_attr: str,
     projs: tuple[nn.Module, ...],
-    x: torch.Tensor,
+    x: Tensor,
     *,
     require_cuda: bool = True,
     use_fp8: bool | None = None,
-) -> tuple[torch.Tensor | FrozenQuantizedPackedBase, tuple[int, ...], list[bool]] | None:
+) -> tuple[Tensor | FrozenQuantizedPackedBase, tuple[int, ...], list[bool]] | None:
     """Validate frozen base weights and pack or FP8-quantize them, releasing their source storages."""
     if not projs or is_fsdp_module(owner):
         return None
-    fp8_enabled = frozen_fp8_base_enabled() if use_fp8 is None else use_fp8
-
-    if isinstance(cached := getattr(owner, cache_attr, None), FrozenQuantizedPackedBase):
-        if cached.restored or cached.projs != projs:
-            if not cached.restored:
-                _detach_quantized_base(cached, overwrite_weights=True)
-            elif getattr(owner, cache_attr, None) is cached:
-                delattr(owner, cache_attr)
-        else:
-            dev, dt = cached.weight.device, cached.weight.orig_dtype
-            if (
-                fp8_enabled
-                and _fast_validate_quantized_base(cached, projs, dev, dt)
-                and _x_matches_base(x, dev, dt, cached.in_features, require_cuda=require_cuda)
-            ):
-                return cached, cached.out_dims, list(cached.is_lora_flags)
-            if any(b.weight.requires_grad for b in cached.bases):
-                _detach_quantized_base(cached, overwrite_weights=True)
+    enabled = frozen_fp8_base_enabled() if use_fp8 is None else use_fp8
+    cached = getattr(owner, cache_attr, None)
+    validated = _validate_projs(projs)
+    if isinstance(cached, FrozenQuantizedPackedBase):
+        w = cached.weight
+        dev, dt = w.device, w.orig_dtype
+        same = enabled and not cached.restored and cached.projs == projs
+        if (
+            same
+            and (validated is None or validated[0] == cached.bases)
+            and all(
+                b.weight is bw and _frozen_weight(bw, (0,), dev, dt)
+                for b, bw in zip(cached.bases, cached.base_weights, strict=True)
+            )
+        ):
+            if validated is None:
+                if any(has_custom_forward(b) for b in (*projs, *cached.bases)):
+                    _detach_quantized_base(cached)
                 return None
-            if not _can_use_fp8(
-                fp8_enabled, dev, dt, sum(cached.out_dims), cached.in_features, require_cuda=require_cuda
-            ) or not all(_base_weight_ok(b.weight, (0,), dev, dt) for b in cached.bases):
-                _detach_quantized_base(cached, overwrite_weights=True)
-            else:
-                if (val := _validate_projs(projs)) is None:
-                    return None
-                if tuple(val[0]) != cached.bases:
-                    _detach_quantized_base(cached, overwrite_weights=True)
-                    return None
-                if not _x_matches_base(x, dev, dt, cached.in_features, require_cuda=require_cuda):
-                    return None
-                return cached, cached.out_dims, val[1]
-
-    if (val := _validate_projs(projs)) is None:
+            if _x_matches_base(x, dev, dt, cached.in_features, require_cuda=require_cuda):
+                return cached, cached.out_dims, validated[1]
+            return None
+        _detach_quantized_base(cached)
+        cached = None
+    if validated is None:
         return None
-    bases, is_lora_flags = val
-    fw = bases[0].weight
-    dev, dt, in_f = fw.device, fw.dtype, bases[0].in_features
+    bases, flags = validated
+    first, in_f = bases[0].weight, bases[0].in_features
+    dev, dt = first.device, first.dtype
     if (
         dt not in SUPPORTED_DTYPES
         or not _x_matches_base(x, dev, dt, in_f, require_cuda=require_cuda)
-        or not all(_base_weight_ok(b.weight, (b.out_features, in_f), dev, dt, contig=True) for b in bases)
+        or not all(_frozen_weight(b.weight, (b.out_features, in_f), dev, dt) for b in bases)
     ):
         return None
-
-    out_dims = tuple(b.out_features for b in bases)
-    total_out = sum(out_dims)
-
-    if _can_use_fp8(fp8_enabled, dev, dt, total_out, in_f, require_cuda=require_cuda):
-        prior = getattr(owner, cache_attr, None)
-        already = _packed_weight_matches(prior, bases, out_dims, in_f, dev, dt)
-        if not already and not _clear_prior_and_check_storages(owner, cache_attr, bases):
-            return None
-        with torch.inference_mode(False), torch.no_grad():
-            if already and isinstance(prior, torch.Tensor):
-                weight = FrozenFP8Weight.from_tensor(prior)
-                delattr(owner, cache_attr)
-            else:
-                weight = FrozenFP8Weight.from_slices([b.weight.data for b in bases])
-            for base in bases:
-                base.weight.data = torch.empty((0,), device=dev, dtype=dt)
-        qb = FrozenQuantizedPackedBase(
-            owner,
-            cache_attr,
-            weight,
-            projs,
-            tuple(bases),
-            out_dims,
-            in_f,
-            tuple(is_lora_flags),
-            tuple(b.weight for b in bases),
-        )
-        _store_cache(owner, cache_attr, qb)
-        _install_quantized_hooks(qb)
-        return qb, out_dims, is_lora_flags
-
-    if len(bases) == 1:
-        return bases[0].weight.data, out_dims, is_lora_flags
-
-    packed = getattr(owner, cache_attr, None)
-    if not _packed_weight_matches(packed, bases, out_dims, in_f, dev, dt):
-        if not _clear_prior_and_check_storages(owner, cache_attr, bases):
-            return None
-        with torch.inference_mode(False), torch.no_grad():
-            packed, offset = torch.empty((total_out, in_f), device=dev, dtype=dt), 0
-            for base, out_f in zip(bases, out_dims, strict=True):
-                target = packed.narrow(0, offset, out_f)
-                target.copy_(base.weight.data)
-                base.weight.data = target
-                offset += out_f
-        _store_cache(owner, cache_attr, packed)
-
-    assert isinstance(packed, torch.Tensor)
-    return packed, out_dims, is_lora_flags
+    dims = tuple(b.out_features for b in bases)
+    quantize = enabled and _can_use_fp8(dev, dt, sum(dims), in_f)
+    if len(bases) == 1 and not quantize:
+        return first.data, dims, flags
+    packed = _packed_weight_matches(cached, bases, dims, in_f, dev, dt)
+    if not packed and not _clear_prior_and_check_storages(owner, cache_attr, bases):
+        return None
+    with torch.inference_mode(False), torch.no_grad():
+        weights = tuple(b.weight for b in bases)
+        if quantize:
+            weight = FrozenFP8Weight.from_tensor(cached) if packed else FrozenFP8Weight.from_slices(weights)
+            for w in weights:
+                w.data = w.new_empty((0,))
+            cached = FrozenQuantizedPackedBase(
+                owner, cache_attr, weight, projs, bases, dims, in_f, tuple(flags), weights
+            )
+            _install_quantized_hooks(cached)
+        elif not packed:
+            cached = torch.cat(weights)
+            for w, view in zip(weights, cached.split(dims), strict=True):
+                w.data = view
+        else:
+            return cached, dims, flags
+    _store_cache(owner, cache_attr, cached)
+    return cached, dims, flags
 
 
 def _resolve_fused_dropout_p(dropout: nn.Module) -> float | None:
-    if has_module_hooks(dropout):
+    if has_module_hooks(dropout) or has_custom_forward(dropout):
         return None
     if type(dropout) is nn.Identity:
         return 0.0
     if type(dropout) is nn.Dropout and not dropout.inplace:
-        p = 0.0 if (not dropout.training or dropout.p == 0.0) else float(dropout.p)
+        p = float(dropout.p) if dropout.training else 0.0
         return p if 0.0 <= p < 1.0 else None
     return None
 
 
-def _is_plain_lora_linear(
-    mod: nn.Module, dev: torch.device, dt: torch.dtype, *, allow_fp32_autocast: bool = False
-) -> bool:
-    if (
-        type(mod) is not nn.Linear
-        or mod.bias is not None
-        or has_module_hooks(mod)
-        or is_fsdp_module(mod)
-        or type(mod.weight) is not nn.Parameter
-        or type(mod.weight.data) is not torch.Tensor
-        or mod.weight.device != dev
-        or mod.weight.ndim != 2
-        or mod.weight.stride(1) != 1
-    ):
+def _is_plain_lora_linear(mod, dev, dt, *, allow_fp32_autocast=False, guard=None) -> bool:
+    if not is_plain_projection(mod):
         return False
-    return mod.weight.dtype == dt or (allow_fp32_autocast and mod.weight.dtype == torch.float32)
+    w = mod.weight
+    if type(w) is not nn.Parameter or type(w.data) is not Tensor or w.device != dev:
+        return False
+    if guard is not None:
+        weight, dtype, shape, stride = guard
+        return w is weight and w.dtype == dtype and w.shape == shape and w.stride() == stride
+    return w.ndim == 2 and w.stride(1) == 1 and (w.dtype == dt or (allow_fp32_autocast and w.dtype == torch.float32))
 
 
-def _cached_dispatch_matches(
-    plan: tuple, autocast_active: bool, x: torch.Tensor, dev: torch.device, dt: torch.dtype, in_f: int
-) -> bool:
-    p_autocast, _, _, _, _, proj_guards, branch_guards = plan
-    if (
-        p_autocast != autocast_active
-        or type(x.data) is not torch.Tensor
-        or x.device != dev
-        or x.dtype != dt
-        or x.ndim < 1
-        or x.shape[-1] != in_f
-        or any(proj.active_adapters != exp_adapters for proj, exp_adapters in proj_guards)
-    ):
+def _weight_guard(layer):
+    w = layer.weight
+    return w, w.dtype, w.shape, w.stride()
+
+
+def _cached_dispatch_matches(plan: _DispatchPlan, autocast_active, x, dev, dt, in_f) -> bool:
+    if plan.autocast != autocast_active or type(x.data) is not Tensor or (x.device, x.dtype) != (dev, dt):
         return False
-    for proj, adapter, exp_s, la_meta, lb_meta, drop, exp_tr, exp_dp in branch_guards:
+    if x.shape[-1:] != (in_f,) or any(p.active_adapters != names for p, names in plan.adapters):
+        return False
+    for branch, a_guard, b_guard, training, prob in plan.guards:
+        spec, proj, name, a, b, drop = branch
         if (
-            adapter not in proj.lora_A
-            or adapter not in proj.lora_B
-            or adapter not in proj.lora_dropout
-            or proj.lora_A[adapter] is not la_meta[0]
-            or proj.lora_B[adapter] is not lb_meta[0]
-            or proj.lora_dropout[adapter] is not drop
-            or float(proj.scaling[adapter]) != exp_s
-            or has_module_hooks(drop)
-            or not _linear_matches(la_meta[0], *la_meta[1:])
-            or not _linear_matches(lb_meta[0], *lb_meta[1:])
+            proj.lora_A._modules.get(name) is not a
+            or proj.lora_B._modules.get(name) is not b
+            or proj.lora_dropout._modules.get(name) is not drop
+            or float(proj.scaling[name]) != spec[2]
+            or drop.training != training
+            or getattr(drop, "p", None) != prob
+            or _resolve_fused_dropout_p(drop) != plan.p
+            or not _is_plain_lora_linear(a, dev, dt, guard=a_guard)
+            or not _is_plain_lora_linear(b, dev, dt, guard=b_guard)
         ):
-            return False
-        if type(drop) is nn.Dropout:
-            if drop.inplace or drop.training != exp_tr or float(drop.p) != exp_dp:
-                return False
-        elif type(drop) is not nn.Identity:
             return False
     return True
 
 
-def _add_extra_deltas(
-    out: torch.Tensor, extra_deltas: dict[int, torch.Tensor], out_dims: tuple[int, ...], lead_shape: tuple[int, ...]
-) -> torch.Tensor:
-    if not extra_deltas:
+def _add_extra_deltas(out, deltas, dims):
+    if not deltas:
         return out
-    parts, offset = [], 0
-    for out_f in out_dims:
-        parts.append(extra_deltas[offset] if offset in extra_deltas else out.new_zeros(*lead_shape, out_f))
-        offset += out_f
+    parts = []
+    offset = 0
+    for width in dims:
+        parts.append(deltas[offset] if offset in deltas else out.new_zeros((*out.shape[:-1], width)))
+        offset += width
     return out + torch.cat(parts, dim=-1)
 
 
-def _run_fused_plan(
-    x: torch.Tensor,
-    base_w: torch.Tensor | FrozenFP8Weight,
-    dt: torch.dtype,
-    out_dims: tuple[int, ...],
-    fused_p: float,
-    fused_specs: tuple[tuple[int, int, float], ...],
-    fused_weights: tuple[torch.Tensor, ...],
-    extra_chunks: tuple[tuple[tuple[int, int, float, nn.Linear, nn.Linear], ...], ...],
-    x_source: tuple | None,
-    prequant_fp8: tuple[torch.Tensor, torch.Tensor] | None,
-) -> torch.Tensor:
-    extra_deltas: dict[int, torch.Tensor] = {}
-    if extra_chunks:
-        x_2d = as_2d_row_major(x)
-        for chunk in extra_chunks:
-            w_a_ins = tuple(la.weight if la.weight.dtype == dt else la.weight.to(dt) for _, _, _, la, _ in chunk)
-            h_a_list = (
-                tuple(F.linear(x_2d, w_a) for w_a in w_a_ins)
-                if fused_p == 0.0
-                else fused_dropout_lora_a_group(x_2d, w_a_ins, p=fused_p, training=True)
+def _accumulate(deltas, offset, value):
+    deltas[offset] = deltas[offset] + value if offset in deltas else value
+
+
+def _run_fused_plan(x, base, dims, plan, source, prequant):
+    deltas = {}
+    if plan.overflow:
+        x2 = as_2d_row_major(x)
+        for group in plan.overflow:
+            weights = tuple(br.a.weight.to(x.dtype) for br in group)
+            activations = (
+                fused_dropout_lora_a_group(x2, weights, p=plan.p, training=True)
+                if plan.p
+                else tuple(F.linear(x2, w) for w in weights)
             )
-            for (off, out_f, s, _, lb), h_a in zip(chunk, h_a_list, strict=True):
-                wb = lb.weight if lb.weight.dtype == dt else lb.weight.to(dt)
-                delta = F.linear(h_a, wb).view(*x.shape[:-1], out_f)
-                delta = delta * s if s != 1.0 else delta
-                extra_deltas[off] = extra_deltas[off] + delta if off in extra_deltas else delta
-    tail = (
-        (*fused_weights, x_source, prequant_fp8)
-        if prequant_fp8 is not None
-        else (*fused_weights, *((x_source,) if x_source is not None else ()))
+            for br, ha in zip(group, activations, strict=True):
+                offset, width, scale = br.spec
+                delta = F.linear(ha, br.b.weight.to(x.dtype)).view(*x.shape[:-1], width)
+                _accumulate(deltas, offset, delta if scale == 1.0 else delta * scale)
+    out = FrozenLinearWithFusedLoRA.apply_validated(x, base, plan.specs, plan.p, *plan.weights, source, prequant)
+    return _add_extra_deltas(out, deltas, dims)
+
+
+def _dispatch_plan(branches, x, dev, dt, autocast, adapters):
+    if type(x.data) is not Tensor or x.device != dev or x.dtype != dt:
+        return None, branches
+    candidates, fallback, probs = [], [], set()
+    for br in branches:
+        if (
+            (p := _resolve_fused_dropout_p(br.drop)) is not None
+            and _is_plain_lora_linear(br.a, dev, dt, allow_fp32_autocast=autocast)
+            and _is_plain_lora_linear(br.b, dev, dt, allow_fp32_autocast=autocast)
+            and br.b.weight.shape == (br.spec[1], br.a.weight.shape[0])
+        ):
+            candidates.append(br)
+            probs.add(p)
+        else:
+            fallback.append(br)
+    if len(probs) != 1:
+        return None, branches
+    p = probs.pop()
+    probe = try_view_2d_row_major(x.detach())
+    if probe is None:
+        probe = x.new_empty((0, x.shape[-1]))
+    groups = tuple(batched(candidates, _MAX_FUSED_LORA_BRANCHES))
+    if not all(
+        supports_fused_lora_dropout_linear(probe, tuple(br.a.weight for br in group), p, allow_fp32_weights=autocast)
+        for group in groups
+    ):
+        return None, branches
+    specs = tuple(br.spec for br in groups[0])
+    weights = tuple(w for br in groups[0] for w in (br.a.weight, br.b.weight))
+    guards = tuple(
+        (br, _weight_guard(br.a), _weight_guard(br.b), br.drop.training, getattr(br.drop, "p", None))
+        for br in candidates
     )
-    out = FrozenLinearWithFusedLoRA.apply(x, base_w, fused_specs, fused_p, *tail)
-    return _add_extra_deltas(out, extra_deltas, out_dims, x.shape[:-1])
+    return _DispatchPlan(autocast, p, specs, weights, groups[1:], adapters, guards), fallback
 
 
 def forward_packed_projections(
-    x: torch.Tensor,
-    packed_base: torch.Tensor | FrozenQuantizedPackedBase,
+    x: Tensor,
+    packed_base: Tensor | FrozenQuantizedPackedBase,
     projs: tuple[nn.Module, ...],
     out_dims: tuple[int, ...],
     is_lora_flags: list[bool],
     *,
     x_source: tuple | None = None,
-    prequant_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
-) -> torch.Tensor:
-    """Compute one packed (or standalone) frozen base GEMM plus per-projection PEFT LoRA deltas with exact parity."""
-    is_quantized = isinstance(packed_base, FrozenQuantizedPackedBase)
-    if prequant_fp8 is not None and not is_quantized:
+    prequant_fp8: tuple[Tensor, Tensor] | None = None,
+) -> Tensor:
+    """Run the resolved frozen GEMM with its active PEFT deltas and optional saved activation source."""
+    quantized = isinstance(packed_base, FrozenQuantizedPackedBase)
+    if quantized and (packed_base.restored or projs != packed_base.projs or out_dims != packed_base.out_dims):
+        raise ValueError("Stale packed projection group. Resolve it again after modifying the projections.")
+    if any(has_custom_forward(p) or (type(p) is LoraLinear and has_custom_forward(p.base_layer)) for p in projs):
+        raise ValueError("A custom projection forward was installed after packing. Resolve the projections again.")
+    if prequant_fp8 is not None and not quantized:
         raise ValueError("prequant_fp8 requires a FrozenFP8Weight consumer.")
-    base_w: torch.Tensor | FrozenFP8Weight = packed_base.weight if is_quantized else packed_base
-    dev, dt = (
-        (base_w.device, base_w.orig_dtype) if isinstance(base_w, FrozenFP8Weight) else (base_w.device, base_w.dtype)
-    )
-    autocast_active = (
+    base = packed_base.weight if quantized else packed_base
+    dev, dt = base.device, base.orig_dtype if quantized else base.dtype
+    autocast = (
         dt in FP8_SUPPORTED_DTYPES and torch.is_autocast_enabled(dev.type) and torch.get_autocast_dtype(dev.type) == dt
     )
-
-    if is_quantized and (plan := packed_base.dispatch_plan) is not None:
-        if _cached_dispatch_matches(plan, autocast_active, x, dev, dt, packed_base.in_features):
-            return _run_fused_plan(x, base_w, dt, out_dims, *plan[1:5], x_source, prequant_fp8)
+    if quantized and (plan := packed_base.dispatch_plan) is not None:
+        if _cached_dispatch_matches(plan, autocast, x, dev, dt, packed_base.in_features):
+            return _run_fused_plan(x, base, out_dims, plan, x_source, prequant_fp8)
         packed_base.dispatch_plan = None
 
-    entries, fused_cands, fb_cands, fused_p_set, offset = [], [], [], set(), 0
-    for proj, out_f, is_lora in zip(projs, out_dims, is_lora_flags, strict=True):
+    branches, adapters, offset = [], [], 0
+    for proj, width, is_lora in zip(projs, out_dims, is_lora_flags, strict=True):
         if is_lora:
-            assert isinstance(proj, LoraLinear)
-            for adapter in proj.active_adapters:
-                if adapter not in proj.lora_A:
-                    continue
-                la, lb, drop = proj.lora_A[adapter], proj.lora_B[adapter], proj.lora_dropout[adapter]
-                entry = (offset, out_f, float(proj.scaling[adapter]), proj, la, lb, drop, adapter)
-                entries.append(entry)
-                if (
-                    (eff_p := _resolve_fused_dropout_p(drop)) is not None
-                    and _is_plain_lora_linear(la, dev, dt, allow_fp32_autocast=autocast_active)
-                    and _is_plain_lora_linear(lb, dev, dt, allow_fp32_autocast=autocast_active)
-                    and lb.weight.shape == (out_f, la.weight.shape[0])
-                ):
-                    fused_cands.append(entry)
-                    fused_p_set.add(eff_p)
-                else:
-                    fb_cands.append(entry)
-        offset += out_f
-
-    extra_deltas: dict[int, torch.Tensor] = {}
-
-    use_fused, fused_p, fused_chunks = False, 0.0, []
-    if fused_cands and len(fused_p_set) == 1 and type(x.data) is torch.Tensor and x.device == dev and x.dtype == dt:
-        fused_p, x_det = next(iter(fused_p_set)), x.detach()
-        x_probe = try_view_2d_row_major(x_det)
-        if x_probe is None:
-            x_probe = x_det.new_empty((0, x_det.shape[-1]))
-        fused_chunks = [
-            fused_cands[i : i + _MAX_FUSED_LORA_BRANCHES] for i in range(0, len(fused_cands), _MAX_FUSED_LORA_BRANCHES)
-        ]
-        use_fused = all(
-            supports_fused_lora_dropout_linear(
-                x_probe, tuple(c[4].weight for c in ch), fused_p, allow_fp32_weights=autocast_active
-            )
-            for ch in fused_chunks
-        )
-
-    if use_fused:
-        primary = fused_chunks[0]
-        fused_specs = tuple((off, out_f, s) for off, out_f, s, *_ in primary)
-        fused_weights = tuple(w for _, _, _, _, la, lb, _, _ in primary for w in (la.weight, lb.weight))
-        extra_chunks = tuple(
-            tuple((off, out_f, s, la, lb) for off, out_f, s, _, la, lb, _, _ in ch) for ch in fused_chunks[1:]
-        )
-        if is_quantized and not fb_cands:
-            proj_guards = tuple(
-                (p, list(p.active_adapters)) for p, is_l in zip(projs, is_lora_flags, strict=True) if is_l
-            )
-            branch_guards = tuple(
-                (
-                    proj,
-                    adapter,
-                    s,
-                    (la, la.weight, dev, la.weight.dtype, la.weight.shape, la.weight.stride()),
-                    (lb, lb.weight, dev, lb.weight.dtype, lb.weight.shape, lb.weight.stride()),
-                    drop,
-                    drop.training if type(drop) is nn.Dropout else False,
-                    float(drop.p) if type(drop) is nn.Dropout else 0.0,
-                )
-                for _, _, s, proj, la, lb, drop, adapter in fused_cands
-            )
-            packed_base.dispatch_plan = (
-                autocast_active,
-                fused_p,
-                fused_specs,
-                fused_weights,
-                extra_chunks,
-                proj_guards,
-                branch_guards,
-            )
-        out = _run_fused_plan(
-            x, base_w, dt, out_dims, fused_p, fused_specs, fused_weights, extra_chunks, x_source, prequant_fp8
-        )
-        for off, _, s, proj, la, lb, drop, _ in fb_cands:
-            d = (lb(la(drop(proj._cast_input_dtype(x, la.weight.dtype)))) * s).to(dt)
-            extra_deltas[off] = extra_deltas[off] + d if off in extra_deltas else d
-    else:
-        lora_specs, lora_pairs = [], []
-        for off, out_f, s, proj, la, lb, drop, _ in entries:
-            h_a = la(drop(proj._cast_input_dtype(x, la.weight.dtype)))
-            if _is_plain_lora_linear(lb, dev, dt) and h_a.dtype == dt and h_a.device == dev:
-                lora_specs.append((off, out_f, s))
-                lora_pairs.extend((h_a, lb.weight))
-            else:
-                d = (lb(h_a) * s).to(dt)
-                extra_deltas[off] = extra_deltas[off] + d if off in extra_deltas else d
-        if not is_quantized and not lora_specs:
-            out = F.linear(x, base_w)
+            adapters.append((proj, list(proj.active_adapters)))
+            for name in proj.active_adapters:
+                if name in proj.lora_A:
+                    spec = (offset, width, float(proj.scaling[name]))
+                    branches.append(
+                        _Branch(spec, proj, name, proj.lora_A[name], proj.lora_B[name], proj.lora_dropout[name])
+                    )
+        offset += width
+    plan, fallback = _dispatch_plan(branches, x, dev, dt, autocast, tuple(adapters))
+    if plan is not None:
+        if quantized and not fallback and sum(len(names) for _, names in adapters) == len(branches):
+            packed_base.dispatch_plan = plan
+        out = _run_fused_plan(x, base, out_dims, plan, x_source, prequant_fp8)
+    specs, pairs, deltas = [], [], {}
+    for spec, proj, _, a, b, drop in fallback:
+        ha = a(drop(proj._cast_input_dtype(x, a.weight.dtype)))
+        if plan is None and _is_plain_lora_linear(b, dev, dt) and ha.dtype == dt and ha.device == dev:
+            specs.append(spec)
+            pairs.extend((ha, b.weight))
         else:
-            out = FrozenLinearWithLoRA.apply(
-                x, base_w, tuple(lora_specs), *lora_pairs, *((prequant_fp8,) if prequant_fp8 is not None else ())
-            )
-
-    return _add_extra_deltas(out, extra_deltas, out_dims, x.shape[:-1])
+            _accumulate(deltas, spec[0], (b(ha) * spec[2]).to(dt))
+    if plan is None:
+        out = (
+            FrozenLinearWithLoRA.apply(x, base, tuple(specs), *pairs, prequant_fp8)
+            if quantized or specs
+            else F.linear(x, base)
+        )
+    return _add_extra_deltas(out, deltas, out_dims)
 
 
 def run_packed_projection(
     owner: nn.Module,
     cache_attr: str,
     projs: tuple[nn.Module, ...],
-    x: torch.Tensor,
+    x: Tensor,
     *,
     require_cuda: bool = True,
     use_fp8: bool | None = None,
     x_source: tuple | None = None,
-    prequant_fp8: tuple[torch.Tensor, torch.Tensor] | None = None,
-    packed_info: tuple[torch.Tensor | FrozenQuantizedPackedBase, tuple[int, ...], list[bool]] | None = None,
-) -> torch.Tensor | None:
+    prequant_fp8: tuple[Tensor, Tensor] | None = None,
+    packed_info: tuple[Tensor | FrozenQuantizedPackedBase, tuple[int, ...], list[bool]] | None = None,
+) -> Tensor | None:
     """Resolve and execute a packed or standalone frozen-base projection group, or return ``None`` if ineligible."""
-    info = (
-        packed_info
-        if packed_info is not None
-        else resolve_packable_projections(owner, cache_attr, projs, x, require_cuda=require_cuda, use_fp8=use_fp8)
+    info = packed_info or resolve_packable_projections(
+        owner, cache_attr, projs, x, require_cuda=require_cuda, use_fp8=use_fp8
     )
-    if prequant_fp8 is not None and info is None:
-        raise ValueError("prequant_fp8 requires an eligible frozen FP8 projection group.")
-    return (
-        None
-        if info is None
-        else forward_packed_projections(
-            x, info[0], projs, info[1], info[2], x_source=x_source, prequant_fp8=prequant_fp8
-        )
-    )
+    if info is None:
+        if prequant_fp8 is not None:
+            raise ValueError("prequant_fp8 requires an eligible frozen FP8 projection group.")
+        return None
+    base, dims, flags = info
+    return forward_packed_projections(x, base, projs, dims, flags, x_source=x_source, prequant_fp8=prequant_fp8)

@@ -106,6 +106,75 @@ def test_precomputed_grad_handoff_and_mlp_dispatch(monkeypatch):
         assert glu.can_fuse_glu_nvfp4_bwd(x, fw) is (m >= 2048)
 
 
+def test_fused_glu_capture_and_broadcast_backward():
+    torch.manual_seed(113)
+    fw = fl.FrozenFP8Weight.from_tensor(torch.randn(128, 128, dtype=BF16))
+    fw.w_nvfp4_bwd_cache = quantize_bwd_from_fp8(fw.w_fp8, fw.w_scale)
+    x = torch.randn(1, 5, 128, dtype=BF16, requires_grad=True)
+    a, b, c, d = weights = tuple(
+        torch.randn(*shape, dtype=BF16, requires_grad=True) for shape in ((16, 128), (64, 16)) * 2
+    )
+    specs = ((0, 64, 2.0), (64, 64, 0.5))
+    apply = fl.FrozenLinearWithFusedLoRA.apply
+    outer, inner = [], []
+    with fl.capture_lora_b_handoff(outer):
+        with fl.capture_lora_b_handoff(inner):
+            apply(x, fw, specs, 0.0, a, b.detach(), c, d)
+            apply(x, fw, specs, 0.0, a, b, c[:8], d[:, :8].contiguous())
+            apply(x, fw, specs[::-1], 0.0, *weights)
+            assert not inner
+            apply(x, fw, specs, 0.0, *weights)
+        gu = apply(x, fw, specs, 0.0, *weights)
+    apply(x, fw, specs, 0.0, *weights)
+    assert len(inner) == len(outer) == 1
+    hg, hu, wg, wu, sg, su, dtg, dtu = outer[0]
+    assert wg is b and wu is d and (sg, su, dtg, dtu) == (2.0, 0.5, BF16, BF16)
+    assert_bytes((hg, hu), (x.view(5, 128) @ a.T, x.view(5, 128) @ c.T))
+    dy = torch.randn_like(gu)
+    expected = torch.autograd.grad(gu, (x, *weights), dy, retain_graph=True)
+    payload = quantize_nvfp4_swizzled(dy.view(5, 128))
+    grads = tuple(
+        (g @ wb, fl.scaled_mm_2d(g.T, ha, scale))
+        for g, wb, ha, scale in zip(dy.view(5, 128).chunk(2, 1), (wg, wu), (hg, hu), (sg, su), strict=True)
+    )
+    dummy = dy.new_empty(1).expand_as(dy)
+    register(dummy, *payload)
+    assert pop(dummy) is None
+    with pytest.raises(ValueError, match="zero-stride"):
+        fl.register_precomputed_grad_fused_glu(dy, payload, grads)
+    with pytest.raises(ValueError, match="Precomputed NVFP4"):
+        fl.register_precomputed_grad_fused_glu(dummy, (payload[0][:-1], *payload[1:]), grads)
+    pending = [dy.new_empty(1).expand_as(dy) for _ in range(8)]
+    for t in (dummy, *pending):
+        fl.register_precomputed_grad_fused_glu(t, payload, grads)
+    with patch.object(fl, "as_2d_row_major", side_effect=AssertionError("materialized dGU")):
+        actual = torch.autograd.grad(gu, (x, *weights), dummy)
+    assert_bytes(actual, expected)
+    assert fl.pop_precomputed_grad_fused_glu(dummy) is None
+    assert all(fl.pop_precomputed_grad_fused_glu(t)[1] is grads for t in pending)
+
+
+@pytest.mark.parametrize("fp8", [False, True])
+@pytest.mark.parametrize("split", [False, True])
+@pytest.mark.parametrize("aligned", [False, True])
+def test_sm120_fused_glu_lora_spills(tmp_path, fp8, split, aligned):
+    ptrs = ("*fp8e4nv" if fp8 else "*bf16", "*fp32", "*bf16", "*fp32", "*u8", "*fp8e4nv", "*i32")
+    ptrs += ("*bf16",) * 4 + ("*fp32",) * 2 + ("*fp32" if split else "*bf16",) * 2
+    ce = {"BM": 64, "BN": 64, "BLOCK_R": 64, "EVEN_R": True, "HAS_SPLIT_M": split, "FP8_GATE_UP": fp8}
+    ptx = compile_ptx(
+        glu._packed_silu_mul_bwd_nvfp4_lora_kernel,
+        120,
+        ptrs,
+        ce,
+        aligned=aligned,
+        num_warps=4,
+        num_stages=2,
+        enable_fp_fusion=False,
+    )
+    assert "cvt.rn.satfinite.e2m1x2.f32" in ptx and "mma.sync" in ptx
+    assert_no_spills(ptx, tmp_path)
+
+
 @pytest.mark.parametrize("fp8", [False, True])
 @pytest.mark.parametrize("emit", [False, True])
 def test_sm120_spill_and_register_budget(tmp_path, fp8, emit):

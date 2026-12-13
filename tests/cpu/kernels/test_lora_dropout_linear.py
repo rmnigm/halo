@@ -44,6 +44,9 @@ def test_support_dx_boundaries_and_fp8_sources(monkeypatch):
         assert ld.try_view_2d_row_major(z).shape == ld.as_2d_row_major(z).shape == (z.shape[:-1].numel(), 0)
     assert not ld.fused_dropout_lora_a_fwd(_cuda(8, 0), [_cuda(16, 0)], 0.05, [1])[0].count_nonzero()
     gu, sc, kind = _cuda(8, 128, dt=FP8), _cuda(8, 2, dt=FP32), ld.X_SRC_PACKED_SILU_MUL_FP8
+    for scale in (sc, sc[:, :1], _cuda(8, 1), _cuda(7, 1, dt=FP32)):
+        with pytest.raises(ValueError, match="x_scale"):
+            ld.fused_dropout_lora_a_fwd(gu[:, :64], [w], 0.05, [1], x_scale=scale)
     rms = (ld.X_SRC_CENTERED_RMSNORM, _cuda(8, 64, dt=FP8), _cuda(64), _cuda(8, dt=FP32))
     for src in (rms, (kind, gu, sc)):
         transform, saved = ld.prepare_x_source_for_save(x, src, True)
@@ -74,9 +77,15 @@ def test_seeds_and_splits():
     assert list(map(ld._dropout_thresh_u16, (0.0, 1.0, 0.05))) == [0, 65536, round(0.05 * 65536)]
     for k in (4096, 6656, 19968):
         sk, kt = ld._resolve_fwd_split_k(4096, k, 64, 64)
-        sm, mt = ld._resolve_dwa_split_m(4096, k, 64, 64)
         assert sk >= 2 and (sk - 1) * kt < triton.cdiv(k, 64) <= sk * kt
-        assert (sm == 1 if k == 19968 else sm >= 2) and (sm - 1) * mt < 64 <= sm * mt
+    for k, bk, expected in ((6656, 32, 5), (6656, 64, 6), (19968, 64, 3), (4096, 64, 8)):
+        assert ld._resolve_dwa_split_m(1024, k, 64, bk) == (1, 16)
+        assert ld._resolve_dwa_split_m(2048, k, 64, bk)[0] == (expected if k == 6656 else 1)
+        sm, mt = ld._resolve_dwa_split_m(4096, k, 64, bk)
+        assert sm == expected and (sm - 1) * mt < 64 <= sm * mt
+    assert ld._resolve_dwa_split_m(192, 19968, 64, 64) == (1, 3)
+    for m in (1024, 2048, 4096):
+        assert ld._resolve_fwd_split_k(m, 4096, 32, 128) == (1, 32)
     for k, bm, bk, long in ((6656, 64, 32, 8192), (19968, 32, 128, 10240)):
         assert [ld._resolve_fwd_split_k(m, k, bm, bk)[0] for m in (4096, long)] == [4, 1]
     tile = ld._resolve_tile_config
@@ -99,22 +108,32 @@ def test_eager_fallback():
         ld.fused_dropout_lora_a_fwd(x, ws, 0.05, [1, 2])
 
 
-def _compile(fn, arch, n, dt=BF16, *, drop=True, flag=True, xt=0, large=False, i64=False, aligned=False):
+def _compile(
+    fn, arch, n, dt=BF16, *, drop=True, flag=True, xt=0, large=False, i64=False, aligned=False, fp8=False, rank=64
+):
     opts = {"is_dx": fn is _DX, "is_dwa": fn is _DWA, "x_transform": xt, "large_m": large}
-    bm, bk, br, warps, stages = ld._resolve_tile_config(64, n, dt, **opts)
+    if fn is _DWA:
+        opts.update(has_split_m=flag, has_dropout=drop)
+    if fn is _FWD:
+        opts["unsplit_fp8_fwd"] = fp8 and not flag
+    bm, bk, br, warps, stages = ld._resolve_tile_config(rank, n, dt, **opts)
     ce = {"NUM_BRANCHES": n, "HAS_DROPOUT": drop, "EVEN_R": True, "USE_I64_OFFSET": i64}
     split = {_DWA: "HAS_SPLIT_M", _FWD: "HAS_SPLIT_K", _DX: "ACCUMULATE_DX"}[fn]
     ce.update({split: flag}, BM=bm, BK=bk, BLOCK_R=br)
     ty = {BF16: "*bf16", FP16: "*fp16", FP32: "*fp32"}[dt]
     out = ("*fp32" if flag else ty,) * 3
     ptrs = (ty,) * 4 + ((ty,) * 3 if fn is _DX else out)
+    if fn is _FWD:
+        ce["X_IS_FP8"] = fp8
+        ptrs = ("*fp8e4nv" if fp8 else ty, *ptrs[1:], "*fp32")
     if fn is _DWA:
         ce["X_TRANSFORM"] = xt
         src = (ty, ty, "*fp32" if xt == ld.X_SRC_CENTERED_RMSNORM else ty)
         if xt == ld.X_SRC_PACKED_SILU_MUL_FP8:
             src = ("*fp8e4nv", "*fp32", "*fp8e4nv")
         ptrs = src + (ty,) * 3 + out
-    return compile_ptx(fn, arch, ptrs, ce, aligned=aligned, num_warps=warps, num_stages=stages)
+    ce["HAS_SEED_SALT"] = False
+    return compile_ptx(fn, arch, (*ptrs, "*i64"), ce, aligned=aligned, num_warps=warps, num_stages=stages)
 
 
 @pytest.mark.parametrize("arch", [90, 100, 103, 120])
@@ -138,6 +157,27 @@ def test_sm120_vectorization_and_spills(tmp_path, fn, xt, large, n):
     )
     assert re.search(r"st\.global(?:\.[a-z]+)*\.v4\.", ptx)
     assert_no_spills(ptx, tmp_path)
+
+
+def test_sm120_unsplit_fp8_dwa_spills(tmp_path):
+    ptx = _compile(_DWA, 120, 1, flag=False, xt=ld.X_SRC_PACKED_SILU_MUL_FP8, aligned=True)
+    assert_no_spills(ptx, tmp_path)
+
+
+@pytest.mark.parametrize("n", (1, 2, 3))
+def test_sm120_fp8_forward_spills(tmp_path, n):
+    for dt, split, drop in product((BF16, FP16), (False, True), (False, True)):
+        ptx = _compile(_FWD, 120, n, dt, flag=split, drop=drop, aligned=True, fp8=True)
+        assert_no_spills(ptx, tmp_path)
+
+
+def test_sm120_unsplit_register_pressure(tmp_path):
+    for n, rank, drop in ((3, 16, False), (1, 32, True)):
+        ptx = _compile(_FWD, 120, n, rank=rank, drop=drop, aligned=True, fp8=True, flag=False)
+        assert_no_spills(ptx, tmp_path)
+    for n, dt, xt in ((2, BF16, ld.X_SRC_CENTERED_RMSNORM), (1, FP16, ld.X_SRC_SIGMOID_MUL)):
+        ptx = _compile(_DWA, 120, n, dt, xt=xt, drop=False, aligned=True, flag=False)
+        assert_no_spills(ptx, tmp_path)
 
 
 def test_specialization_and_warmup(monkeypatch):

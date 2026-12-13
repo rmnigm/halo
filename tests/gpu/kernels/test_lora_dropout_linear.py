@@ -17,10 +17,10 @@ from halo.kernels.frozen_lora_linear import FrozenLinearWithFusedLoRA
 from halo.kernels.lora_dropout_linear import fused_add_dropout_lora_a_dx_ as add_dx
 from halo.kernels.lora_dropout_linear import fused_dropout_lora_a_dwa as dwa
 from halo.kernels.lora_dropout_linear import fused_dropout_lora_a_fwd as fwd
-from halo.kernels.muse_glimmer import packed_silu_mul_with_fp8_saved
+from halo.kernels.muse_glimmer import packed_silu_mul_fused, packed_silu_mul_with_fp8_saved
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.numerics import fro_rel_err
-from tests.common.triton_inspection import after_warmup, cuda_randn
+from tests.common.triton_inspection import after_warmup, assert_bytes, cuda_randn
 
 BF16, FP16, FP32, FP8 = torch.bfloat16, torch.float16, torch.float32, torch.float8_e4m3fn
 DTYPE_TOLS = ((FP32, 1e-5), (FP16, 2e-2), (BF16, 2.5e-2))
@@ -186,7 +186,8 @@ def _runtime_spills(m, k):
     ones = partial(torch.ones, device="cuda", dtype=BF16)
     x, w, g = ones(m, 6656), ones(64, 6656), ones(m, 64)
     packed = (ld.X_SRC_PACKED_SILU_MUL_FP8, x.new_zeros((m, 2 * k), dtype=FP8), ones(m, 2, dtype=FP32))
-    rms = (ld.X_SRC_CENTERED_RMSNORM, x.to(FP8), ones(6656), ones(m, dtype=FP32))
+    q, scale = x.to(FP8), ones(m, 1, dtype=FP32)
+    rms = (ld.X_SRC_CENTERED_RMSNORM, q, ones(6656), scale[:, 0])
     compiled = []
 
     def capture(original, *args, **kwargs):
@@ -199,20 +200,101 @@ def _runtime_spills(m, k):
         seeds = (70001, 70002, 70003)
         for p, split in product((0.0, 0.05), (1, 2)):
             ld._launch_dwa(None, (g,), p, seeds[:1], 0, x_source=packed, split_m_override=split)
+            assert compiled[-1].metadata.num_stages == (2 if split > 1 else 1)
         ld._launch_dwa(None, (g,) * 3, 0.05, seeds, 0, x_source=rms, split_m_override=2)
+        for split in (1, 2):
+            ld._launch_dwa(None, (g, g), 0.0, seeds[:2], 0, x_source=rms, split_m_override=split)
         for n in (1, 2, 3):
             for split in (1, 2):
                 ld._launch_fwd(x, (w,) * n, 0.05, seeds[:n], 0, split_k_override=split)
+                for p in (0.0, 0.05):
+                    ld._launch_fwd(q, (w,) * n, p, seeds[:n], 0, split_k_override=split, x_scale=scale)
             dx_args = (g,) * n, (w,) * n, 0.05, seeds[:n], 0
             for large in (False, True) if n > 1 else (False,):
                 ld._launch_dx(x.clone(), *dx_args, accumulate=True, large_m_override=large)
-    assert len(compiled) == 16 and all(c.n_spills == 0 for c in compiled), [(c.n_regs, c.n_spills) for c in compiled]
+    assert len(compiled) == 30 and all(c.n_spills == 0 for c in compiled), [(c.n_regs, c.n_spills) for c in compiled]
+
+
+def _salted_spills():
+    salt = torch.ones(1, device="cuda", dtype=torch.int64)
+    compiled = []
+
+    def inspect(original, *args, **kwargs):
+        assert kwargs["HAS_SEED_SALT"] and kwargs["seed_salt_ptr"] is salt
+        kernel = original(*args, **kwargs)
+        compiled.append((kernel, kwargs))
+        return kernel
+
+    with ExitStack() as stack, ld.lora_dropout_seed_salt(salt):
+        for kernel in _GROUPED:
+            stack.enter_context(patch.object(kernel, "run", partial(inspect, kernel.run)))
+        ld.warm_lora_dropout_linear(salt.device, BF16, dropout_modes=(True,))
+    # Three group sizes, both splits, two forward formats and six dW sources, plus ten dX modes.
+    assert len(compiled) == 3 * 2 * (2 + 6) + 10
+    spills = [(c.name, c.n_regs, c.n_spills, kw) for c, kw in compiled if c.n_spills]
+    assert not spills, spills
+
+
+def _salted_replay():
+    # With an identity projection each output exposes the entire branch's dropout mask.
+    x = torch.ones((128, 64), device="cuda", dtype=BF16, requires_grad=True)
+    ws = tuple(torch.eye(64, device="cuda", dtype=BF16, requires_grad=True) for _ in range(3))
+    gen = torch.Generator(device="cuda").manual_seed(718)
+    gs = tuple(cuda_randn(*x.shape, gen=gen) for _ in ws)
+    seeds = (70001, 80003, 90007)
+    salt = torch.zeros(1, device="cuda", dtype=torch.int64)
+    stream, pool = torch.cuda.Stream(), torch.cuda.graph_pool_handle()
+    fwd_graph, bwd_graph = torch.cuda.CUDAGraph(), torch.cuda.CUDAGraph()
+    project = partial(ld.fused_dropout_lora_a_group, x, ws, p=0.5)
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream), ld.lora_dropout_seed_salt(salt):
+        torch.autograd.grad(project(seeds=seeds), (x, *ws), gs)
+        with torch.cuda.graph(fwd_graph, pool=pool, stream=stream):
+            outputs = project(seeds=seeds)
+        with torch.cuda.graph(bwd_graph, pool=pool, stream=stream):
+            grads = torch.autograd.grad(outputs, (x, *ws), gs)
+    torch.cuda.current_stream().wait_stream(stream)
+    previous = None
+    for value in (17, (1 << 60) + 17):
+        salt.fill_(value)
+        fwd_graph.replay()
+        bwd_graph.replay()
+        eager = project(seeds=tuple(seed ^ value for seed in seeds))
+        assert_bytes(outputs, eager)
+        assert_bytes(grads, torch.autograd.grad(eager, (x, *ws), gs))
+        if previous is not None:
+            assert all(not torch.equal(a, b) for a, b in zip(previous, outputs, strict=True))
+        previous = tuple(t.detach().clone() for t in outputs)
+
+
+def _fp8_forward(dtype):
+    rand = partial(cuda_randn, gen=torch.Generator(device="cuda").manual_seed(91), dtype=dtype)
+    for k in (192, 19968):
+        gu = rand(37, 2 * k)
+        _, (q, scale), _ = packed_silu_mul_fused(gu, emit_bf16=False, save_fp8_gu=True)
+        decoded = (q.float() * scale).to(dtype)
+        if k == 192:
+            identity = torch.eye(k, dtype=dtype, device="cuda").chunk(3)
+            recovered = fwd(q, identity, 0.0, (0, 0, 0), x_scale=scale)
+            assert torch.equal(torch.cat(recovered, dim=1), decoded)
+        else:
+            gate, up = gu.float().chunk(2, dim=1)
+            y = F.silu(gate) * up
+            torch.testing.assert_close(scale, y.abs().amax(1, keepdim=True) / 448, rtol=1e-6, atol=0)
+            _close(decoded, y, 0.03, ("FP8 SiLU", dtype))
+        ws = [rand(64, k) for _ in range(3)]
+        for n, p in product((1, 2, 3), (0.0, 0.05)):
+            project = partial(fwd, w_a_list=ws[:n], p=p, seeds=(17, 31, 43)[:n], row_offset=11)
+            actual, ref = project(q, x_scale=scale), project(decoded)
+            for a, b in zip(actual, ref, strict=True):
+                _close(a, b, 1e-4, ("FP8 forward", dtype, k, n, p))
 
 
 def _warmup():
     warm = partial(ld.warm_lora_dropout_linear, torch.device("cuda"), BF16, branch_counts=(1, 2, 3), ranks=(48, 64))
     short = ((1, 2304, 1), (37, 4096, 2), (512, 6656, 3), (4097, 6656, 3))
     with after_warmup(LORA_KERNELS, warm):
+        _fp8_forward(BF16)
         for m, k, n in (*short, (8192, 19968, 1), (8192, 6656, 2), (8192, 6656, 3)):
             x = cuda_randn(m, k)
             ranks = (48, 64, 48) if m == 4097 else (64,) * n
@@ -238,6 +320,10 @@ def run(ctx):
     torch.set_float32_matmul_precision("highest")
     for dt, tol in DTYPE_TOLS:
         record_check(checks, f"p0_and_dropout_parity[{dt}]", partial(_parity, dt, tol))
+    record_check(checks, "fp8_forward_fp16", partial(_fp8_forward, FP16))
+    if torch.cuda.get_device_capability() == (12, 0):
+        record_check(checks, "salted_spills", _salted_spills)
+    record_check(checks, "salted_replay", _salted_replay)
     for fn in (_tiles_and_empty, _determinism_distribution_and_overflow, _transforms, _warmup):
         record_check(checks, fn.__name__.lstrip("_"), fn)
     return {"checks": checks}

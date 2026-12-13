@@ -5,6 +5,7 @@ from unittest.mock import patch
 
 import torch
 import torch.nn as nn
+from torch.utils.checkpoint import checkpoint
 
 from halo.env import env_pinned
 from halo.kernels import frozen_lora_linear as fl
@@ -126,8 +127,81 @@ def _autograd():
             del fw, ref, w
 
 
+def _fused_lora_tiles():
+    gen = torch.Generator(device="cuda").manual_seed(613)
+    for dt in (BF16, FP16):
+        rand = partial(cuda_randn, gen=gen, dtype=dt)
+        for m, k, rank in ((17, 64, 1), (129, 192, 23), (257, 128, 32), (1031, 256, 48), (2048, 256, 64)):
+            gu, dy = rand(m, 2 * k), rand(m, k)
+            ha, wb = [rand(m, rank) for _ in range(2)], [rand(k, rank) for _ in range(2)]
+            handoff = (*ha, *wb, 1.5, 0.25, dt, torch.float32)
+            for fp8 in (False, True):
+                x, sc = (gu.to(FP8), rand(m, 2).float()) if fp8 else (gu, None)
+                fw = fl.FrozenFP8Weight.from_tensor(rand(2 * k, 128))
+                backward(x, dy, fw, gu_scale=sc)
+                initial = fw.dgu_amax_ema.clone()
+                dgu, expected, _ = backward(x, dy, fw, gu_scale=sc)
+                expected_state, fw.dgu_amax_ema = fw.dgu_amax_ema, initial
+                payload, *grads = glu.packed_silu_mul_bwd_nvfp4_lora(x, dy, fw, handoff, gu_scale=sc)
+                assert_bytes(payload, expected)
+                assert_bytes(fw.dgu_amax_ema, expected_state)
+                for i, ((dha, dwb), g) in enumerate(zip(grads, dgu.chunk(2, 1), strict=True)):
+                    assert dha.dtype == dt and dwb.dtype == handoff[6 + i]
+                    ref_ha = (g.float() @ wb[i].float()).to(dt)
+                    ref_wb = ((g.float().T @ ha[i].float()) * handoff[4 + i]).to(dwb.dtype)
+                    assert fro_rel_err(dha, ref_ha) < 1e-3 and fro_rel_err(dwb, ref_wb) < 1e-3
+    if torch.cuda.get_device_capability() == (12, 0):
+        compiled = glu._packed_silu_mul_bwd_nvfp4_lora_kernel.device_caches[torch.cuda.current_device()][0].values()
+        assert compiled and all(c.n_spills == 0 for c in compiled)
+
+
+def _fused_lora_autograd():
+    rand = partial(cuda_randn, gen=torch.Generator(device="cuda").manual_seed(619))
+    specs = ((0, 256, 1.5), (256, 256, 0.5))
+    inputs = [rand(1, 2049, 128, grad=True)]
+    inputs += [rand(*shape, scale=0.02, grad=True) for shape in ((64, 128), (256, 64)) * 2]
+    w = rand(512, 128, scale=0.0625)
+
+    def project(x, *pairs, fw, fuse, save):
+        box = []
+        with fl.capture_lora_b_handoff(box):
+            gu = fl.FrozenLinearWithFusedLoRA.apply(x, fw, specs, 0.05, *pairs)
+        assert len(box) == 1
+        return mk.packed_silu_mul_fused(
+            gu, save_fp8_gu=save, nvfp4_weight=fw, lora_b_handoff=box[0] if fuse else None
+        )[0]
+
+    with env_pinned("HALO_FROZEN_FP8_BASE", "1"), env_pinned("HALO_FROZEN_FP8_BWD_NVFP4", "1"):
+        for replay in (None, False, True):
+            weights = [fl.FrozenFP8Weight.from_tensor(w) for _ in range(2)]
+            for step in range(2):
+                cot, results = rand(1, 2049, 256), []
+                for i, fw in enumerate(weights):
+                    torch.manual_seed(631 + step)
+                    for t in inputs:
+                        t.grad = None
+                    fn = partial(project, fw=fw, fuse=bool(i), save=replay is not None)
+                    y = fn(*inputs) if replay is None else checkpoint(fn, *inputs, use_reentrant=replay)
+                    with patch.object(
+                        mk, "register_precomputed_grad_fused_glu", wraps=fl.register_precomputed_grad_fused_glu
+                    ) as reg:
+                        y.backward(cot)
+                    results.append(tuple(t.grad for t in inputs))
+                    assert reg.call_count == int(i and step)
+                    if reg.called:
+                        dummy = reg.call_args.args[0]
+                        assert dummy.stride() == (0, 0, 0) and dummy.untyped_storage().nbytes() == 2
+                        assert fl.pop_precomputed_grad_fused_glu(dummy) is None
+                for actual, expected in zip(*results, strict=True):
+                    assert fro_rel_err(actual, expected) < 1e-3
+
+
 def _warmup_and_spills():
-    kernels = (glu._advance_amax_ema_kernel, glu._packed_silu_mul_bwd_nvfp4_kernel)
+    kernels = (
+        glu._advance_amax_ema_kernel,
+        glu._packed_silu_mul_bwd_nvfp4_kernel,
+        glu._packed_silu_mul_bwd_nvfp4_lora_kernel,
+    )
     with env_pinned("HALO_MUSE_GLIMMER_KERNELS", "1"), warm_nvfp4(kernels, glu.warm_muse_glimmer_glu_nvfp4_kernels):
         for dt in (BF16, FP16):
             ones = partial(torch.ones, device="cuda", dtype=dt)
@@ -137,6 +211,17 @@ def _warmup_and_spills():
                 with cuda_syncs_are_errors():
                     for _ in range(2):
                         backward(gu, dy, fw)
+            for m in (17, 129, 2049):
+                gu, dy = ones(m, 512), ones(m, 256)
+                fw = fl.FrozenFP8Weight.from_tensor(ones(512, 128))
+                backward(gu, dy, fw)
+                handoff = (ones(m, 64), ones(m, 64), ones(256, 64), ones(256, 64), 1.5, 0.5, dt, dt)
+                for x, sc in ((gu, None), (gu.to(FP8), ones(m, 2, dtype=torch.float32))):
+                    with cuda_syncs_are_errors():
+                        glu.packed_silu_mul_bwd_nvfp4_lora(x, dy, fw, handoff, gu_scale=sc)
+    if torch.cuda.get_device_capability() == (12, 0):
+        compiled = kernels[2].device_caches[torch.cuda.current_device()][0].values()
+        assert len(compiled) >= 8 and all(c.n_spills == 0 for c in compiled)
     zeros = partial(torch.zeros, device="cuda")
     dy, gs, dgu = zeros(128, 128, dtype=BF16), torch.ones((), device="cuda"), zeros(128, 256, dtype=BF16)
     q, sc, amax = zeros(128, 128, dtype=U8), zeros(2048, dtype=FP8), zeros((), dtype=torch.int32)
@@ -152,7 +237,7 @@ def _warmup_and_spills():
 def run(ctx):
     torch.set_float32_matmul_precision("highest")
     checks = {}
-    for fn in (_backward_ema, _autograd, _warmup_and_spills):
+    for fn in (_backward_ema, _autograd, _fused_lora_tiles, _fused_lora_autograd, _warmup_and_spills):
         record_check(checks, fn.__name__.lstrip("_"), fn)
     return {"checks": checks, "metrics": {}}
 

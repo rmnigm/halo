@@ -18,12 +18,13 @@ from halo.kernels import muse_glimmer as mk
 from halo.kernels import muse_glimmer_head as mh
 from halo.kernels.fused_glu import GluCombine
 from halo.kernels.logprobs import LABEL_IGNORE_INDEX
-from halo.kernels.lora_dropout_linear import X_SRC_CENTERED_RMSNORM
+from halo.kernels.lora_dropout_linear import X_SRC_CENTERED_RMSNORM, X_SRC_PACKED_SILU_MUL_FP8, X_SRC_SIGMOID_MUL
 from halo.models.attention.selection import flash_kernel, preferred_flash_impl
 from halo.models.families import muse_glimmer as mg
+from halo.models.families import muse_glimmer_graph as graph
 from halo.models.families import muse_glimmer_head as head
 from halo.models.head_transform import MuseHeadTransform
-from halo.models.packed_lora import FrozenQuantizedPackedBase, restore_all_packed_base_weights
+from halo.models.packed_lora import FrozenQuantizedPackedBase, iter_frozen_fp8_weights, restore_all_packed_base_weights
 from tests.common import muse_glimmer_fixtures as fx
 from tests.common.harness import gpu_test_main, record_check
 from tests.common.muse_glimmer_fixtures import ref_rms
@@ -137,6 +138,8 @@ def _warmup():
                 w, pre = (cuda_randn(_H, grad=train) for _ in range(2))
                 mk.centered_rms_norm(x, w, _EPS).sum().backward()
                 mk.centered_rms_norm_with_fp8(x, w, _EPS)[0].sum().backward()
+                mk.centered_rms_norm_with_fp8(x, w, _EPS, emit_bf16=False)
+                _post(x, r, w, pre, fp8=True, emit_bf16=False)
                 for wp, fp8 in ((None, False), (pre, False), (pre, True)):
                     sum(o.sum() for o in _post(x, r, w, wp, fp8=fp8)).backward()
             q, k = (cuda_randn(1, seq, h, _D, grad=True) for h in (_HQ, _HK))
@@ -161,7 +164,9 @@ def _warmup():
             mk.sigmoid_mul(a, torch.randn_like(a, requires_grad=True)).sum().backward()
             mk.sigmoid_mul(a, gate).sum().backward()
             mk.sigmoid_mul_with_fp8(a, gate)[0].sum().backward()
+            mk.sigmoid_mul_with_fp8(a, gate, emit_bf16=False)
             gu = cuda_randn(seq, 39936, grad=True)
+            mk.packed_silu_mul_fused(gu, emit_bf16=False, save_fp8_gu=True)
             GluCombine.silu().packed(gu).sum().backward()
             for fn in (mk.packed_silu_mul_with_fp8, mk.packed_silu_mul_with_fp8_saved):
                 fn(gu)[0].sum().backward()
@@ -282,11 +287,146 @@ def _tiny_fp8():
     m = fx.muse_lora(base.float().requires_grad_(False), 0.05).bfloat16()
     with torch.no_grad(), env_pinned("HALO_FROZEN_FP8_BASE", "1"):
         m(input_ids=ids, labels=ids, use_cache=False)
-    with patch.object(fl, "quantize_rowwise_fp8", wraps=fl.quantize_rowwise_fp8) as quantize:
+    with (
+        patch.object(fl, "quantize_rowwise_fp8", wraps=fl.quantize_rowwise_fp8) as quantize,
+        patch.object(fl, "fused_dropout_lora_a_fwd", wraps=fl.fused_dropout_lora_a_fwd) as project,
+    ):
         out, grads, _ = _step(m, ids, True, fp8=True, seed=101)
     quantize.assert_not_called()
+    assert project.call_count == 4 * m.config.text_config.num_hidden_layers
+    assert all(c.args[0].dtype == FP8 and c.kwargs["x_scale"] is not None for c in project.call_args_list)
     assert grads and grads.keys() == {n for n, p in m.named_parameters() if p.requires_grad}
     assert torch.isfinite(out.loss) and all(torch.isfinite(g).all() for g in grads.values())
+
+
+def _fp8_checkpoint_replay():
+    base, ids = _tiny(109)
+    layers = base.config.text_config.num_hidden_layers
+    for reentrant in _FLAGS:
+        model = fx.muse_lora(base.requires_grad_(False), 0.05).bfloat16()
+        model.gradient_checkpointing_enable(gradient_checkpointing_kwargs={"use_reentrant": reentrant})
+        for warm in _FLAGS:
+            with patch.object(fl, "fused_dropout_lora_a_fwd", wraps=fl.fused_dropout_lora_a_fwd) as project:
+                _step(model, ids, True, fp8=True)
+            # Reentrant checkpointing runs its first pass without gradients, so it cannot save packed gate/up.
+            per_layer = [FP8 if warm else BF16] * 4
+            if reentrant:
+                per_layer[-1] = BF16
+            assert [c.args[0].dtype for c in project.call_args_list] == per_layer * (2 * layers)
+
+
+def _decoder_graph(ema=False):
+    base, ids = _tiny(117)
+    # At the NVFP4 threshold the fused gate/up dWB uses unordered FP32 atomics.
+    # Exercise all adapters below it, and check the EMA path bitwise without those two adapters.
+    targets = ["q_proj", "k_proj", "v_proj", "o_proj", "down_proj"] if ema else fx.LORA_TARGETS
+    model = fx.muse_lora(base.requires_grad_(False), 0.25, rank=64, targets=targets).bfloat16()
+    text = model.base_model.model.model.language_model
+    text.config._attn_implementation = "flash_attention_2"
+    eager = deepcopy(text)
+    # Reach the delayed NVFP4 scaling path with single-tile attention.
+    h = text.embed_tokens(ids).detach().repeat(64 if ema else 1, 1, 1).requires_grad_()
+    mask = torch.ones(h.shape[:2], device=h.device, dtype=torch.long)
+    cot = torch.randn_like(h)
+    seeds = (70001, 80003, 90007)
+
+    def step(decoder, attention_mask=mask, **extra):
+        params = tuple(p for p in decoder.parameters() if p.requires_grad)
+        out = decoder(inputs_embeds=h, attention_mask=attention_mask, use_cache=False, **extra).last_hidden_state
+        return out.detach(), torch.autograd.grad(out, (h, *params), cot)
+
+    def maxima(decoder):
+        return [w.dgu_amax_ema for _, w in iter_frozen_fp8_weights(decoder) if w.dgu_amax_ema is not None]
+
+    block = mg.run_sandwich_decoder_block
+    calls = 0
+
+    def counted_block(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return block(*args, **kwargs)
+
+    with (
+        env_pinned("HALO_MUSE_GLIMMER_KERNELS", "1"),
+        env_pinned("HALO_MUSE_GLIMMER_CUDAGRAPH", "1"),
+        env_pinned("HALO_FROZEN_FP8_BASE", "1"),
+        patch.object(fl, "sample_lora_dropout_seeds", side_effect=lambda n: seeds[:n]) as draw,
+        patch.object(mg, "run_sandwich_decoder_block", counted_block),
+    ):
+        if ema:
+            # Default token cap keeps >= 2,048-token batches on the faster eager path.
+            for _ in range(2):
+                calls = 0
+                step(text)
+                assert calls == len(text.layers)
+                with env_pinned("HALO_MUSE_GLIMMER_CUDAGRAPH", "0"):
+                    step(eager)
+            calls = 0
+        with patch.object(graph, "_MAX_TOKENS", max(graph._MAX_TOKENS, h.size(0) * h.size(1))):
+            step(text)
+            assert calls == len(text.layers)
+            with env_pinned("HALO_MUSE_GLIMMER_CUDAGRAPH", "0"):
+                step(eager)
+            if ema:
+                assert maxima(text)
+            previous = None
+            bsz, seq = h.shape[:2]
+            cu = torch.arange(0, (bsz + 1) * seq, seq, device=h.device, dtype=torch.int32)
+            one_doc_varlen = {
+                "cu_seq_lens_q": cu,
+                "cu_seq_lens_k": cu,
+                "max_length_q": seq,
+                "max_length_k": seq,
+                "position_ids": torch.arange(seq, device=h.device).unsqueeze(0).expand(bsz, seq),
+            }
+            for attention_mask, extra in ((mask, {}), (None, {}), (mask, one_doc_varlen)):
+                rng = torch.Generator().set_state(torch.get_rng_state())
+                salt = torch.empty(1, dtype=torch.int64).random_(generator=rng).item()
+                calls = 0
+                out, grads = step(text, attention_mask, **extra)
+                assert calls == (3 * len(text.layers) if previous is None else 0)
+                if previous is not None:
+                    assert not torch.equal(previous, out)
+                previous = out
+                draw.side_effect = lambda n, salt=salt: tuple(seed ^ salt for seed in seeds[:n])
+                with env_pinned("HALO_MUSE_GLIMMER_CUDAGRAPH", "0"):
+                    expected, eager_grads = step(eager, None if extra else attention_mask)
+                assert_bytes(out, expected)
+                assert_bytes(grads, eager_grads)
+                assert_bytes(maxima(text), maxima(eager))
+                draw.side_effect = lambda n: seeds[:n]
+
+            packed_cu = torch.arange(0, (bsz * 2 + 1) * (seq // 2), seq // 2, device=h.device, dtype=torch.int32)
+            calls = 0
+            step(
+                text,
+                None,
+                cu_seq_lens_q=packed_cu,
+                cu_seq_lens_k=packed_cu,
+                max_length_q=seq // 2,
+                max_length_k=seq // 2,
+            )
+            assert calls == len(text.layers)
+
+            assert restore_all_packed_base_weights(text)
+            calls = 0
+            step(text)
+            assert calls == len(text.layers)
+            padded = mask.clone()
+            padded[:, -1] = 0
+            calls = 0
+            step(text, padded)
+            assert calls == len(text.layers)
+            # A capture error after warmup must not poison this step or retry every iteration.
+            step(text)
+            with (
+                patch.object(torch.cuda, "graph", side_effect=RuntimeError("capture failed")) as capture,
+                patch.object(graph.logger, "warning") as warn,
+            ):
+                step(text)
+                step(text)
+                capture.assert_called_once()
+                warn.assert_called_once()
 
 
 def _head_loss(dtype, tol, quantized=False):
@@ -371,6 +511,47 @@ def _prequant_lora():
             for bad in invalid + [(q, v) for v in (s.bfloat16(), s.flatten(), s.cpu())]:
                 with pytest.raises(ValueError, match="prequant_fp8"):
                     fl.fp8_rowwise_forward(x, weight, prequant_fp8=bad)
+
+
+def _fp8_only_lora():
+    torch.manual_seed(17)
+    weight = fl.FrozenFP8Weight.from_tensor(cuda_randn(32, 64))
+    wa, wb, cot = cuda_randn(16, 64, grad=True), cuda_randn(32, 16, grad=True), cuda_randn(6, 32)
+    for kind in _PRODUCERS:
+        values = tuple(t.requires_grad_() for t in fx.fp8_inputs(kind, 64, nonfinite=False, device="cuda"))
+        x, *args = values
+        if kind == "norm":
+            edge, _, q, scale, src = mk.centered_rms_norm_with_fp8(
+                x, *args, _EPS, emit_bf16=False, return_x_source=True
+            )
+        elif kind == "sandwich":
+            mid, edge, _, q, scale, src = mk.fused_post_norm_add_pre_norm_with_fp8(
+                x, *args[:2], _POST, args[2], _EPS, emit_bf16=False, return_x_source=True
+            )
+            assert mid.is_contiguous() and src[1] is mid
+        elif kind == "sigmoid":
+            edge, q, scale = mk.sigmoid_mul_with_fp8(*values, emit_bf16=False)
+            src = X_SRC_SIGMOID_MUL, *values
+        else:
+            edge, (q, scale), saved = mk.packed_silu_mul_fused(x, emit_bf16=False, save_fp8_gu=True)
+            src = X_SRC_PACKED_SILU_MUL_FP8, *saved
+        assert edge.shape == q.shape and edge.stride() == (0, 0) and edge.untyped_storage().nbytes() == 2
+        assert_bytes((q, scale), fx.fp8_producer(kind, values, fused=True)[1])
+        decoded = (q.float() * scale).to(BF16).requires_grad_()
+        for p in (0.0, 0.05):
+            runs = []
+            for activation in (edge, decoded):
+                torch.manual_seed(31)
+                out = fl.FrozenLinearWithFusedLoRA.apply(
+                    activation, weight, ((0, 32, 0.5),), p, wa, wb, src, (q, scale)
+                )
+                ptrs = {t.data_ptr() for t in out.grad_fn.saved_tensors}
+                assert edge.data_ptr() not in ptrs and src[1].data_ptr() in ptrs
+                runs.append((out, *torch.autograd.grad(out, (activation, wa, wb), cot)))
+            assert_bytes(*runs)
+        for bad in (None, (src[0],)):
+            with pytest.raises(ValueError, match="x_source"):
+                fl.FrozenLinearWithFusedLoRA.apply(edge, weight, ((0, 32, 0.5),), 0.0, wa, wb, bad, (q, scale))
 
 
 def _saved_gate():
@@ -591,9 +772,11 @@ def run(ctx):
     cases = [_warmup, _tiny_lora, _sandwich, _fp8_producers, _saved_gate, _norm_amax, _amax_special]
     if fl.supports_frozen_fp8_device(_DEVICE):
         record_check(checks, "frozen_fp8_head", partial(_head_loss, BF16, 5e-2, True))
-        cases.extend((_tiny_fp8, _prequant_lora, _saved_norms))
+        cases.extend((_tiny_fp8, _fp8_checkpoint_replay, _prequant_lora, _fp8_only_lora, _saved_norms))
+        cases.append(_decoder_graph)
     if nv.supports_frozen_nvfp4_device(_DEVICE):
         cases.append(_norm_nvfp4)
+        record_check(checks, "decoder_graph_ema", partial(_decoder_graph, ema=True))
     for fn in (*cases, _qkvg):
         record_check(checks, fn.__name__.lstrip("_"), fn)
     return {"checks": checks}

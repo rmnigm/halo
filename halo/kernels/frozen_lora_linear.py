@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import functools
 from collections.abc import Sequence
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass, field
 
 import torch
@@ -56,9 +58,10 @@ _FP8_SCALE_EPS_CE = tl.constexpr(FP8_SCALE_EPS)
 
 
 class _PrecomputedGradCache:
-    """Hold up to eight gradients to prevent storage reuse before their single consumer runs."""
+    """Keep gradient storage alive through a single handoff. Only recomputable payloads can be evicted."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, broadcast: bool = False) -> None:
+        self._broadcast = broadcast
         self._entries: dict[tuple, tuple[Tensor, object, int]] = {}
 
     @staticmethod
@@ -69,11 +72,12 @@ class _PrecomputedGradCache:
         key = self._key(tensor)
         self._entries.pop(key, None)
         self._entries[key] = (tensor.detach(), payload, tensor._version)
-        if len(self._entries) > 8:
+        if not self._broadcast and len(self._entries) > 8:
             del self._entries[next(iter(self._entries))]
 
     def pop(self, tensor: Tensor):
-        if not tensor.is_contiguous() or tensor.is_inference():
+        valid_layout = tensor.stride() == (0,) * tensor.ndim if self._broadcast else tensor.is_contiguous()
+        if not valid_layout or tensor.is_inference():
             return None
         entry = self._entries.pop(self._key(tensor), None)
         if entry is None or tensor._version != entry[2] or entry[0]._version != entry[2]:
@@ -83,6 +87,18 @@ class _PrecomputedGradCache:
 
 _precomputed_grad_amax = _PrecomputedGradCache()
 _precomputed_grad_nvfp4 = _PrecomputedGradCache()
+_precomputed_grad_fused_glu = _PrecomputedGradCache(broadcast=True)
+_lora_b_handoff: ContextVar[list | None] = ContextVar("lora_b_handoff", default=None)
+
+
+@contextmanager
+def capture_lora_b_handoff(out_list: list | None):
+    """Capture gate/up operands only in this projection, including nested checkpoint replay."""
+    token = _lora_b_handoff.set(out_list)
+    try:
+        yield
+    finally:
+        _lora_b_handoff.reset(token)
 
 
 def _matches(t, shape, dtype, device, *, padded=False) -> bool:
@@ -102,9 +118,7 @@ def pop_precomputed_grad_amax(tensor: Tensor) -> Tensor | None:
     return _precomputed_grad_amax.pop(tensor)
 
 
-def register_precomputed_grad_nvfp4(tensor: Tensor, q: Tensor, scales: Tensor, global_scale: Tensor) -> None:
-    if not tensor.is_contiguous() or tensor.is_inference():
-        return
+def _checked_grad_nvfp4(tensor: Tensor, q: Tensor, scales: Tensor, global_scale: Tensor):
     if not tensor.ndim or not tensor.shape[-1] or tensor.shape[-1] % 16:
         raise ValueError("Precomputed NVFP4 gradient requires non-empty last dim divisible by 16.")
     cols, dev = tensor.shape[-1], tensor.device
@@ -115,11 +129,28 @@ def register_precomputed_grad_nvfp4(tensor: Tensor, q: Tensor, scales: Tensor, g
         and _matches(global_scale, (), torch.float32, dev)
     ):
         raise ValueError("Precomputed NVFP4 payload must match gradient device, shape and SWIZZLE_32_4_4 layout.")
-    _precomputed_grad_nvfp4.register(tensor, (q.detach(), scales.detach(), global_scale.detach()))
+    return q.detach(), scales.detach(), global_scale.detach()
+
+
+def register_precomputed_grad_nvfp4(tensor: Tensor, q: Tensor, scales: Tensor, global_scale: Tensor) -> None:
+    if tensor.is_contiguous() and not tensor.is_inference():
+        _precomputed_grad_nvfp4.register(tensor, _checked_grad_nvfp4(tensor, q, scales, global_scale))
 
 
 def pop_precomputed_grad_nvfp4(tensor: Tensor) -> tuple[Tensor, Tensor, Tensor] | None:
     return _precomputed_grad_nvfp4.pop(tensor)
+
+
+def register_precomputed_grad_fused_glu(placeholder: Tensor, nvfp4_payload, lora_b_grads) -> None:
+    """Associate the GLU gradients with a single-element broadcast used only as an autograd edge."""
+    if placeholder.stride() != (0,) * placeholder.ndim or placeholder.is_inference():
+        raise ValueError("Fused GLU backward requires a zero-stride gradient placeholder outside inference mode.")
+    payload = _checked_grad_nvfp4(placeholder, *nvfp4_payload)
+    _precomputed_grad_fused_glu.register(placeholder, (payload, lora_b_grads))
+
+
+def pop_precomputed_grad_fused_glu(tensor: Tensor):
+    return _precomputed_grad_fused_glu.pop(tensor)
 
 
 def _row_quant_launch_config(n_cols: int) -> tuple[int, bool, int]:
@@ -465,6 +496,15 @@ def fp8_mm(a: Tensor, b: Tensor, sa: Tensor, sb: Tensor, dtype: torch.dtype) -> 
     return ((a.float() @ b.float()) * sa * sb).to(dtype)
 
 
+def _is_zero_stride_placeholder(t: Tensor) -> bool:
+    return t.ndim >= 2 and all(s == 0 for s in t.stride()) and t.untyped_storage().nbytes() == t.element_size()
+
+
+def is_fp8_only_input(x: Tensor, prequant_fp8: tuple[Tensor, Tensor] | None) -> bool:
+    """A producer can replace the dense autograd edge only when it supplies the row-wise values."""
+    return prequant_fp8 is not None and _is_zero_stride_placeholder(x)
+
+
 def _validate_prequant_fp8(x_2d: Tensor, fp8_weight: FrozenFP8Weight, prequant_fp8: tuple[Tensor, Tensor]) -> None:
     if not isinstance(prequant_fp8, tuple) or len(prequant_fp8) != 2:
         raise ValueError("prequant_fp8 must be an (FP8 activation, FP32 row scale) tuple.")
@@ -559,6 +599,29 @@ class _ValidatedLoRASpecs(tuple):
     """A packed group whose adapter shapes, dtypes, layout and dropout have already been checked."""
 
 
+def _capture_gate_up(ctx, saved, dtype, out_list):
+    offset_g, width, scale_g, _, wb_g_idx, ha_g_idx, _, _, bdt_g = ctx.branches[0]
+    offset_u, length, scale_u, _, wb_u_idx, ha_u_idx, _, _, bdt_u = ctx.branches[1]
+    base = ctx.quantized_weight
+    if (
+        base is None
+        or (offset_g, offset_u, length, base.out_features) != (0, width, width, 2 * width)
+        or not width
+        or width % 64
+        or None in (wb_g_idx, wb_u_idx, ha_g_idx, ha_u_idx)
+        or not fp8_weight_uses_nvfp4_bwd(base)
+    ):
+        return
+    wb_g, wb_u = saved[wb_g_idx], saved[wb_u_idx]
+    if (
+        1 <= wb_g.shape[1] == wb_u.shape[1] <= 64
+        and wb_g.dtype == wb_u.dtype == dtype
+        and wb_g.is_contiguous()
+        and wb_u.is_contiguous()
+    ):
+        out_list.append((saved[ha_g_idx], saved[ha_u_idx], wb_g, wb_u, scale_g, scale_u, bdt_g, bdt_u))
+
+
 def _linear_forward(ctx, x, base, specs, args, p=None):
     fused = p is not None
     start, n = (4 if fused else 3), len(specs)
@@ -574,7 +637,11 @@ def _linear_forward(ctx, x, base, specs, args, p=None):
             if tail[0] is not None and not isinstance(tail[0], tuple):
                 raise ValueError("Expected a LoRA x_source tuple.")
             source = tail[0]
-    x2 = as_2d_row_major(x) if fused or not x.shape[-1] else x.reshape(-1, x.shape[-1])
+    fp8_only = is_fp8_only_input(x, prequant)
+    if fp8_only:
+        x2 = x.view(-1, x.shape[-1])
+    else:
+        x2 = as_2d_row_major(x) if fused or not x.shape[-1] else x.reshape(-1, x.shape[-1])
     ctx.quantized_weight = base if isinstance(base, FrozenFP8Weight) else None
     if ctx.quantized_weight is not None:
         out, saved = fp8_rowwise_forward(x2, base, prequant), []
@@ -587,12 +654,16 @@ def _linear_forward(ctx, x, base, specs, args, p=None):
     if fused and n:
         wa = tuple(as_2d_row_major(w.to(x.dtype)) for w in pairs[::2])
         ctx.trusted = type(specs) is _ValidatedLoRASpecs and x.is_cuda
-        ctx.use_triton = ctx.trusted or supports_fused_lora_dropout_linear(x2, wa, p)
-        if p == 0:
+        ctx.use_triton = fp8_only or ctx.trusted or supports_fused_lora_dropout_linear(x2, wa, p)
+        if fp8_only and source is None:
+            raise ValueError("FP8-only LoRA requires an x_source for backward reconstruction.")
+        if not fp8_only and p == 0:
             activations = tuple(torch.mm(x2, w.t()) for w in wa)
         elif ctx.use_triton:
-            ctx.seeds = sample_lora_dropout_seeds(n)
-            activations = fused_dropout_lora_a_fwd(x2, wa, p, ctx.seeds, _trusted=ctx.trusted)
+            if p:
+                ctx.seeds = sample_lora_dropout_seeds(n)
+            values, scales = prequant if fp8_only else (x2, None)
+            activations = fused_dropout_lora_a_fwd(values, wa, p, ctx.seeds, x_scale=scales, _trusted=ctx.trusted)
         else:
             raise ValueError(f"Fused LoRA dropout (p={p}) requires CUDA (or TRITON_INTERPRET=1) inputs.")
     needs = ctx.needs_input_grad
@@ -610,8 +681,12 @@ def _linear_forward(ctx, x, base, specs, args, p=None):
         wb_idx = _save_if(saved, need_dx or need_a, wb)
         ha_idx = _save_if(saved, need_b, ha)
         ctx.branches.append((offset, length, scaling, wa_idx, wb_idx, ha_idx, a.shape, a.dtype, b.dtype))
+    if fused and n == 2 and (out_list := _lora_b_handoff.get()) is not None:
+        _capture_gate_up(ctx, saved, x.dtype, out_list)
     if fused and any(needs[start : start + 2 * n : 2]):
         ctx.kind, tensors = prepare_x_source_for_save(x2, source, ctx.use_triton)
+        if fp8_only and ctx.kind == X_SRC_IDENTITY:
+            raise ValueError("FP8-only LoRA requires a valid x_source matching the activation shape and device.")
         ctx.source_start = len(saved)
         saved.extend(tensors or (x2,))
     ctx.save_for_backward(*saved)
@@ -653,30 +728,44 @@ class FrozenLinearWithLoRA(torch.autograd.Function):
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_out: Tensor):
-        amax, nvfp4 = pop_precomputed_grad_amax(grad_out), pop_precomputed_grad_nvfp4(grad_out)
+        fused = ctx.p is not None
+        fused_glu = pop_precomputed_grad_fused_glu(grad_out) if fused and len(ctx.branches) == 2 else None
+        if fused_glu is None:
+            amax, nvfp4 = pop_precomputed_grad_amax(grad_out), pop_precomputed_grad_nvfp4(grad_out)
+        else:
+            nvfp4, lora_b_grads = fused_glu
         saved, needs = ctx.saved_tensors, ctx.needs_input_grad
         base = ctx.quantized_weight if ctx.quantized_weight is not None else saved[0]
-        grad = as_2d_row_major(grad_out)
+        if fused_glu is None:
+            grad = as_2d_row_major(grad_out)
         result, dx_items, dwa_items = [None] * len(needs), [], []
-        fused = ctx.p is not None
         # Consume dHA and dWB while grad is hot in L2, before dX streams the frozen weights.
         for i, (offset, length, scale, wa, wb, ha, shape, adt, bdt) in enumerate(ctx.branches):
             j = (4 if fused else 3) + 2 * i
-            g = grad.narrow(1, offset, length)
-            if wb is not None:
-                w = _prepare_dha_wb(g, saved[wb])
-                if fused:
-                    dha = torch.matmul(g, w)
-                    if needs[j]:
-                        dwa_items.append((j, dha, ctx.seeds[i], scale, adt))
-                    if wa is not None:
-                        dx_items.append((dha, saved[wa], ctx.seeds[i], scale))
-                else:
-                    result[j] = scaled_mm_2d(g, w, scale).view(shape)
+            if fused_glu is not None:
+                dha, dwb = lora_b_grads[i]
+            else:
+                g = grad.narrow(1, offset, length)
+                if wb is not None:
+                    w = _prepare_dha_wb(g, saved[wb])
+                    if fused:
+                        dha = torch.matmul(g, w)
+                    else:
+                        result[j] = scaled_mm_2d(g, w, scale).view(shape)
+                if ha is not None:
+                    dwb = scaled_mm_2d(g.t(), saved[ha], scale).to(bdt)
+            if fused and wb is not None:
+                if needs[j]:
+                    dwa_items.append((j, dha, ctx.seeds[i], scale, adt))
+                if wa is not None:
+                    dx_items.append((dha, saved[wa], ctx.seeds[i], scale))
             if ha is not None:
-                result[j + 1] = scaled_mm_2d(g.t(), saved[ha], scale).to(bdt)
+                result[j + 1] = dwb
         if needs[0]:
-            dx = _base_bwd_dx_2d(grad, base, amax, nvfp4)
+            if fused_glu is not None:
+                dx = nvfp4_mm_prequant(*nvfp4, *base.nvfp4_backward(), grad_out.dtype)
+            else:
+                dx = _base_bwd_dx_2d(grad, base, amax, nvfp4)
             if dx_items:
                 dx = _accumulate_dx(ctx, dx, dx_items)
             result[0] = dx.view(ctx.x_shape)

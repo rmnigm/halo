@@ -180,6 +180,19 @@ def test_backward_cache_headroom(width, monkeypatch):
         assert width == 64 or (len(cb.checkpointed_indices) == 4 and cb.checkpointed_indices.isdisjoint({3, 7}))
 
 
+def test_nvfp4_cache_prioritizes_head_then_smallest_projections(monkeypatch):
+    monkeypatch.setattr(fl, "supports_frozen_nvfp4_device", lambda d: True)
+    monkeypatch.setenv("HALO_FROZEN_FP8_BWD_NVFP4", "1")
+    rows = {"gate_up": 256, "o_proj.2": 128, "o_proj.1": 128, "o_proj.0": 128, "model._halo_packed_lm_head": 512}
+    weights = {k: fl.FrozenFP8Weight.from_tensor(torch.ones(n, 128, dtype=torch.bfloat16)) for k, n in rows.items()}
+    monkeypatch.setattr(gc, "iter_frozen_fp8_weights", lambda model: weights.items())
+    step = StepMemory(1000, 900, 1000, 110, 10, 1000, 0)
+    expected = {"model._halo_packed_lm_head", "o_proj.0", "o_proj.1"}
+    room = sum(weights[k].col_cache_bytes for k in expected)
+    _probe(_model(), step, gc._predict_selective_peak(step, 8, set()) + GIB + room)
+    assert {k for k, w in weights.items() if w.w_nvfp4_bwd_cache is not None} == expected
+
+
 @pytest.mark.parametrize("retained", [True, False])
 def test_probe_discounts_only_unretained_input(retained):
     class Layer(GradientCheckpointingLayer):

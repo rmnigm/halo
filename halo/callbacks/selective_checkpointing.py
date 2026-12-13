@@ -143,7 +143,8 @@ class SelectiveCheckpointingCallback(TrainerCallback):
         nvfp4, fp8 = [], []
         for key, weight in iter_frozen_fp8_weights(model):
             (nvfp4 if weight.uses_nvfp4_bwd_cache else fp8).append((key, weight))
-        nvfp4.sort(key=lambda item: (-item[1].w_fp8.numel(), item[0]))
+        # Avoid streaming the head at peak memory, then fit as many decoder projections as possible.
+        nvfp4.sort(key=lambda item: (0 if "lm_head" in item[0] else 1, item[1].w_fp8.numel(), item[0]))
         targets: dict[str, FrozenFP8Weight] = {}
         room = budget - predicted - FP8_COL_CACHE_SAFETY_RESERVE_BYTES
         for key, weight in nvfp4 if checkpointed else nvfp4 + fp8:

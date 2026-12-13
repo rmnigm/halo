@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import functools
+import threading
 from collections import defaultdict
 from collections.abc import Sequence
+from contextlib import contextmanager
 from itertools import combinations, product
 from math import prod
 
@@ -30,6 +32,26 @@ _SPLIT_REDUCE_BLOCK = 1024
 _DX_LARGE_M_THRESHOLD = 8192
 _FWD_NO_SPLIT_M_THRESHOLD = 8192
 _seed_scratch = torch.empty((_MAX_BRANCHES,), dtype=torch.int64, device="cpu")
+_dropout_state = threading.local()
+
+
+def _active_seed_salt() -> torch.Tensor | None:
+    return getattr(_dropout_state, "salt", None)
+
+
+@contextmanager
+def lora_dropout_seed_salt(salt: torch.Tensor | None):
+    """Use a replay-time Philox salt for all grouped LoRA launches in a forward/backward pair."""
+    if salt is not None and not (salt.is_cuda and salt.dtype == torch.int64 and salt.numel() == 1):
+        raise ValueError("LoRA dropout seed salt must be a single CUDA int64")
+    previous = _active_seed_salt()
+    # CUDA autograd workers would otherwise miss the caller's thread-local salt.
+    with torch.autograd.grad_mode.set_multithreading_enabled(False):
+        _dropout_state.salt = salt
+        try:
+            yield
+        finally:
+            _dropout_state.salt = previous
 
 
 def _is_triton_interpret() -> bool:
@@ -75,11 +97,11 @@ def _use_i64_philox_offset(m: int, k: int, block_m: int, block_k: int, row_offse
     return max_row * ((k + 7) // 8) + triton.cdiv(k, block_k) * (block_k // 8) >= (1 << 31)
 
 
-def _matrix(t: torch.Tensor, name: str, *, writable: bool = False) -> torch.Tensor:
+def _matrix(t: torch.Tensor, name: str, *, writable: bool = False, dtypes=SUPPORTED_DTYPES) -> torch.Tensor:
     if not t.is_cuda and not _is_triton_interpret():
         raise ValueError(f"{name}: expected CUDA tensor (or TRITON_INTERPRET=1), got {t.device}")
-    if not is_plain_tensor(t) or t.ndim != 2 or t.layout != torch.strided or t.dtype not in SUPPORTED_DTYPES:
-        raise ValueError(f"{name}: expected a plain 2D strided tensor in {SUPPORTED_DTYPES}")
+    if not is_plain_tensor(t) or t.ndim != 2 or t.layout != torch.strided or t.dtype not in dtypes:
+        raise ValueError(f"{name}: expected a plain 2D strided tensor in {dtypes}")
     if writable and (t.stride(1) != 1 or (t.shape[0] > 1 and t.stride(0) < t.shape[1])):
         raise ValueError(f"{name}: expected non-overlapping rows with unit inner stride")
     return t if t.stride(1) == 1 else t.contiguous()
@@ -102,6 +124,9 @@ def _resolve_tile_config(
     *,
     is_dx: bool = False,
     is_dwa: bool = False,
+    has_dropout: bool = True,
+    has_split_m: bool = False,
+    unsplit_fp8_fwd: bool = False,
     x_transform: int = X_SRC_IDENTITY,
     large_m: bool = False,
 ) -> tuple[int, int, int, int, int]:
@@ -113,11 +138,19 @@ def _resolve_tile_config(
                 return 32, 128, block_r, 8, 2
             return (32, 128, block_r, 8, 1) if large_m else (64, 64, block_r, 4, 1)
         if is_dwa:
+            # Without dropout both branches reuse the same reconstructed tile, extending its live range.
+            if not has_dropout and num_branches == 2 and x_transform == X_SRC_CENTERED_RMSNORM:
+                return 64, 32, block_r, 4, 2
             stages = 3 if num_branches == 1 and x_transform != X_SRC_SIGMOID_MUL else 2
-            if x_transform == X_SRC_PACKED_SILU_MUL_FP8:
+            if not has_dropout and num_branches == 1 and x_transform == X_SRC_SIGMOID_MUL and dtype == torch.float16:
                 stages = 1
+            if x_transform == X_SRC_PACKED_SILU_MUL_FP8:
+                # Only the split kernel's fp32 output avoids spills with two stages on SM120.
+                stages = 2 if has_split_m else 1
             return 64, 32 if num_branches == 3 else 64, block_r, 4, stages
-        return (32, 128, block_r, 4, 2) if num_branches == 1 else (64, 32, block_r, 4, 3)
+        if num_branches == 1:
+            return 32, 128, block_r, 4, 1 if unsplit_fp8_fwd else 2
+        return 64, 32, block_r, 4, 3
     is_fwd = not is_dx and not is_dwa
     block_m = 32 if (block_r > 64 or num_branches >= 2) else 64
     if dtype == torch.float32:
@@ -125,7 +158,10 @@ def _resolve_tile_config(
     # fwd B=3 BLOCK_R>=64 uses BK=32 for 0 spills in 4 warps (2 CTAs/SM); fwd B=2 & dwa B=3 use 8 warps at BK=64.
     block_k = 32 if (is_fwd and num_branches == _MAX_BRANCHES and block_r >= 64) else 64
     use_8w = block_r >= 64 and ((is_fwd and num_branches == 2) or (is_dwa and num_branches == _MAX_BRANCHES))
-    return block_m, block_k, block_r, 8 if use_8w else 4, 1 if is_dx else (3 if num_branches == 1 else 2)
+    stages = 1 if is_dx else (3 if num_branches == 1 else 2)
+    if unsplit_fp8_fwd and (block_r, num_branches) in ((16, 3), (32, 1)):
+        stages -= 1
+    return block_m, block_k, block_r, 8 if use_8w else 4, stages
 
 
 def _resolve_split(
@@ -143,14 +179,26 @@ def _resolve_split(
 @functools.lru_cache(maxsize=256)
 def _resolve_fwd_split_k(m: int, k: int, block_m: int, block_k: int) -> tuple[int, int]:
     inner_tiles = triton.cdiv(k, block_k)
-    if m >= _FWD_NO_SPLIT_M_THRESHOLD:
+    if m >= _FWD_NO_SPLIT_M_THRESHOLD or (block_k >= 128 and inner_tiles <= 32):
         return 1, inner_tiles
     return _resolve_split(triton.cdiv(m, block_m), inner_tiles, 256 if block_m >= 64 else 512, 8, 8, 4)
 
 
 @functools.lru_cache(maxsize=256)
 def _resolve_dwa_split_m(m: int, k: int, block_m: int, block_k: int) -> tuple[int, int]:
-    return _resolve_split(triton.cdiv(k, block_k), triton.cdiv(m, block_m), 256, 16, 4, 2)
+    outer, inner = triton.cdiv(k, block_k), triton.cdiv(m, block_m)
+    # On short sequences, reducing partial gradients costs more than the extra parallelism saves.
+    if inner < 24 or (inner < 48 and (outer <= 64 or outer >= 300)):
+        return 1, inner
+    return _resolve_split(outer, inner, 936, 6 if outer >= 100 else 8, 4, 2)
+
+
+@triton.jit
+def _branch_seeds(seed0, seed1, seed2, seed_salt_ptr, HAS_SEED_SALT: tl.constexpr):
+    if HAS_SEED_SALT:
+        salt = tl.load(seed_salt_ptr)
+        return seed0 ^ salt, seed1 ^ salt, seed2 ^ salt
+    return seed0, seed1, seed2
 
 
 @triton.jit
@@ -228,16 +276,21 @@ def _lora_dropout_fwd_kernel(
     NUM_BRANCHES: tl.constexpr, HAS_DROPOUT: tl.constexpr, HAS_SPLIT_K: tl.constexpr,
     EVEN_R: tl.constexpr, USE_I64_OFFSET: tl.constexpr,
     BM: tl.constexpr, BK: tl.constexpr, BLOCK_R: tl.constexpr,
+    x_scale_ptr=None, X_IS_FP8: tl.constexpr = False,
+    seed_salt_ptr=None, HAS_SEED_SALT: tl.constexpr = False,
 ):  # fmt: skip
+    seeds = _branch_seeds(seed0, seed1, seed2, seed_salt_ptr, HAS_SEED_SALT)
     offs_m = tl.program_id(0) * BM + tl.arange(0, BM)
     mm = (offs_m < M)[:, None]
     m64 = offs_m.to(tl.int64)[:, None]
+    if X_IS_FP8:
+        x_sc = tl.load(x_scale_ptr + offs_m.to(tl.int64), mask=offs_m < M, other=0.0).to(tl.float32)[:, None]
     offs_r = tl.arange(0, BLOCK_R)
     r_1, r64 = offs_r[None, :], offs_r.to(tl.int64)[:, None]
     start, count = _tile_span(tl.cdiv(K, BK), k_tiles_per_split, HAS_SPLIT_K)
     zero = tl.zeros((BM, BLOCK_R), dtype=tl.float32)
     acc0, acc1, acc2 = zero, zero, zero
-    z = tl.full((), 0.0, dtype=x_ptr.dtype.element_ty)
+    z = tl.full((), 0.0, dtype=w0_ptr.dtype.element_ty)
     os, ro, th = oct_stride, row_offset, thresh_u16
 
     for kt in range(0, count):
@@ -245,11 +298,13 @@ def _lora_dropout_fwd_kernel(
         ok = ki * BK + tl.arange(0, BK)
         k1, mk = ok[None, :], (ok < K)[None, :]
         xt = tl.load(x_ptr + m64 * stride_xm + k1, mask=mm & mk, other=0.0)
+        if X_IS_FP8:
+            xt = (xt.to(tl.float32) * x_sc).to(w0_ptr.dtype.element_ty)
 
         for i in tl.static_range(NUM_BRANCHES):
             ptr = (w0_ptr, w1_ptr, w2_ptr)[i]
             stride = (stride_w0r, stride_w1r, stride_w2r)[i]
-            rank, seed = (r0, r1, r2)[i], (seed0, seed1, seed2)[i]
+            rank, seed = (r0, r1, r2)[i], seeds[i]
             w = _load_rank_tile(ptr, stride, r64, k1, mk, offs_r, rank, EVEN_R, True)
             x = _philox_drop_8x(xt, z, seed, offs_m, ki, os, ro, th, HAS_DROPOUT, USE_I64_OFFSET, BM, BK)
             dot = tl.dot(x, tl.trans(w), (acc0, acc1, acc2)[i], input_precision="ieee")
@@ -282,7 +337,9 @@ def _lora_dropout_dwa_kernel(
     NUM_BRANCHES: tl.constexpr, HAS_DROPOUT: tl.constexpr, HAS_SPLIT_M: tl.constexpr,
     EVEN_R: tl.constexpr, USE_I64_OFFSET: tl.constexpr, X_TRANSFORM: tl.constexpr,
     BM: tl.constexpr, BK: tl.constexpr, BLOCK_R: tl.constexpr,
+    seed_salt_ptr=None, HAS_SEED_SALT: tl.constexpr = False,
 ):  # fmt: skip
+    seeds = _branch_seeds(seed0, seed1, seed2, seed_salt_ptr, HAS_SEED_SALT)
     pid_k = tl.program_id(0)
     ok = pid_k * BK + tl.arange(0, BK)
     mask_k = ok < K
@@ -327,7 +384,7 @@ def _lora_dropout_dwa_kernel(
         for i in tl.static_range(NUM_BRANCHES):
             ptr = (dha0_ptr, dha1_ptr, dha2_ptr)[i]
             stride = (stride_dha0m, stride_dha1m, stride_dha2m)[i]
-            rank, seed = (r0, r1, r2)[i], (seed0, seed1, seed2)[i]
+            rank, seed = (r0, r1, r2)[i], seeds[i]
             d = _load_rank_tile(ptr, stride, m64, r_1, mm, offs_r, rank, EVEN_R, False)
             x = _philox_drop_8x(xt, z, seed, om, pid_k, os, ro, th, HAS_DROPOUT, USE_I64_OFFSET, BM, BK)
             dot = tl.dot(tl.trans(d), x, (acc0, acc1, acc2)[i], input_precision="ieee")
@@ -358,7 +415,9 @@ def _lora_dropout_dx_kernel(
     NUM_BRANCHES: tl.constexpr, HAS_DROPOUT: tl.constexpr, ACCUMULATE_DX: tl.constexpr,
     EVEN_R: tl.constexpr, USE_I64_OFFSET: tl.constexpr,
     BM: tl.constexpr, BK: tl.constexpr, BLOCK_R: tl.constexpr,
+    seed_salt_ptr=None, HAS_SEED_SALT: tl.constexpr = False,
 ):  # fmt: skip
+    seeds = _branch_seeds(seed0, seed1, seed2, seed_salt_ptr, HAS_SEED_SALT)
     pid_m, pid_k = tl.program_id(0), tl.program_id(1)
     om = pid_m * BM + tl.arange(0, BM)
     ok = pid_k * BK + tl.arange(0, BK)
@@ -369,7 +428,7 @@ def _lora_dropout_dx_kernel(
     os, ro, th = oct_stride, row_offset, thresh_u16
     delta = 0.0
     for i in tl.static_range(NUM_BRANCHES):
-        rank, seed, scale = (r0, r1, r2)[i], (seed0, seed1, seed2)[i], (scale0, scale1, scale2)[i]
+        rank, seed, scale = (r0, r1, r2)[i], seeds[i], (scale0, scale1, scale2)[i]
         d_ptr, d_stride = (dha0_ptr, dha1_ptr, dha2_ptr)[i], (stride_dha0m, stride_dha1m, stride_dha2m)[i]
         w_ptr, w_stride = (w0_ptr, w1_ptr, w2_ptr)[i], (stride_w0r, stride_w1r, stride_w2r)[i]
         d = _load_rank_tile(d_ptr, d_stride, m64, r_1, mm, offs_r, rank, EVEN_R, False)
@@ -415,6 +474,8 @@ def _common_launch_meta(m, k, ranks, dtype, p, seeds, row_offset, **flags):
         "num_warps": num_warps,
         "num_stages": num_stages,
     }
+    if p > 0.0 and (salt := _active_seed_salt()) is not None:
+        kw.update(seed_salt_ptr=salt, HAS_SEED_SALT=True)
     return bm, bk, shape, drop, kw
 
 
@@ -505,7 +566,7 @@ def _strides(ts):
 
 
 def _launch_projection(
-    m, k, inputs, p, seeds, row_offset, sources, strides, override, *, transform=None, scalings=None
+    m, k, inputs, p, seeds, row_offset, sources, strides, override, *, transform=None, scalings=None, x_scale=None
 ):
     dwa = transform is not None
     ranks = tuple(t.shape[1 if dwa else 0] for t in inputs)
@@ -513,7 +574,7 @@ def _launch_projection(
     ref = inputs[0]
     if not m or not k:
         return tuple(ref.new_zeros(shape) for shape in shapes)
-    flags = {"is_dwa": True, "x_transform": transform} if dwa else {}
+    flags = {"is_dwa": True, "x_transform": transform, "has_dropout": p > 0} if dwa else {}
     bm, bk, shape, drop, kw = _common_launch_meta(m, k, ranks, ref.dtype, p, seeds, row_offset, **flags)
     outer, inner = (triton.cdiv(k, bk), triton.cdiv(m, bm)) if dwa else (triton.cdiv(m, bm), triton.cdiv(k, bk))
     if override is None:
@@ -525,18 +586,27 @@ def _launch_projection(
     ptrs = (*sources, *_pad3(inputs), *_pad3(bufs))
     args = (*shape, *strides, *_strides(inputs), *_strides(bufs), *drop)
     if dwa:
+        if split and transform == X_SRC_PACKED_SILU_MUL_FP8:
+            kw["num_stages"] = _resolve_tile_config(max(ranks), len(ranks), ref.dtype, has_split_m=True, **flags)[-1]
+        # Salted Philox and two live activation tiles otherwise spill on SM120.
+        if kw.get("HAS_SEED_SALT") and transform in (X_SRC_PACKED_SILU_MUL, X_SRC_SIGMOID_MUL):
+            kw["num_stages"] = 1 if len(ranks) == 2 and not split else min(2, kw["num_stages"])
         scales = _pad3(_branch_scales(len(ranks), p, scalings))
         _lora_dropout_dwa_kernel[(outer, splits)](
             *ptrs, *args, *scales, per_split, HAS_SPLIT_M=split, X_TRANSFORM=transform, **kw
         )
     else:
+        if x_scale is not None:
+            kw.update(x_scale_ptr=x_scale, X_IS_FP8=True)
+            if not split:
+                kw["num_stages"] = _resolve_tile_config(max(ranks), len(ranks), ref.dtype, unsplit_fp8_fwd=True)[-1]
         _lora_dropout_fwd_kernel[(outer, splits)](*ptrs, *args, 1.0 / (1.0 - p), per_split, HAS_SPLIT_K=split, **kw)
     return _reduce_split_buffers(bufs, ref.dtype) if split else bufs
 
 
-def _launch_fwd(x_2d, w_a_list, p, seeds, row_offset, *, split_k_override=None):
+def _launch_fwd(x_2d, w_a_list, p, seeds, row_offset, *, split_k_override=None, x_scale=None):
     return _launch_projection(
-        *x_2d.shape, w_a_list, p, seeds, row_offset, (x_2d,), (x_2d.stride(0),), split_k_override
+        *x_2d.shape, w_a_list, p, seeds, row_offset, (x_2d,), (x_2d.stride(0),), split_k_override, x_scale=x_scale
     )
 
 
@@ -625,13 +695,28 @@ def fused_dropout_lora_a_fwd(
     seeds: Sequence[int],
     *,
     row_offset: int = 0,
+    x_scale: torch.Tensor | None = None,
     _trusted: bool = False,
 ) -> tuple[torch.Tensor, ...]:
-    """Compute dropout(x) @ W_A.T for up to three branches, reading x once."""
+    """Compute dropout(x) @ W_A.T for up to three branches, decoding row-scaled FP8 in registers."""
     if not _trusted:
-        x_2d = _matrix(x_2d, "x_2d")
-        w_a_list = _checked_branches(w_a_list, p, seeds, weights=True, ref=x_2d)
-    return _launch_fwd(x_2d, w_a_list, float(p), seeds, int(row_offset))
+        dtypes = SUPPORTED_DTYPES if x_scale is None else (torch.float8_e4m3fn,)
+        x_2d = _matrix(x_2d, "x_2d", dtypes=dtypes)
+        w_a_list = _checked_branches(w_a_list, p, seeds, weights=True, ref=x_2d if x_scale is None else None)
+        if x_scale is not None:
+            w = w_a_list[0]
+            if not (
+                w.dtype in (torch.bfloat16, torch.float16)
+                and x_2d.shape[1] == w.shape[1]
+                and isinstance(x_scale, torch.Tensor)
+                and x_2d.device == w.device == x_scale.device
+                and is_plain_tensor(x_scale)
+                and x_scale.dtype == torch.float32
+                and x_scale.shape == (x_2d.shape[0], 1)
+                and x_scale.is_contiguous()
+            ):
+                raise ValueError("Expected E4M3 [M, K] and contiguous FP32 x_scale [M, 1] matching the LoRA weights")
+    return _launch_fwd(x_2d, w_a_list, float(p), seeds, int(row_offset), x_scale=x_scale)
 
 
 def fused_dropout_lora_a_dwa(
@@ -796,8 +881,10 @@ def warm_lora_dropout_linear(
         gu = x.new_zeros((2, 2 * k))
         sources = [(X_SRC_IDENTITY, x), (X_SRC_PACKED_SILU_MUL, gu), (X_SRC_SIGMOID_MUL, x, x)]
         hidden = [x]
+        x_fp8 = None
         if dev.type == "cuda":
-            hidden.append(x.new_zeros(x.shape, dtype=torch.float8_e4m3fn))
+            x_fp8 = x.new_zeros(x.shape, dtype=torch.float8_e4m3fn)
+            hidden.append(x_fp8)
             fp8_gu = gu.new_zeros(gu.shape, dtype=torch.float8_e4m3fn)
             sources.append((X_SRC_PACKED_SILU_MUL_FP8, fp8_gu, x.new_ones((2, 2), dtype=torch.float32)))
         for h, nd in product(hidden, norm_dtypes):
@@ -812,6 +899,8 @@ def warm_lora_dropout_linear(
                 p, seeds = (0.05, tuple(range(1, n + 1))) if drop else (0.0, (0,) * n)
                 for split in (1, 2):
                     _launch_fwd(x, ws, p, seeds, 0, split_k_override=split)
+                    if x_fp8 is not None and dtype in (torch.bfloat16, torch.float16):
+                        _launch_fwd(x_fp8, ws, p, seeds, 0, split_k_override=split, x_scale=rstd[:, None])
                     for source in sources:
                         if source[0] in x_transforms:
                             src = None if source[0] == X_SRC_IDENTITY else source

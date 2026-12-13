@@ -249,6 +249,28 @@ def test_mm_epilogue_and_layout():
         assert col.shape == wb.shape and col.stride() == (1, 4096)
 
 
+def test_fp8_only_dispatch_guards(monkeypatch):
+    m, x = _peft().to(BF16).base_model.model.mlp, _rand(2, 4, 64)
+    info = _res(m, _GU, gate_up(m), x)
+    base, edge = info[0], x.new_empty(1).expand_as(x)
+    pair = fl.quantize_rowwise_fp8(x.flatten(0, 1))
+    assert fl.is_fp8_only_input(edge, pair) and not fl.is_fp8_only_input(edge, None)
+    assert not fl.is_fp8_only_input(x.flatten()[:1].expand_as(x), pair)
+    monkeypatch.setattr(pl, "supports_fused_lora_dropout_linear", lambda *a, **kw: True)
+    _run(m, _GU, gate_up(m), x, packed_info=info)
+    accepts = partial(pl.can_consume_fp8_only_input, base)
+    assert not accepts(x)
+    with patch.object(torch.Tensor, "is_cuda", True):
+        assert accepts(x) and accepts(edge)
+        assert not any(accepts(t) for t in (x[:0], x[..., :32], x[0, 0], x.float()))
+        with m.up_proj.lora_A["default"].register_forward_hook(lambda *_: None):
+            assert not accepts(x)
+        with patch.object(base.dispatch_plan, "overflow", (object(),)):
+            assert not accepts(x)
+            with pytest.raises(ValueError, match="without overflow"):
+                _run(m, _GU, gate_up(m), edge, packed_info=info, prequant_fp8=pair, x_source=(1, x))
+
+
 def test_dispatch_invalidation(monkeypatch):
     m, x = _peft().to(BF16).base_model.model.mlp, _rand(2, 4, 64)
     info = _res(m, _GU, gate_up(m), x)

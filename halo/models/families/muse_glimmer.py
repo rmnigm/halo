@@ -10,11 +10,18 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from transformers.integrations import flash_attention as flash_attention_integration
+from transformers.modeling_outputs import BaseModelOutputWithPast
 from transformers.models.muse_glimmer import modeling_muse_glimmer
 
 from halo.env import frozen_fp8_base_enabled, muse_glimmer_kernels_enabled
 from halo.kernels import lora_dropout_linear as lora
-from halo.kernels.frozen_lora_linear import FrozenFP8Weight, fp8_weight_uses_nvfp4_bwd, warm_frozen_fp8_kernels
+from halo.kernels.frozen_lora_linear import (
+    FrozenFP8Weight,
+    capture_lora_b_handoff,
+    fp8_weight_uses_nvfp4_bwd,
+    is_fp8_only_input,
+    warm_frozen_fp8_kernels,
+)
 from halo.kernels.frozen_nvfp4_linear import warm_frozen_nvfp4_kernels
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled, is_silu_activation
 from halo.kernels.muse_glimmer import (
@@ -30,6 +37,7 @@ from halo.kernels.muse_glimmer import (
     qkvg_split_norm_rope_inplace,
     sigmoid_mul,
     sigmoid_mul_with_fp8,
+    supports_fp8_only_row,
     supports_fp8_saved_gate_up,
     warm_muse_glimmer_kernels,
 )
@@ -37,11 +45,13 @@ from halo.kernels.muse_glimmer_glu_nvfp4 import (
     supports_glu_nvfp4_width,
     warm_muse_glimmer_glu_nvfp4_kernels,
 )
-from halo.models.gradient_checkpointing import patch_layer_forward
+from halo.models.families.muse_glimmer_graph import can_graph_decoder, clear_decoder_graph, graphed_decoder
+from halo.models.gradient_checkpointing import active_recompute_scope, patch_layer_forward, scoped_checkpoint_func
 from halo.models.introspection.config_access import model_type_matches, text_config
 from halo.models.kernel_warmups import register_kernel_warmup
 from halo.models.packed_lora import (
     FrozenQuantizedPackedBase,
+    can_consume_fp8_only_input,
     forward_packed_projections,
     has_module_hooks,
     resolve_packable_projections,
@@ -78,6 +88,16 @@ def _resolve_fp8_consumer(owner: nn.Module, cache_attr: str, projs: tuple[nn.Mod
         return None
     info = resolve_packable_projections(owner, cache_attr, projs, x)
     return info if info and isinstance(info[0], FrozenQuantizedPackedBase) else None
+
+
+def _use_fp8_only(info, probe, *, eligible: bool) -> bool:
+    if not isinstance(info, tuple):
+        return False
+    enabled = eligible and can_consume_fp8_only_input(info[0], probe)
+    # A cold forward builds the dispatch plan. Replay must still use the same LoRA input precision.
+    if (scope := active_recompute_scope()) is not None:
+        return scope.slot(info[0], "fp8_only").setdefault("enabled", enabled)
+    return enabled
 
 
 def _nvfp4_weight(cache: object) -> FrozenFP8Weight | None:
@@ -172,8 +192,12 @@ def _patch_mlp() -> bool:
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         pending = vars(self).pop(_PENDING_ATTR, {})
         if not _eligible_input(x) or not _is_silu_mlp(self):
+            if is_fp8_only_input(x, pending.get("prequant_fp8")):
+                raise RuntimeError("FP8-only MLP input requires the packed gate/up projection.")
             return original(self, x)
-        gu = run_packed_projection(self, _PACKED_MLP_ATTR, (self.gate_proj, self.up_proj), x, **pending)
+        lora_b_box = []
+        with capture_lora_b_handoff(lora_b_box):
+            gu = run_packed_projection(self, _PACKED_MLP_ATTR, (self.gate_proj, self.up_proj), x, **pending)
         del pending
         opts = {}
         if gu is None:
@@ -182,11 +206,19 @@ def _patch_mlp() -> bool:
             hidden = _SILU_GLU.packed(gu)
         else:
             width = gu.size(-1) // 2
-            info = _resolve_fp8_consumer(self, _PACKED_DOWN_ATTR, (self.down_proj,), gu[..., :width])
+            probe = gu[..., :width]
+            info = _resolve_fp8_consumer(self, _PACKED_DOWN_ATTR, (self.down_proj,), probe)
             save = info is not None and torch.is_grad_enabled() and supports_fp8_saved_gate_up(gu)
+            fp8_only = _use_fp8_only(info, probe, eligible=save and _can_accept_x_source(self))
+            del probe
             weight = _resolve_glu_nvfp4_weight(self, width)
             hidden, fp8, saved = packed_silu_mul_fused(
-                gu, emit_fp8=info is not None, save_fp8_gu=save, nvfp4_weight=weight
+                gu,
+                emit_fp8=info is not None,
+                emit_bf16=not fp8_only,
+                save_fp8_gu=save,
+                nvfp4_weight=weight,
+                lora_b_handoff=lora_b_box[0] if lora_b_box else None,
             )
             source = (lora.X_SRC_PACKED_SILU_MUL_FP8, *saved) if saved else (lora.X_SRC_PACKED_SILU_MUL, gu)
             opts = {"x_source": source, "prequant_fp8": fp8, "packed_info": info}
@@ -264,6 +296,8 @@ def _patch_attention() -> bool:
         if cache_position is not None:
             kw["cache_position"] = cache_position
         if not _can_fuse_attention(self, hidden_states, position_embeddings, cache):
+            if is_fp8_only_input(hidden_states, pending.get("prequant_fp8")):
+                raise RuntimeError("FP8-only attention input requires the packed QKVG projection.")
             if cache is not None:
                 kw[cache_name] = cache
             return original(self, hidden_states, position_embeddings, attention_mask, **kw)
@@ -284,7 +318,15 @@ def _patch_attention() -> bool:
         raw = output.reshape(*shape, -1)
         info = _resolve_fp8_consumer(self, _PACKED_OUT_ATTR, (self.o_proj,), raw)
         if info is not None:
-            gated, values, scales = sigmoid_mul_with_fp8(raw, gate)
+            eligible = (
+                _can_accept_x_source(self)
+                and supports_fp8_only_row(raw, gate)
+                and lora.try_view_2d_row_major(raw) is not None
+                and lora.try_view_2d_row_major(gate) is not None
+            )
+            gated, values, scales = sigmoid_mul_with_fp8(
+                raw, gate, emit_bf16=not _use_fp8_only(info, raw, eligible=eligible)
+            )
             fp8 = values, scales
         else:
             gated, fp8 = sigmoid_mul(raw, gate), None
@@ -325,12 +367,23 @@ def _attention_input_and_forward(layer, residual, kwargs):
         return attn(hidden_states=norm(residual), **kwargs)[0]
     accept = _can_accept_x_source(attn)
     info = None
-    if accept and _can_fuse_attention(attn, residual, kwargs.get("position_embeddings"), None):
+    cache = kwargs.get("cache", kwargs.get("past_key_values", kwargs.get("cache_params")))
+    if accept and _can_fuse_attention(attn, residual, kwargs.get("position_embeddings"), cache):
         projs = tuple(getattr(attn, name, None) for name in ("q_proj", "k_proj", "v_proj", "gate_proj"))
         if all(proj is not None for proj in projs):
             info = _resolve_fp8_consumer(attn, _PACKED_ATTN_ATTR, projs, residual)
-    normalize = centered_rms_norm_with_fp8 if info else centered_rms_norm_with_rstd
-    x, _, *payload = normalize(residual, norm.weight, _norm_epsilon(norm), return_x_source=accept)
+    args = residual, norm.weight, _norm_epsilon(norm)
+    if info is not None:
+        eligible = (
+            supports_fp8_only_row(residual, norm.weight)
+            and norm.weight.is_contiguous()
+            and lora.try_view_2d_row_major(residual) is not None
+        )
+        x, _, *payload = centered_rms_norm_with_fp8(
+            *args, return_x_source=True, emit_bf16=not _use_fp8_only(info, residual, eligible=eligible)
+        )
+    else:
+        x, _, *payload = centered_rms_norm_with_rstd(*args, return_x_source=accept)
     return _call_with_x_source(attn, info, payload, hidden_states=x, **kwargs)[0]
 
 
@@ -343,8 +396,13 @@ def _mlp_input_and_forward(layer, residual, attn_out, post, pre):
     weight = _nvfp4_weight(getattr(layer.self_attn, _PACKED_OUT_ATTR, None))
     args = attn_out, residual, post.weight, _norm_epsilon(post), pre.weight, _norm_epsilon(pre)
     normalize = fused_post_norm_add_pre_norm_with_fp8 if info else fused_post_norm_add_pre_norm_with_rstd
+    eligible = info is not None and supports_fp8_only_row(residual, attn_out) and pre.weight.is_contiguous()
     mid, x, _, *payload = normalize(
-        *args, emit_grad_amax=weight is not None, nvfp4_weight=weight, return_x_source=accept
+        *args,
+        emit_grad_amax=weight is not None,
+        nvfp4_weight=weight,
+        return_x_source=accept,
+        emit_bf16=not _use_fp8_only(info, residual, eligible=eligible),
     )
     return mid, _call_with_x_source(mlp, info, payload, x)
 
@@ -368,6 +426,24 @@ def run_sandwich_decoder_block(
     return fused_post_norm_add(
         mlp_out, mid, post.weight, _norm_epsilon(post), emit_grad_amax=weight is not None, nvfp4_weight=weight
     )
+
+
+def _scope_decoder_checkpoints() -> None:
+    cls = modeling_muse_glimmer.MuseGlimmerPreTrainedModel
+    original = cls._set_gradient_checkpointing
+    if getattr(original, _PATCHED_ATTR, False):
+        return
+
+    @functools.wraps(original)
+    def set_checkpointing(self, *args, **kwargs):
+        result = original(self, *args, **kwargs)
+        for layer in self.modules():
+            if isinstance(layer, modeling_muse_glimmer.MuseGlimmerTextDecoderLayer) and layer.gradient_checkpointing:
+                layer._gradient_checkpointing_func = scoped_checkpoint_func(layer._gradient_checkpointing_func)
+        return result
+
+    setattr(set_checkpointing, _PATCHED_ATTR, True)
+    cls._set_gradient_checkpointing = set_checkpointing
 
 
 def _patch_decoder_layer() -> bool:
@@ -397,6 +473,120 @@ def _patch_decoder_layer() -> bool:
     return _install_patch(cls, forward)
 
 
+_VARLEN_KEYS = frozenset(("cu_seq_lens_q", "cu_seq_lens_k", "max_length_q", "max_length_k"))
+_GRAPH_OPT_KEYS = frozenset(("output_attentions", "output_hidden_states", "return_dict"))
+
+
+def _is_dense_unpadded_batch(
+    h: torch.Tensor, attention_mask: torch.Tensor | None, position_ids: torch.Tensor | None, kw: dict
+) -> tuple[bool, dict]:
+    extra = kw.keys() - _GRAPH_OPT_KEYS
+    if extra and extra != _VARLEN_KEYS:
+        return False, kw
+    bsz, seq = h.size(0), h.size(1)
+    checks: list[torch.Tensor] = []
+    if extra:
+        cu_q, cu_k = kw["cu_seq_lens_q"], kw["cu_seq_lens_k"]
+        if (
+            kw["max_length_q"] != seq
+            or kw["max_length_k"] != seq
+            or not isinstance(cu_q, torch.Tensor)
+            or not isinstance(cu_k, torch.Tensor)
+            or cu_q.device != h.device
+            or cu_k.device != h.device
+            or cu_q.shape != (bsz + 1,)
+            or cu_k.shape != (bsz + 1,)
+        ):
+            return False, kw
+        expected_cu = torch.arange(0, (bsz + 1) * seq, seq, device=h.device, dtype=cu_q.dtype)
+        checks.append(cu_q.eq(expected_cu).all())
+        checks.append(cu_k.eq(expected_cu.to(cu_k.dtype)).all())
+    if attention_mask is not None:
+        if (
+            not isinstance(attention_mask, torch.Tensor)
+            or attention_mask.device != h.device
+            or attention_mask.shape != (bsz, seq)
+        ):
+            return False, kw
+        checks.append(attention_mask.eq(1).all())
+    if position_ids is not None:
+        if (
+            not isinstance(position_ids, torch.Tensor)
+            or position_ids.device != h.device
+            or position_ids.ndim not in (1, 2)
+            or position_ids.shape[-1] != seq
+            or (position_ids.ndim == 2 and position_ids.size(0) not in (1, bsz))
+        ):
+            return False, kw
+        positions = torch.arange(seq, device=h.device, dtype=position_ids.dtype)
+        checks.append(position_ids.eq(positions).all())
+    if checks and not functools.reduce(torch.logical_and, checks).item():
+        return False, kw
+    graph_kw = {k: v for k, v in kw.items() if k in _GRAPH_OPT_KEYS} if extra else kw
+    return True, graph_kw
+
+
+def _patch_text_model() -> bool:
+    cls = modeling_muse_glimmer.MuseGlimmerTextModel
+    original = cls.forward
+    _verify_forward_prefix(
+        cls,
+        ("self", "input_ids", "attention_mask", "position_ids", "cache", "inputs_embeds", "use_cache"),
+        "text model",
+    )
+
+    @takes_legacy_cache_names
+    @functools.wraps(original)
+    def forward(
+        self,
+        input_ids=None,
+        attention_mask=None,
+        position_ids=None,
+        cache=None,
+        inputs_embeds=None,
+        use_cache=None,
+        **kw,
+    ):
+        if (
+            inputs_embeds is not None
+            and input_ids is None
+            and cache is None
+            and not (self.config.use_cache if use_cache is None else use_cache)
+            and self.config._attn_implementation == "flash_attention_2"
+            and muse_glimmer_kernels_enabled()
+            and not torch.compiler.is_compiling()
+            and can_graph_decoder(self, inputs_embeds, kw)
+        ):
+            dense, graph_kw = _is_dense_unpadded_batch(inputs_embeds, attention_mask, position_ids, kw)
+            if dense:
+                hidden = graphed_decoder(self, inputs_embeds, graph_kw, dense=True)
+                if hidden is not None:
+                    return BaseModelOutputWithPast(last_hidden_state=hidden)
+                return original(
+                    self,
+                    input_ids=None,
+                    attention_mask=None,
+                    position_ids=None,
+                    cache=None,
+                    inputs_embeds=inputs_embeds,
+                    use_cache=use_cache,
+                    **graph_kw,
+                )
+        clear_decoder_graph(self)
+        return original(
+            self,
+            input_ids=input_ids,
+            attention_mask=attention_mask,
+            position_ids=position_ids,
+            cache=cache,
+            inputs_embeds=inputs_embeds,
+            use_cache=use_cache,
+            **kw,
+        )
+
+    return _install_patch(cls, forward)
+
+
 def _warm_muse_glimmer_family_kernels(model: nn.Module) -> None:
     cfg = getattr(model, "config", None)
     if model_type_matches(cfg, "muse_glimmer"):
@@ -410,8 +600,14 @@ def _warm_muse_glimmer_family_kernels(model: nn.Module) -> None:
 def apply_muse_glimmer_patches() -> None:
     centered, plain = modeling_muse_glimmer.MuseGlimmerTextCenteredRMSNorm, modeling_muse_glimmer.MuseGlimmerRMSNorm
     patched = [cls.__name__ for cls in (centered, plain) if _patch_norm(cls, centered=cls is centered)]
-    patches = (("MLP", _patch_mlp), ("attention", _patch_attention), ("decoder", _patch_decoder_layer))
+    patches = (
+        ("MLP", _patch_mlp),
+        ("attention", _patch_attention),
+        ("decoder", _patch_decoder_layer),
+        ("text model", _patch_text_model),
+    )
     patched.extend(name for name, patch in patches if patch())
+    _scope_decoder_checkpoints()
     register_kernel_warmup(_warm_muse_glimmer_family_kernels)
     if patched and is_global_main_process():
         logger.info(f"Patched Muse Glimmer forwards onto fused CUDA kernels: {', '.join(patched)}")

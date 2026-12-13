@@ -5,6 +5,7 @@ from __future__ import annotations
 import functools
 import types
 from collections.abc import Iterator
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from itertools import batched
 from typing import NamedTuple
@@ -22,6 +23,8 @@ from halo.kernels.frozen_lora_linear import (
     FrozenFP8Weight,
     FrozenLinearWithFusedLoRA,
     FrozenLinearWithLoRA,
+    capture_lora_b_handoff,
+    is_fp8_only_input,
     supports_frozen_fp8_device,
 )
 from halo.kernels.lora_dropout_linear import (
@@ -475,6 +478,20 @@ def _cached_dispatch_matches(plan: _DispatchPlan, autocast_active, x, dev, dt, i
     return True
 
 
+def can_consume_fp8_only_input(packed_base, x_probe: Tensor) -> bool:
+    """Only a live, fully fused plan can consume the activation without its dense values."""
+    if not isinstance(packed_base, FrozenQuantizedPackedBase) or packed_base.restored:
+        return False
+    plan = packed_base.dispatch_plan
+    if plan is None or plan.overflow or not x_probe.is_cuda or x_probe.ndim < 2 or not x_probe.numel():
+        return False
+    dev, dt = packed_base.weight.device, packed_base.weight.orig_dtype
+    autocast = torch.is_autocast_enabled(dev.type)
+    if autocast and torch.get_autocast_dtype(dev.type) != dt:
+        return False
+    return _cached_dispatch_matches(plan, autocast, x_probe, dev, dt, packed_base.in_features)
+
+
 def _add_extra_deltas(out, deltas, dims):
     if not deltas:
         return out
@@ -564,6 +581,10 @@ def forward_packed_projections(
     if prequant_fp8 is not None and not quantized:
         raise ValueError("prequant_fp8 requires a FrozenFP8Weight consumer.")
     base = packed_base.weight if quantized else packed_base
+    if is_fp8_only_input(x, prequant_fp8):
+        if x_source is None or not can_consume_fp8_only_input(packed_base, x):
+            raise ValueError("FP8-only input requires an x_source and a matching fused LoRA plan without overflow.")
+        return _run_fused_plan(x, base, out_dims, packed_base.dispatch_plan, x_source, prequant_fp8)
     dev, dt = base.device, base.orig_dtype if quantized else base.dtype
     autocast = (
         dt in FP8_SUPPORTED_DTYPES and torch.is_autocast_enabled(dev.type) and torch.get_autocast_dtype(dev.type) == dt
@@ -588,7 +609,9 @@ def forward_packed_projections(
     if plan is not None:
         if quantized and not fallback and sum(len(names) for _, names in adapters) == len(branches):
             packed_base.dispatch_plan = plan
-        out = _run_fused_plan(x, base, out_dims, plan, x_source, prequant_fp8)
+        # Extra adapter deltas also consume dGU and need the materialized gradient.
+        with capture_lora_b_handoff(None) if fallback else nullcontext():
+            out = _run_fused_plan(x, base, out_dims, plan, x_source, prequant_fp8)
     specs, pairs, deltas = [], [], {}
     for spec, proj, _, a, b, drop in fallback:
         ha = a(drop(proj._cast_input_dtype(x, a.weight.dtype)))

@@ -22,6 +22,7 @@ from halo.kernels.frozen_lora_linear import (
     quantize_fp8_row_values,
     quantize_rowwise_fp8,
     register_precomputed_grad_amax,
+    register_precomputed_grad_fused_glu,
     register_precomputed_grad_nvfp4,
     supports_frozen_fp8_device,
     to_fp8_nan_preserving,
@@ -40,6 +41,7 @@ from halo.kernels.muse_glimmer_glu_nvfp4 import (
     can_fuse_glu_nvfp4_bwd,
     finish_nvfp4_ema_step,
     packed_silu_mul_bwd_nvfp4,
+    packed_silu_mul_bwd_nvfp4_lora,
     prepare_nvfp4_ema_step,
 )
 
@@ -56,6 +58,11 @@ _FP8_SCALE_EPS_CONST = tl.constexpr(FP8_SCALE_EPS)
 
 def _can_run_triton(*tensors: torch.Tensor) -> bool:
     return all(t.is_cuda and is_plain_tensor(t) and t.dtype in SUPPORTED_DTYPES for t in tensors)
+
+
+def supports_fp8_only_row(x: torch.Tensor, *others: torch.Tensor) -> bool:
+    """Whether a norm or sigmoid gate can quantize a whole row in registers."""
+    return x.ndim > 0 and 0 < x.shape[-1] <= _MAX_SINGLE_BLOCK and _can_run_triton(x, *others)
 
 
 def _can_save_fp8_norm_hat(x, w_post, n_cols: int, *, dtype=None, grad_enabled: bool | None = None) -> bool:
@@ -91,6 +98,11 @@ def _work_dtype(dtype: torch.dtype) -> torch.dtype:
 
 def _as_2d(tensor: torch.Tensor) -> torch.Tensor:
     return tensor.reshape(1, 1) if tensor.ndim == 0 else as_2d_row_major(tensor)
+
+
+def _empty_activation(x, shape, emit_bf16):
+    # FP8-only consumers need the autograd edge and shape, but never read this storage.
+    return x.new_empty(shape) if emit_bf16 else x.new_empty((1,)).expand(shape)
 
 
 def _empty_rowwise_fp8(x, width=None, scales=1):
@@ -157,18 +169,18 @@ def _store_norm_grad_nvfp4(
 ):  # fmt: skip
     if EMIT_AMAX or EMIT_NVFP4:
         grad_f32 = tl.where(mask, grad_r.to(tl.float32), 0.0)
-        if EMIT_AMAX:
-            row_amax = tl.reduce(tl.abs(grad_f32), axis=0, combine_fn=nvfp4_max_nan)
-            local_amax = tl.maximum(local_amax, row_amax, propagate_nan=tl.PropagateNan.ALL)
         if EMIT_NVFP4:
             n_blocks: tl.constexpr = BLOCK_N // 16
             b_idx = tl.arange(0, n_blocks)
             q_cols = tl.arange(0, BLOCK_N // 2)
-            packed, scale_q, _ = nvfp4_quantize_blocks(
+            packed, scale_q, block_amax = nvfp4_quantize_blocks(
                 grad_f32.reshape(n_blocks, 16), gs, b_idx < (n_cols // 16), n_blocks
             )
             tl.store(q_ptr + row * (n_cols // 2) + q_cols, packed.reshape(BLOCK_N // 2), mask=q_cols < (n_cols // 2))
             tl.store(sc_ptr + nvfp4_scale_offset(row_i, b_idx, k_tiles), scale_q, mask=b_idx < (k_tiles * 4))
+        if EMIT_AMAX:
+            values = block_amax if EMIT_NVFP4 else tl.abs(grad_f32)
+            local_amax = nvfp4_max_nan(local_amax, tl.reduce(values, axis=0, combine_fn=nvfp4_max_nan))
     return local_amax
 
 
@@ -178,6 +190,7 @@ def _centered_rms_norm_fwd_kernel(
     n_cols, stride_x, stride_r, eps, HAS_RESIDUAL: tl.constexpr, BLOCK_N: tl.constexpr,
     fp8_ptr=None, scale_ptr=None, EMIT_FP8: tl.constexpr = False,
     x_hat_fp8_ptr=None, x_hat_scale_ptr=None, SAVE_X_HAT_FP8: tl.constexpr = False,
+    EMIT_BF16: tl.constexpr = True,
 ):  # fmt: skip
     row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK_N)
@@ -190,8 +203,9 @@ def _centered_rms_norm_fwd_kernel(
     if HAS_RESIDUAL:
         r = tl.load(r_ptr + row * stride_r + cols, mask=mask, other=0.0).to(tl.float32)
         out = r + out.to(x_ptr.dtype.element_ty).to(tl.float32)
-    rounded = out.to(y_ptr.dtype.element_ty)
-    tl.store(y_ptr + row * n_cols + cols, rounded, mask=mask)
+    rounded = out.to(y_ptr.dtype.element_ty if HAS_RESIDUAL else x_ptr.dtype.element_ty)
+    if EMIT_BF16:
+        tl.store(y_ptr + row * n_cols + cols, rounded, mask=mask)
     if SAVE_X_HAT_FP8:
         _quantize_and_store_fp8_row(x_hat, mask, row, n_cols, cols, x_hat_fp8_ptr, x_hat_scale_ptr)
     if EMIT_FP8:
@@ -251,6 +265,7 @@ def _fused_post_norm_add_pre_norm_fwd_kernel(
     fp8_ptr=None, scale_ptr=None, EMIT_FP8: tl.constexpr = False,
     s_hat_fp8_ptr=None, s_hat_scale_ptr=None, SAVE_S_HAT_FP8: tl.constexpr = False,
     h_hat_fp8_ptr=None, h_hat_scale_ptr=None, SAVE_H_HAT_FP8: tl.constexpr = False,
+    EMIT_PRE_BF16: tl.constexpr = True,
 ):  # fmt: skip
     row = tl.program_id(0).to(tl.int64)
     cols = tl.arange(0, BLOCK_N)
@@ -274,7 +289,8 @@ def _fused_post_norm_add_pre_norm_fwd_kernel(
     tl.store(rstd_pre_ptr + row, rstd_pre)
     h_hat = h_f32 * rstd_pre
     rounded = (h_hat * (1.0 + tl.load(w_pre_ptr + cols, mask=mask, other=0.0).to(tl.float32))).to(h_dtype)
-    tl.store(p_ptr + row * n_cols + cols, rounded, mask=mask)
+    if EMIT_PRE_BF16:
+        tl.store(p_ptr + row * n_cols + cols, rounded, mask=mask)
     if SAVE_H_HAT_FP8:
         _quantize_and_store_fp8_row(h_hat, mask, row, n_cols, cols, h_hat_fp8_ptr, h_hat_scale_ptr)
     if EMIT_FP8:
@@ -343,13 +359,15 @@ def _fused_post_norm_add_pre_norm_bwd_kernel(
         _store_grad_amax(amax_u32_ptr, local_amax)
 
 
-def _norm_forward(s, r, wp, ep, wpr, epr, fp8_out, s_hat, h_hat):
+def _norm_forward(s, r, wp, ep, wpr, epr, fp8_out, s_hat, h_hat, emit_bf16):
     rows, cols = s.shape
     has_residual = r is not None
-    if not has_residual:
+    if has_residual:
+        h = s.new_empty(s.shape, dtype=torch.promote_types(s.dtype, r.dtype))
+    else:
         r = s
-    h = s.new_empty(s.shape, dtype=torch.promote_types(s.dtype, r.dtype))
-    p = torch.empty_like(h) if wpr is not None else None
+        h = _empty_activation(s, s.shape, emit_bf16)
+    p = _empty_activation(h, h.shape, emit_bf16) if wpr is not None else None
     rs = s.new_empty((rows,), dtype=torch.float32)
     rh = torch.empty_like(rs) if wpr is not None else None
     if rows:
@@ -359,27 +377,27 @@ def _norm_forward(s, r, wp, ep, wpr, epr, fp8_out, s_hat, h_hat):
         sh = (*s_hat, True) if s_hat else (None, None, False)
         if wpr is None:
             _centered_rms_norm_fwd_kernel[(rows,)](
-                s, r, wp, h, rs, *dims, has_residual, block, *fp8, *sh, num_warps=warps
+                s, r, wp, h, rs, *dims, has_residual, block, *fp8, *sh, emit_bf16, num_warps=warps
             )
         else:
             hh = (*h_hat, True) if h_hat else (None, None, False)
             ptrs = s, r, wp, wpr, h, p, rs, rh
             _fused_post_norm_add_pre_norm_fwd_kernel[(rows,)](
-                *ptrs, *dims, epr, block, *fp8, *sh, *hh, num_warps=warps
+                *ptrs, *dims, epr, block, *fp8, *sh, *hh, emit_bf16, num_warps=warps
             )
     return h, p, rs, rh
 
 
 class _Norm(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, s, r, wp, ep, wpr, epr, fp8_out, s_hat, h_hat, emit_amax, nvfp4):
+    def forward(ctx, s, r, wp, ep, wpr, epr, fp8_out, s_hat, h_hat, emit_amax, nvfp4, emit_bf16):
         shape = s.shape
         ctx.meta = shape, s.dtype, r.dtype if r is not None else None, emit_amax, nvfp4
         s = _as_2d(s)
         r = _as_2d(r) if r is not None else None
         wp = wp.contiguous()
         wpr = wpr.contiguous() if wpr is not None else None
-        h, p, rs, rh = _norm_forward(s, r, wp, ep, wpr, epr, fp8_out, s_hat, h_hat)
+        h, p, rs, rh = _norm_forward(s, r, wp, ep, wpr, epr, fp8_out, s_hat, h_hat, emit_bf16)
         sh = s_hat or (s, None)
         hh = h_hat or (h if wpr is not None else None, None)
         ctx.save_for_backward(*sh, *hh, wp, wpr, rs, rh)
@@ -394,7 +412,7 @@ class _Norm(torch.autograd.Function):
         s, sc_s, h, sc_h, wp, wpr, rs, rh = ctx.saved_tensors
         need_s, need_r, need_wp, _, need_wpr = ctx.needs_input_grad[:5]
         if wpr is None and not (need_s or need_wp):
-            return None, grad_h.to(r_dtype), *((None,) * 9)
+            return None, grad_h.to(r_dtype), *((None,) * 10)
 
         rows, cols = s.shape
         groups = min(rows, _DW_GROUPS if need_wp or need_wpr else _QKVG_BWD_GROUPS)
@@ -445,7 +463,7 @@ class _Norm(torch.autograd.Function):
             _register_grad_amax(ds, amax)
         dwp = dwp.sum(dim=0).to(wp.dtype) if need_wp else None
         dwpr = dwpr.sum(dim=0).to(wpr.dtype) if need_wpr else None
-        return ds if need_s else None, dr if need_r else None, dwp, None, dwpr, *((None,) * 6)
+        return ds if need_s else None, dr if need_r else None, dwp, None, dwpr, *((None,) * 7)
 
 
 def _run_norm(
@@ -457,6 +475,7 @@ def _run_norm(
     epr=None,
     *,
     emit_fp8=False,
+    emit_bf16=True,
     return_x_source=False,
     emit_grad_amax=False,
     nvfp4_weight=None,
@@ -470,7 +489,10 @@ def _run_norm(
     cols = s.shape[-1]
     tensors = tuple(t for t in (s, r, wp, wpr) if t is not None)
     source = fp8 = None
-    if 0 < cols <= _MAX_SINGLE_BLOCK and _can_run_triton(*tensors):
+    triton_norm = supports_fp8_only_row(*tensors)
+    if not emit_bf16 and (not emit_fp8 or not triton_norm or (r is not None and wpr is None)):
+        raise ValueError("emit_bf16=False requires a Triton norm with FP8 output and no residual on that output")
+    if triton_norm:
         need_grad = torch.is_grad_enabled() and (return_x_source or any(t.requires_grad for t in tensors))
         fp8 = _empty_rowwise_fp8(s) if emit_fp8 else None
         save_s = _can_save_fp8_norm_hat(s, wp, cols, grad_enabled=need_grad)
@@ -483,7 +505,7 @@ def _run_norm(
             s, wp, nvfp4_weight, wpr, min_tokens=min_nvfp4_tokens
         ):
             nvfp4_weight = None
-        h, p, rstd = _Norm.apply(s, r, wp, ep, wpr, epr, fp8, sh, hh, emit_grad_amax, nvfp4_weight)
+        h, p, rstd = _Norm.apply(s, r, wp, ep, wpr, epr, fp8, sh, hh, emit_grad_amax, nvfp4_weight, emit_bf16)
         if return_x_source:
             x, weight, hat = (h, wpr, hh) if wpr is not None else (s, wp, sh)
             raw, scale = hat or (x, rstd)
@@ -509,8 +531,10 @@ def centered_rms_norm(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torc
     return _run_norm(x, None, weight, float(eps))[0]
 
 
-def centered_rms_norm_with_fp8(x: torch.Tensor, weight: torch.Tensor, eps: float, *, return_x_source: bool = False):
-    return _run_norm(x, None, weight, float(eps), emit_fp8=True, return_x_source=return_x_source)
+def centered_rms_norm_with_fp8(
+    x: torch.Tensor, weight: torch.Tensor, eps: float, *, return_x_source: bool = False, emit_bf16: bool = True
+):
+    return _run_norm(x, None, weight, float(eps), emit_fp8=True, emit_bf16=emit_bf16, return_x_source=return_x_source)
 
 
 def fused_post_norm_add(
@@ -537,8 +561,11 @@ def fused_post_norm_add_pre_norm(sublayer_out, residual, w_post, eps_post, w_pre
     return fused_post_norm_add_pre_norm_with_rstd(*args, **kwargs)[:2]
 
 
-def fused_post_norm_add_pre_norm_with_fp8(sublayer_out, residual, w_post, eps_post, w_pre, eps_pre, **kwargs):
-    return _run_norm(sublayer_out, residual, w_post, float(eps_post), w_pre, float(eps_pre), emit_fp8=True, **kwargs)
+def fused_post_norm_add_pre_norm_with_fp8(
+    sublayer_out, residual, w_post, eps_post, w_pre, eps_pre, *, emit_bf16: bool = True, **kwargs
+):
+    args = sublayer_out, residual, w_post, float(eps_post), w_pre, float(eps_pre)
+    return _run_norm(*args, emit_fp8=True, emit_bf16=emit_bf16, **kwargs)
 
 
 @triton.jit
@@ -942,14 +969,16 @@ def qkvg_split_norm_rope_inplace(
 def _sigmoid_mul_fwd_kernel(
     a_ptr, g_ptr, out_ptr, n_cols, col_tiles, stride_a, stride_g,
     BLOCK: tl.constexpr, fp8_ptr=None, scale_ptr=None, EMIT_FP8: tl.constexpr = False,
+    EMIT_BF16: tl.constexpr = True,
 ):  # fmt: skip
     pid = tl.program_id(0).to(tl.int64)
     row, cols = pid // col_tiles, (pid % col_tiles) * BLOCK + tl.arange(0, BLOCK)
     mask = cols < n_cols
     a = tl.load(a_ptr + row * stride_a + cols, mask=mask, other=0.0).to(tl.float32)
     g = tl.load(g_ptr + row * stride_g + cols, mask=mask, other=0.0).to(tl.float32)
-    rounded = (a * tl.sigmoid(g)).to(out_ptr.dtype.element_ty)
-    tl.store(out_ptr + row * n_cols + cols, rounded, mask=mask)
+    rounded = (a * tl.sigmoid(g)).to(a_ptr.dtype.element_ty)
+    if EMIT_BF16:
+        tl.store(out_ptr + row * n_cols + cols, rounded, mask=mask)
     if EMIT_FP8:
         _quantize_and_store_fp8_row(rounded.to(tl.float32), mask, row, n_cols, cols, fp8_ptr, scale_ptr)
 
@@ -973,16 +1002,16 @@ def _sigmoid_mul_bwd_kernel(
 
 class _SigmoidMul(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, attn_output, gate, fp8_out):
+    def forward(ctx, attn_output, gate, fp8_out, emit_bf16):
         a, g = _as_2d(attn_output), _as_2d(gate)
         rows, cols = a.shape
-        out = a.new_empty(attn_output.shape)
+        out = _empty_activation(a, attn_output.shape, emit_bf16)
         if out.numel():
             block, nw = _norm_launch_config(cols) if fp8_out else (_SIGMOID_BLOCK, 4)
             tiles = triton.cdiv(cols, block)
             fp8 = (*fp8_out, True) if fp8_out else (None, None, False)
             _sigmoid_mul_fwd_kernel[(rows * tiles,)](
-                a, g, out, cols, tiles, a.stride(0), g.stride(0), block, *fp8, num_warps=nw
+                a, g, out, cols, tiles, a.stride(0), g.stride(0), block, *fp8, emit_bf16, num_warps=nw
             )
         ctx.save_for_backward(a, g)
         return out
@@ -991,7 +1020,7 @@ class _SigmoidMul(torch.autograd.Function):
     @once_differentiable
     def backward(ctx, grad_out):
         a, g = ctx.saved_tensors
-        need_a, need_g, _ = ctx.needs_input_grad
+        need_a, need_g = ctx.needs_input_grad[:2]
         rows, cols = a.shape
         da = a.new_empty(grad_out.shape) if need_a else None
         dg = g.new_empty(grad_out.shape) if need_g else None
@@ -1001,32 +1030,41 @@ class _SigmoidMul(torch.autograd.Function):
             ptrs = dy, a, g, da if need_a else a, dg if need_g else g
             dims = cols, tiles, dy.stride(0), a.stride(0), g.stride(0)
             _sigmoid_mul_bwd_kernel[(rows * tiles,)](*ptrs, *dims, _SIGMOID_BLOCK, need_a, need_g, num_warps=4)
-        return da, dg, None
+        return da, dg, None, None
 
 
 def sigmoid_mul(attn_output: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
     _require_matching(attn_output, gate, "attn_output", "gate")
     if _can_run_triton(attn_output, gate):
-        return _SigmoidMul.apply(attn_output, gate, None)
+        return _SigmoidMul.apply(attn_output, gate, None, True)
     wdtype = _work_dtype(attn_output.dtype)
     return (attn_output.to(wdtype) * torch.sigmoid(gate.to(wdtype))).to(attn_output.dtype)
 
 
 def sigmoid_mul_with_fp8(
-    attn_output: torch.Tensor, gate: torch.Tensor
+    attn_output: torch.Tensor, gate: torch.Tensor, *, emit_bf16: bool = True
 ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
     _require_matching(attn_output, gate, "attn_output", "gate")
-    if attn_output.ndim and _can_run_triton(attn_output, gate) and 0 < attn_output.shape[-1] <= _MAX_SINGLE_BLOCK:
+    if supports_fp8_only_row(attn_output, gate):
         fp8_out = _empty_rowwise_fp8(attn_output)
-        return _SigmoidMul.apply(attn_output, gate, fp8_out), *fp8_out
+        return _SigmoidMul.apply(attn_output, gate, fp8_out, emit_bf16), *fp8_out
+    if not emit_bf16:
+        raise ValueError("emit_bf16=False requires a Triton sigmoid gate with FP8 output")
     y = sigmoid_mul(attn_output, gate)
     return y, *quantize_rowwise_fp8(_as_2d(y.detach()))
+
+
+@triton.jit
+def _fp8_scale_from_lanes(lanes):
+    amax = tl.reduce(lanes, axis=0, combine_fn=nvfp4_max_nan)
+    return nvfp4_max_nan(amax * (1.0 / _FP8_E4M3_MAX_CONST), _FP8_SCALE_EPS_CONST)
 
 
 @triton.jit
 def _packed_silu_mul_fp8_fwd_kernel(
     gu_ptr, out_ptr, fp8_ptr, scale_ptr, n_cols: tl.constexpr, stride_gu, BLOCK_N: tl.constexpr,
     gu_fp8_ptr=None, gu_scale_ptr=None, SAVE_FP8_GU: tl.constexpr = False, LOOPED: tl.constexpr = False,
+    EMIT_BF16: tl.constexpr = True,
 ):  # fmt: skip
     row = tl.program_id(0).to(tl.int64)
     if not LOOPED:
@@ -1043,25 +1081,30 @@ def _packed_silu_mul_fp8_fwd_kernel(
             up_fp8, scale_u = quantize_fp8_row_values(tl.where(mask, up, 0.0))
             tl.store(gu_fp8_ptr + row * (2 * n_cols) + n_cols + cols, up_fp8, mask=mask)
             tl.store(gu_scale_ptr + row * 2 + 1, scale_u)
-        rounded = (activated * up).to(out_ptr.dtype.element_ty)
-        tl.store(out_ptr + row * n_cols + cols, rounded, mask=mask)
+        rounded = (activated * up).to(gu_ptr.dtype.element_ty)
+        if EMIT_BF16:
+            tl.store(out_ptr + row * n_cols + cols, rounded, mask=mask)
         _quantize_and_store_fp8_row(rounded.to(tl.float32), mask, row, n_cols, cols, fp8_ptr, scale_ptr)
     else:
-        base_gu, base_out = gu_ptr + row * stride_gu, out_ptr + row * n_cols
-        amax_g, amax_u, amax_y = 0.0, 0.0, 0.0
+        base_gu = gu_ptr + row * stride_gu
+        # Reduce across lanes once per row, after all tiles have contributed.
+        amax_g = tl.zeros((BLOCK_N,), tl.float32)
+        amax_u = tl.zeros((BLOCK_N,), tl.float32)
+        amax_y = tl.zeros((BLOCK_N,), tl.float32)
         for off in range(0, n_cols, BLOCK_N):
             cols = off + tl.arange(0, BLOCK_N)
             mask = cols < n_cols
             g = tl.load(base_gu + cols, mask=mask, other=0.0).to(tl.float32)
             u = tl.load(base_gu + n_cols + cols, mask=mask, other=0.0).to(tl.float32)
-            y_r = (g * tl.sigmoid(g) * u).to(out_ptr.dtype.element_ty)
-            tl.store(base_out + cols, y_r, mask=mask)
-            amax_g = _accum_row_amax(amax_g, g, mask)
-            amax_u = _accum_row_amax(amax_u, u, mask)
-            amax_y = _accum_row_amax(amax_y, y_r, mask)
-        sg = tl.maximum(amax_g * (1.0 / _FP8_E4M3_MAX_CONST), _FP8_SCALE_EPS_CONST, propagate_nan=tl.PropagateNan.ALL)
-        su = tl.maximum(amax_u * (1.0 / _FP8_E4M3_MAX_CONST), _FP8_SCALE_EPS_CONST, propagate_nan=tl.PropagateNan.ALL)
-        sy = tl.maximum(amax_y * (1.0 / _FP8_E4M3_MAX_CONST), _FP8_SCALE_EPS_CONST, propagate_nan=tl.PropagateNan.ALL)
+            y = g * tl.sigmoid(g) * u
+            if EMIT_BF16:
+                rounded = y.to(gu_ptr.dtype.element_ty)
+                tl.store(out_ptr + row * n_cols + cols, rounded, mask=mask)
+                y = rounded.to(tl.float32)
+            amax_g = nvfp4_max_nan(amax_g, tl.abs(g))
+            amax_u = nvfp4_max_nan(amax_u, tl.abs(u))
+            amax_y = nvfp4_max_nan(amax_y, tl.abs(y))
+        sg, su, sy = _fp8_scale_from_lanes(amax_g), _fp8_scale_from_lanes(amax_u), _fp8_scale_from_lanes(amax_y)
         tl.store(gu_scale_ptr + row * 2, sg)
         tl.store(gu_scale_ptr + row * 2 + 1, su)
         tl.store(scale_ptr + row, sy)
@@ -1072,7 +1115,10 @@ def _packed_silu_mul_fp8_fwd_kernel(
             mask = cols < n_cols
             g = tl.load(base_gu + cols, mask=mask, other=0.0).to(tl.float32)
             u = tl.load(base_gu + n_cols + cols, mask=mask, other=0.0).to(tl.float32)
-            y = tl.load(base_out + cols, mask=mask, other=0.0).to(tl.float32)
+            if EMIT_BF16:
+                y = tl.load(out_ptr + row * n_cols + cols, mask=mask, other=0.0).to(tl.float32)
+            else:
+                y = g * tl.sigmoid(g) * u
             tl.store(base_guf + cols, to_fp8_nan_preserving(g * inv_g), mask=mask)
             tl.store(base_guf + n_cols + cols, to_fp8_nan_preserving(u * inv_u), mask=mask)
             tl.store(base_fp8 + cols, to_fp8_nan_preserving(y * inv_y), mask=mask)
@@ -1102,39 +1148,47 @@ def _packed_silu_mul_bwd_kernel(
 
 class _PackedSiluMul(torch.autograd.Function):
     @staticmethod
-    def forward(ctx, gate_up: torch.Tensor, fp8_out, gu_out=None, nvfp4_w=None) -> torch.Tensor:
+    def forward(ctx, gate_up: torch.Tensor, fp8_out, gu_out, nvfp4_w, lora_b_handoff, emit_bf16) -> torch.Tensor:
         gu_2d = _as_2d(gate_up)
         n_rows, packed_width = gu_2d.shape
         width = packed_width // 2
         if fp8_out is None:
             y_out = GluCombine.silu().packed(gate_up.detach())
         else:
-            y = torch.empty((n_rows, width), device=gate_up.device, dtype=gate_up.dtype)
+            y_out = _empty_activation(gu_2d, (*gate_up.shape[:-1], width), emit_bf16)
             if n_rows:
                 full_block = max(triton.next_power_of_2(width), 64)
                 looped = gu_out is not None and full_block > _LOOPED_FP8_GLU_BLOCK
                 block = _LOOPED_FP8_GLU_BLOCK if looped else full_block
                 gu = gu_out or (None, None)
                 warps = 16 if looped or block > 8192 else 8
+                ptrs = gu_2d, y_out, *fp8_out
                 _packed_silu_mul_fp8_fwd_kernel[(n_rows,)](
-                    gu_2d, y, *fp8_out, width, gu_2d.stride(0), block, *gu, gu_out is not None, looped, num_warps=warps
+                    *ptrs, width, gu_2d.stride(0), block, *gu, gu_out is not None, looped, emit_bf16, num_warps=warps
                 )
-            y_out = y.view(*gate_up.shape[:-1], width)
-        ctx.save_for_backward(*(gu_out or (gu_2d, None)))
-        ctx.meta = (gate_up.shape, gate_up.dtype, nvfp4_w)
+        handoff = lora_b_handoff if nvfp4_w is not None and lora_b_handoff is not None else ()
+        ctx.save_for_backward(*(gu_out or (gu_2d, None)), *handoff[:4])
+        ctx.meta = gate_up.shape, gate_up.dtype, nvfp4_w, handoff[4:]
         return y_out
 
     @staticmethod
     @once_differentiable
     def backward(ctx, grad_out: torch.Tensor):
-        shape, gu_dtype, fp8_weight = ctx.meta
-        gu_2d, gu_scale = ctx.saved_tensors
+        shape, gu_dtype, fp8_weight, lora_meta = ctx.meta
+        gu_2d, gu_scale, *lora_operands = ctx.saved_tensors
         n_rows, packed_width = gu_2d.shape
         width = packed_width // 2
         if n_rows == 0:
-            return gu_2d.new_empty(shape, dtype=gu_dtype), None, None, None
+            return gu_2d.new_empty(shape, dtype=gu_dtype), *((None,) * 5)
         grad_2d = _as_2d(grad_out)
         if fp8_weight is not None and fp8_weight_uses_nvfp4_bwd(fp8_weight):
+            if lora_meta and fp8_weight.dgu_amax_ema is not None:
+                nvfp4, gate_grads, up_grads = packed_silu_mul_bwd_nvfp4_lora(
+                    gu_2d, grad_2d, fp8_weight, (*lora_operands, *lora_meta), gu_scale=gu_scale, out_dtype=gu_dtype
+                )
+                dgu_dummy = gu_2d.new_empty((1,), dtype=gu_dtype).expand(shape)
+                register_precomputed_grad_fused_glu(dgu_dummy, nvfp4, (gate_grads, up_grads))
+                return dgu_dummy, *((None,) * 5)
             dgu, prequant_nvfp4, amax = packed_silu_mul_bwd_nvfp4(
                 gu_2d, grad_2d, fp8_weight, gu_scale=gu_scale, out_dtype=gu_dtype
             )
@@ -1143,14 +1197,14 @@ class _PackedSiluMul(torch.autograd.Function):
                 register_precomputed_grad_nvfp4(dgu_view, *prequant_nvfp4)
             elif amax is not None:
                 register_precomputed_grad_amax(dgu_view, amax)
-            return dgu_view, None, None, None
+            return dgu_view, *((None,) * 5)
         dgu = torch.empty(gu_2d.shape, device=gu_2d.device, dtype=gu_dtype)
         block, rows = (1024, 4) if width <= 1024 else (512, 8)
         dims = (n_rows, width, gu_2d.stride(0), grad_2d.stride(0))
         _packed_silu_mul_bwd_kernel[(triton.cdiv(n_rows, rows), triton.cdiv(width, block))](
             gu_2d, grad_2d, dgu, *dims, BLOCK_N=block, ROWS=rows, gu_scale_ptr=gu_scale, FP8_GU=gu_scale is not None
         )
-        return dgu.view(shape), None, None, None
+        return dgu.view(shape), *((None,) * 5)
 
 
 def supports_fp8_saved_gate_up(gate_up: torch.Tensor) -> bool:
@@ -1159,7 +1213,13 @@ def supports_fp8_saved_gate_up(gate_up: torch.Tensor) -> bool:
 
 
 def packed_silu_mul_fused(
-    gate_up: torch.Tensor, *, emit_fp8: bool = True, save_fp8_gu: bool = False, nvfp4_weight=None
+    gate_up: torch.Tensor,
+    *,
+    emit_fp8: bool = True,
+    emit_bf16: bool = True,
+    save_fp8_gu: bool = False,
+    nvfp4_weight=None,
+    lora_b_handoff=None,
 ):
     if gate_up.ndim < 1 or gate_up.shape[-1] % 2:
         raise ValueError("packed_silu_mul_fused requires an even last dimension containing [gate | up]")
@@ -1170,10 +1230,12 @@ def packed_silu_mul_fused(
     width = gate_up.shape[-1] // 2
     fuse_nvfp4 = nvfp4_weight if can_fuse_glu_nvfp4_bwd(gate_up, nvfp4_weight) else None
     can_triton_fp8 = emit_fp8 and _can_run_triton(gate_up) and 0 < width <= _MAX_FP8_GLU_BLOCK
+    if not emit_bf16 and not can_triton_fp8:
+        raise ValueError("emit_bf16=False requires Triton packed SiLU with emit_fp8=True")
     fp8_out = _empty_rowwise_fp8(gate_up, width) if can_triton_fp8 else None
     gu_out = _empty_rowwise_fp8(gate_up, scales=2) if save_fp8_gu else None
     if can_triton_fp8 or fuse_nvfp4 is not None:
-        y = _PackedSiluMul.apply(gate_up, fp8_out, gu_out, fuse_nvfp4)
+        y = _PackedSiluMul.apply(gate_up, fp8_out, gu_out, fuse_nvfp4, lora_b_handoff, emit_bf16)
     else:
         y = GluCombine.silu().packed(gate_up)
     if emit_fp8 and not can_triton_fp8:
@@ -1231,6 +1293,9 @@ def _warm_norms(device, dtype, norm_dtype, width, rms_eps, post_eps, fp8):
             _warm_bwd(centered_rms_norm(x, wp, rms_eps), (x, wp))
             if fp8:
                 _warm_bwd(centered_rms_norm_with_fp8(x, wp, rms_eps)[0], (x, wp))
+                if warm_hat:
+                    centered_rms_norm_with_fp8(x, wp, rms_eps, emit_bf16=False)
+                    fused_post_norm_add_pre_norm_with_fp8(x, res, wp, post_eps, wpr, rms_eps, emit_bf16=False)
             post = (x, res, wp, post_eps)
             for r in (res, res.detach()):
                 sandwich = x, r, wp, post_eps, wpr, rms_eps
@@ -1286,6 +1351,8 @@ def warm_muse_glimmer_kernels(model: nn.Module, *, text_cfg=None) -> None:
                         kw = {"qkvg_dims": dims, "head_dim": head_dim, "emit_grad_amax": emit}
                         _warm_bwd(qkvg_split_norm_rope_inplace(qkvg, c, s, rms_eps, qk_scale, **kw), (qkvg,))
             a, gate = zeros(1, 2, q_dim), zeros(1, 2, q_dim)
+            if fp8 and supports_fp8_only_row(a, gate):
+                sigmoid_mul_with_fp8(a, gate, emit_bf16=False)
             for g in (gate, gate.detach()):
                 _warm_bwd(sigmoid_mul(a, g), (a, g))
                 if fp8:
@@ -1300,3 +1367,5 @@ def warm_muse_glimmer_kernels(model: nn.Module, *, text_cfg=None) -> None:
                 _warm_bwd(packed_silu_mul_with_fp8(gate_up)[0], (gate_up,))
                 if supports_fp8_saved_gate_up(gate_up):
                     _warm_bwd(packed_silu_mul_with_fp8_saved(gate_up)[0], (gate_up,))
+                    for save in (False, True):
+                        packed_silu_mul_fused(gate_up, emit_bf16=False, save_fp8_gu=save)

@@ -188,6 +188,10 @@ def muse_glimmer_kernels_enabled() -> bool:
     return env_flag("HALO_MUSE_GLIMMER_KERNELS", default=True)
 
 
+def muse_glimmer_cudagraph_enabled() -> bool:
+    return env_flag("HALO_MUSE_GLIMMER_CUDAGRAPH", default=True)
+
+
 def muse_glimmer_fused_head_enabled() -> bool:
     return env_flag("HALO_MUSE_GLIMMER_FUSED_HEAD", default=True)
 

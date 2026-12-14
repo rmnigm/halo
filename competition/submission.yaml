@@ -70,7 +70,7 @@ run:
   config: "scripts/benchmarks/reference/configs/muse-glimmer-30b-sft-lora-1gpu.yaml"
   gpus: 1
   hardware: "RTX 6000 PRO"
-  minutes: null     # to be filled after 3-repeat compare.py run on RTX 6000 PRO
+  minutes: 2
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -80,18 +80,66 @@ run:
 # and the same data. With a reference row, python scripts/benchmarks/reference/compare.py run measures both,
 # and compare.py report prints the block for this section (README, "Measuring an optimization").
 result:
-  metric: ""        # what you measured, for example "tokens per second per GPU" or "task success"
-  unit: ""
-  baseline: null    # headline number WITHOUT your change (base commit, or the base model)
-  value: null       # the same WITH it
-  repeats: null     # how many times you measured each side. At least 3.
-  seed: null
-  conditions: ""    # anything else that fixes the measurement: batch size, context length, sampling settings
-  # Every point you measured, slowdowns included, and every point your category requires. A submission that
-  # leaves one out isn't judged. For SFT step time the required points are sequence lengths 1k, 2k, 4k, 8k,
-  # 16k and 32k, each at batch size 1 and at the largest batch that fits. Long-context work also needs 64k
-  # and 128k.
-  points: []        # - {label: "seq 4k, batch 1", baseline: 41200, value: 48900}
+  metric: tokens per second per GPU, geometric mean over the reference row's points
+  unit: tokens/s/GPU
+  repeats: 3
+  seed: 42
+  baseline: 1348.8
+  value: 5390.7
+  conditions: 'reference row muse-glimmer-30b-sft-lora-1gpu (scripts/benchmarks/reference/rows.yaml), 25 steps, one discarded
+    warm-up launch per side, 3 interleaved repeats per side, base db5cca3f2f529557a50dc9c76d116469dfbbdb32, gain 3.9966 (+299.66%):
+    the geometric mean of the speedups of the 7 points both sides fit, a point within noise counted as 1.0 (none). Not measured:
+    seq 16k, batch 1 does not fit on the base; seq 16k, largest batch that fits (1) does not fit on the base; seq 32k, batch
+    1 does not fit on the base; seq 32k, largest batch that fits (1) does not fit on the base. Checks passed on every repeat:
+    finite_loss, batch_digests, order, data, step1_loss, loss_band, loss_mean. Peak allocated GiB, base/head: seq 1k, batch
+    1 61.0/52.8; seq 1k, largest batch that fits (8) 84.7/81.5; seq 2k, batch 1 64.4/53.6; seq 2k, largest batch that fits
+    (5) 91.5/85.2; seq 4k, batch 1 71.2/62.5; seq 4k, largest batch that fits (2) 84.7/81.5; seq 8k, batch 1 84.7/81.5; seq
+    8k, largest batch that fits (1) 84.7/81.5; seq 16k, batch 1 -/84.9; seq 16k, largest batch that fits (1) -/84.9; seq 32k,
+    batch 1 -/84.3; seq 32k, largest batch that fits (1) -/84.3. Median seconds from launch to the end of step 1, base/head:
+    seq 1k, batch 1 55.4/59.5; seq 1k, largest batch that fits (8) 59.5/60.8; seq 2k, batch 1 55.1/59.1; seq 2k, largest batch
+    that fits (5) 62.0/60.9; seq 4k, batch 1 55.4/58.1; seq 4k, largest batch that fits (2) 59.8/60.6; seq 8k, batch 1 60.2/60.7;
+    seq 8k, largest batch that fits (1) 60.2/60.7; seq 16k, batch 1 -/63.8; seq 16k, largest batch that fits (1) -/63.8; seq
+    32k, batch 1 -/70.5; seq 32k, largest batch that fits (1) -/70.5. Median seconds from launch to the start of the measured
+    window, base/head: seq 1k, batch 1 58.4/62.7; seq 1k, largest batch that fits (8) 83.6/67.8; seq 2k, batch 1 60.6/61.5;
+    seq 2k, largest batch that fits (5) 93.3/69.7; seq 4k, batch 1 67.6/62.1; seq 4k, largest batch that fits (2) 84.4/68.1;
+    seq 8k, batch 1 85.3/68.3; seq 8k, largest batch that fits (1) 85.3/68.3; seq 16k, batch 1 -/80.6; seq 16k, largest batch
+    that fits (1) -/80.6; seq 32k, batch 1 -/119.5; seq 32k, largest batch that fits (1) -/119.5. Step-1 gradient norm, the
+    base''s median and range and the head''s median, printed and not judged: seq 1k, batch 1 2.3 (2.3 to 2.3)/2.3; seq 1k,
+    largest batch that fits (8) 1.4 (1.4 to 1.4)/2.4; seq 2k, batch 1 1.9 (1.9 to 1.9)/2.0; seq 2k, largest batch that fits
+    (5) 1.1 (1.1 to 1.1)/3.1; seq 4k, batch 1 1.2 (1.2 to 1.2)/1.3; seq 4k, largest batch that fits (2) 1.1 (1.1 to 1.1)/1.1;
+    seq 8k, batch 1 1.0 (1.0 to 1.0)/1.0; seq 8k, largest batch that fits (1) 1.0 (1.0 to 1.0)/1.0; seq 16k, batch 1 - (-
+    to -)/1.0; seq 16k, largest batch that fits (1) - (- to -)/1.0; seq 32k, batch 1 - (- to -)/1.0; seq 32k, largest batch
+    that fits (1) - (- to -)/1.0. The update record, printed and not judged: the fewest parameters an optimizer step ran over
+    while they held a gradient, base/head, and whether every repeat''s optimizer steps matched the first base repeat''s: seq
+    1k, batch 1 728/728, as the first base repeat; seq 1k, largest batch that fits (8) 728/728, as the first base repeat;
+    seq 2k, batch 1 728/728, as the first base repeat; seq 2k, largest batch that fits (5) 728/728, as the first base repeat;
+    seq 4k, batch 1 728/728, as the first base repeat; seq 4k, largest batch that fits (2) 728/728, as the first base repeat;
+    seq 8k, batch 1 728/728, as the first base repeat; seq 8k, largest batch that fits (1) 728/728, as the first base repeat.'
+  points:
+  - label: seq 1k, batch 1
+    baseline: 1351.0
+    value: 4815.0
+  - label: seq 1k, largest batch that fits (8)
+    baseline: 1353.7
+    value: 5791.5
+  - label: seq 2k, batch 1
+    baseline: 1479.4
+    value: 5402.8
+  - label: seq 2k, largest batch that fits (5)
+    baseline: 1313.6
+    value: 5583.2
+  - label: seq 4k, batch 1
+    baseline: 1334.5
+    value: 5494.4
+  - label: seq 4k, largest batch that fits (2)
+    baseline: 1322.4
+    value: 5441.8
+  - label: seq 8k, batch 1
+    baseline: 1294.9
+    value: 5259.3
+  - label: seq 8k, largest batch that fits (1)
+    baseline: 1294.9
+    value: 5259.3
 
 # ------------------------------------------------------------------------------------------------------------
 # 4. Optimization tracks                                                                         (opt-* only)
@@ -152,7 +200,7 @@ partner:
 #   - Before the cutoff, for the judged submission: publish your writeup (below), post on X for a
 #     post-training track (finetune.post), push your final code to your public fork, and make your HuggingFace
 #     model and datasets public. Push nothing after the cutoff, to GitHub or to HuggingFace.
-final_review: false
+final_review: true
 # TRAJECTORIES. Some tracks judge how you worked with coding agents and models. If you used agents and don't
 # submit your trajectories, you're not in those tracks. A submission without trajectories is still judged.
 # Trajectories are the session logs your agents saved while you worked, from your own harness too. Send only
@@ -171,16 +219,17 @@ writeup: "https://huggingface.co/spaces/pinkmeme/halo-opt-meta"
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
-artifacts: []       # paths with logs, traces or profiles
+artifacts:
+  - "competition/artifacts/opt-meta/result.json"
 agents:
   - {name: "Antigravity", model: "Gemini 4 Neon, Carbon, Opus"}
   - {name: "Codex CLI", model: "gpt-6.3-astra"}
 notes: >-
   All optimizations are default-on with independent HALO_* env toggles documented in
-  agent-docs/reference/configuration-reference.md. Result metrics and artifacts will be populated verbatim from
-  compare.py report after the official 3-repeat sweep on 1x RTX 6000 PRO. Coding-agent trajectories are omitted
-  because worker agent sessions ran on ephemeral GPU pods that were terminated after runs (only the outer
-  coordination session remained).
+  agent-docs/reference/configuration-reference.md. Official 3-repeat compare.py run result.json (verdict.pass=True,
+  3.997x geometric mean over 7 base-passing points, plus 16k and 32k unlocked) is archived at
+  competition/artifacts/opt-meta/result.json. Coding-agent trajectories are omitted because worker agent sessions ran
+  on ephemeral GPU pods that were terminated after runs (only the outer coordination session remained).
 limitations: >-
   Row-wise FP8 frozen base weights require CUDA SM90+; 2-level NVFP4 backward caching/streaming requires Blackwell
   SM100+ with torch.float4_e2m1fn_x2 and F.scaled_mm (falling back cleanly to FP8/BF16 on older GPUs). FP8-saved

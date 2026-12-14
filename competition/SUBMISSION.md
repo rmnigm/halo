@@ -24,7 +24,18 @@ This submission accelerates single-GPU LoRA SFT on `meta-models/Muse-Glimmer-30B
 
 ## Result
 
-Pending final 3-repeat `compare.py run` measurement on `1× NVIDIA RTX 6000 PRO` (`final_review: false`). This section and `competition/submission.yaml` will be populated verbatim from `compare.py report` once the clean-tree 3-repeat sweep completes.
+Measured by official 3-repeat `compare.py run muse-glimmer-30b-sft-lora-1gpu --base db5cca3f2f529557a50dc9c76d116469dfbbdb32` on `1× NVIDIA RTX 6000 PRO` (`competition/artifacts/opt-meta/result.json`, `verdict.pass = true`, all 7 checks passed on every repeat: `finite_loss`, `batch_digests`, `order`, `data`, `step1_loss`, `loss_band`, `loss_mean`):
+
+- **Headline (geometric mean over 7 base-passing points):** `1,348.8 → 5,390.7 tokens/s/GPU` (**`3.997×`**, `+299.7%`, all 7 points outside noise)
+- `seq 1k, batch 1`: `1,351.0 → 4,815.0` (`3.564×`, peak `61.0 → 52.8 GiB`)
+- `seq 1k, batch 8`: `1,353.7 → 5,791.5` (`4.278×`, peak `84.7 → 81.5 GiB`)
+- `seq 2k, batch 1`: `1,479.4 → 5,402.8` (`3.652×`, peak `64.4 → 53.6 GiB`)
+- `seq 2k, batch 5`: `1,313.6 → 5,583.2` (`4.250×`, peak `91.5 → 85.2 GiB`)
+- `seq 4k, batch 1`: `1,334.5 → 5,494.4` (`4.117×`, peak `71.2 → 62.5 GiB`)
+- `seq 4k, batch 2`: `1,322.4 → 5,441.8` (`4.115×`, peak `84.7 → 81.5 GiB`)
+- `seq 8k, batch 1`: `1,294.9 → 5,259.3` (`4.061×`, peak `84.7 → 81.5 GiB`)
+- `seq 16k, batch 1`: `OOM → 4,262.4` (unlocked, peak `84.9 GiB`)
+- `seq 32k, batch 1`: `OOM → 2,758.0` (unlocked, peak `84.3 GiB`)
 
 ## How to reproduce
 
@@ -40,7 +51,7 @@ python scripts/benchmarks/reference/compare.py run muse-glimmer-30b-sft-lora-1gp
 
 - GPUs: 1 (`RTX 6000 PRO`)
 - Config: `scripts/benchmarks/reference/configs/muse-glimmer-30b-sft-lora-1gpu.yaml`
-- Wall-clock minutes: pending 3-repeat measurement.
+- Wall-clock minutes: ~2 minutes per `compare.py measure --point 4096x1` launch (~169 minutes for the full 9-point 3-repeat `compare.py run`).
 
 ## What it builds on
 

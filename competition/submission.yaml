@@ -59,8 +59,8 @@ run:
   command: "python competition/ft_gemma/eval_decision.py --checkpoints base=google/gemma-4-26B-A4B-it trained=pinkmeme/gemma-4-26b-a4b-decision --seeds 42,43,44 --output-dir /tmp/ft-gemma-eval"
   config: "competition/ft_gemma/configs/stage5a_fullft.yaml"
   gpus: 1
-  hardware: "B300"
-  minutes: 10
+  hardware: "RTX 6000 PRO"
+  minutes: 15
 
 # ------------------------------------------------------------------------------------------------------------
 # 3. What you measured                                                                          (every track)
@@ -168,7 +168,7 @@ finetune:
     - "openrouter: anthropic/claude-sonnet-5.5"
   eval_command: "python competition/ft_gemma/eval_decision.py --checkpoints base=google/gemma-4-26B-A4B-it trained=pinkmeme/gemma-4-26b-a4b-decision --seeds 42,43,44 --output-dir /tmp/ft-gemma-eval"
   eval_data: "Official apolinario/decision-index Edition 0.3 complete=True (43 benchmarks: 37 in-index + 6 visible zero-weight, 140,178 scoreable rows / 174.8M tokens), jgeuter/OpenDecisions (2,352 slots), JevBench/jevbench (1,938 slots), and 15 public Decision Index 0.4.1 OOD benchmarks (8,826 evaluated slots; 9,426 total incl. excluded HoVer)"
-  post: ""
+  post: "https://x.com/rmnigma/status/2132298835410178521"
 
 # ------------------------------------------------------------------------------------------------------------
 # 6. Best-use tracks                                                               (anything in partner_tracks)
@@ -194,7 +194,7 @@ partner:
 #   - Before the cutoff, for the judged submission: publish your writeup (below), post on X for a
 #     post-training track (finetune.post), push your final code to your public fork, and make your HuggingFace
 #     model and datasets public. Push nothing after the cutoff, to GitHub or to HuggingFace.
-final_review: false
+final_review: true
 # TRAJECTORIES. Some tracks judge how you worked with coding agents and models. If you used agents and don't
 # submit your trajectories, you're not in those tracks. A submission without trajectories is still judged.
 # Trajectories are the session logs your agents saved while you worked, from your own harness too. Send only
@@ -210,7 +210,7 @@ builds_on:
   - "google/gemma-4-31B-it (local teacher for 255-option-code-locked single-pass soft distillation & natural CLARIFY rewrites)"
   - "White Circle Halo training framework (base commit db5cca3f)"
   - "Permissive open datasets recorded in pinkmeme/gemma-4-26b-a4b-decision-data (Bitext, MTOP, HWU64, MASSIVE, ArXiv, DBPedia, LexGLUE LEDGAR/EURLEX/CaseHOLD, FewNERD, FewRel, xLAM-Irrelevance, APIGen, Glaive-v2, ToolACE, Hermes-FC, Nemotron-Post-Training-v1, AmbigQA, SQuAD_v2, SmolTalk, OpenScienceReasoning-2, Nemotron-Science-v1, OlympiadBench, WebInstruct-verified, Knights-and-Knaves, FOLIO, Boardgame-QA, ProofWriter, MuSiQue, DROP, MedQA, MedMCQA, Orca-Math, OpenR1-Math-220k, HotpotQA, 2WikiMultihopQA, CosmosQA, SocialIQA, PIQA, and sanitized replay anchors)"
-writeup: ""
+writeup: "https://huggingface.co/spaces/pinkmeme/halo-ft-gemma"
 artifacts:
   - "competition/artifacts/ft-gemma/gemma4_r6_summary.md"
   - "competition/artifacts/ft-gemma/stage5_v1_verdict.json"
@@ -221,9 +221,10 @@ artifacts:
   - "competition/artifacts/ft-gemma/stage5v2_data_manifest.json"
   - "competition/artifacts/ft-gemma/decision_index_041_official_summary.json"
   - "competition/artifacts/ft-gemma/base_vs_trained_eval_rtx6000.json"
+  - "competition/ft_gemma/EXPERIMENTS.md"
 agents:
   - {name: "Antigravity", model: "Gemini 4 Neon"}
-notes: "Winner checkpoint published at https://huggingface.co/pinkmeme/gemma-4-26b-a4b-decision (dataset at https://huggingface.co/datasets/pinkmeme/gemma-4-26b-a4b-decision-data) is Stage 5B-v1 (100% unmerged Pure Full-FT SFT, alpha=0.0; Stage 5A 307,756 rows lr=3.5e-6 -> Stage 5B 49,966 rows lr=1.2e-6, weight_decay=0.05, native T=1.0). Verified on official apolinario/decision-index Edition 0.3 complete=True (43 benchmarks / 140,178 rows, 0 errors, 174.8M tokens on 1x RTX PRO 6000 at 35,367.4 tok/s, 99.47% batch-1 parity, p50 86.96 ms): Public Decision Index 54.36 (Balanced Raw 65.50, Breadth Skill 53.48; Knowledge 42.34%, Language 56.85%, Retrieval 59.07%, Tools 70.80%, Arts 39.54%), beating Stage 5B-v2 (54.05 balanced_skill / 65.37 raw / 53.09 breadth) on every aggregate metric and 20-14 (3 ties) H2H across the 37 in-index benchmarks. Same-job 3-seed base vs. trained eval via tokenless eval_decision.py on 1x RTX PRO 6000 (base_vs_trained_eval_rtx6000.json, matching 2x B300 trained metrics within 0.05 pp): OpenDecisions NLL 1.4420 -> 0.4950 (-65.7%), ECE-15 0.1541 -> 0.0552 (-64.2%), Brier 0.3225 -> 0.2569, Flip 5.35% -> 3.78%, Acc 82.70% -> 83.04%, ordinal score 70.69% -> 74.43%; JevBench NLL 0.9378 -> 0.2775 (-70.4%), ECE-15 0.0847 -> 0.0429 (-49.3%), Brier 0.1732 -> 0.1387, Flip 4.01% -> 1.73%, Acc 91.00% -> 90.61%. Local 2x B300 3-seed OOD: Composite 78.18, DI-15 70.32%, Strict-12 65.04%, router HEALTHY 1.452% drift, 4/4 offline tokenless smoke PASS incl. K=150 at 50.36 GiB VRAM. Full official 43-benchmark results and paired base-vs-trained eval are archived in competition/artifacts/ft-gemma/ and competition/ft_gemma/EXPERIMENTS.md."
+notes: "Winner checkpoint published at https://huggingface.co/pinkmeme/gemma-4-26b-a4b-decision (dataset at https://huggingface.co/datasets/pinkmeme/gemma-4-26b-a4b-decision-data) is Stage 5B-v1 (100% unmerged Pure Full-FT SFT, alpha=0.0; Stage 5A 307,756 rows lr=3.5e-6 seed=501 -> Stage 5B 49,966 rows lr=1.2e-6 seed=502, weight_decay=0.05, native T=1.0). Verified on official apolinario/decision-index Edition 0.3 complete=True (43 benchmarks / 140,178 rows, 0 errors, 174.8M tokens on 1x RTX PRO 6000 at 35,367.4 tok/s, 99.47% batch-1 parity, p50 86.96 ms): Public Decision Index 54.36 (Balanced Raw 65.50, Breadth Skill 53.48; Knowledge 42.34%, Language 56.85%, Retrieval 59.07%, Tools 70.80%, Arts 39.54%), beating Stage 5B-v2 (54.05 balanced_skill / 65.37 raw / 53.09 breadth) on every aggregate metric and 20-14 (3 ties) H2H across the 37 in-index benchmarks. Same-job 3-seed base vs. trained eval via tokenless eval_decision.py on 1x RTX PRO 6000 (base_vs_trained_eval_rtx6000.json, matching 2x B300 trained metrics within 0.05 pp): OpenDecisions NLL 1.4420 -> 0.4950 (-65.7%), ECE-15 0.1541 -> 0.0552 (-64.2%), Brier 0.3225 -> 0.2569, Flip 5.35% -> 3.78%, Acc 82.70% -> 83.04%, ordinal score 70.69% -> 74.43%; JevBench NLL 0.9378 -> 0.2775 (-70.4%), ECE-15 0.0847 -> 0.0429 (-49.3%), Brier 0.1732 -> 0.1387, Flip 4.01% -> 1.73%, Acc 91.00% -> 90.61%. Local 2x B300 3-seed OOD: Composite 78.18, DI-15 70.32%, Strict-12 65.04%, router HEALTHY 1.452% drift, 4/4 offline tokenless smoke PASS incl. K=150 at 50.36 GiB VRAM. Full official 43-benchmark results and paired base-vs-trained eval are archived in competition/artifacts/ft-gemma/ and competition/ft_gemma/EXPERIMENTS.md. Coding-agent trajectories are omitted because worker agent sessions ran on ephemeral GPU pods that were terminated after runs (only the outer coordination session remained)."
 limitations: "Single-pass ~4B-active MoE inference trades multi-step chain-of-thought depth on hard zero-shot benchmarks (HLE 7.78% raw / 0.00% skill, ChessBench 12.93% skill, GPQA Diamond 27.21% skill, CLadder 40.48% skill) and underrepresented symbolic/multi-slot domains (POP909-CL 13.38% skill, ACOS 24.66% skill, Home appliance simulator 52.27% skill) relative to dense CoT models or public-suite-tuned fine-tunes; in paired same-job 3-seed eval, raw JevBench accuracy slightly trails the overconfident zero-shot base (90.61% vs 91.00%, driven by JevBench ordinal score 47.06% vs 50.00%) and OpenDecisions Cov@5%Err is lower (59.93% vs 67.29%) despite massive calibration and stability gains (OD NLL -65.7%, ECE -64.2%, JB NLL -70.4%, Flip -56.8%). Native calibration ECE on Stage 5B-v1 (0.0552 OD / 0.0618 DI eval-15) is higher than Stage 5B-v2 (0.0409 OD / 0.0376 DI eval-15). Official private 0.4.1 splits (same_skills and new_domains) are held privately by the Decision Index maintainers and are not runnable locally."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.

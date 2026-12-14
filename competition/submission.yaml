@@ -148,7 +148,7 @@ finetune:
     - "local: unsloth/gpt-oss-20b-BF16"
   eval_command: "python competition/ft_gpt_oss/eval_generalist.py --checkpoints base=unsloth/gpt-oss-20b-BF16 trained=pinkmeme/gpt-oss-20b-decision --max-length 4096 --seeds 42,43,44 --attn-implementation auto --output-dir /tmp/ft-gpt-oss-eval"
   eval_data: "jgeuter/OpenDecisions (2,352 slots), JevBench/jevbench (1,938 slots), and 15 public Decision Index 0.4.1 OOD benchmarks (9,426 slots)"
-  post: ""
+  post: "https://x.com/rmnigma/status/2132300821018591573"
 
 # ------------------------------------------------------------------------------------------------------------
 # 6. Best-use tracks                                                               (anything in partner_tracks)
@@ -174,7 +174,7 @@ partner:
 #   - Before the cutoff, for the judged submission: publish your writeup (below), post on X for a
 #     post-training track (finetune.post), push your final code to your public fork, and make your HuggingFace
 #     model and datasets public. Push nothing after the cutoff, to GitHub or to HuggingFace.
-final_review: false
+final_review: true
 # TRAJECTORIES. Some tracks judge how you worked with coding agents and models. If you used agents and don't
 # submit your trajectories, you're not in those tracks. A submission without trajectories is still judged.
 # Trajectories are the session logs your agents saved while you worked, from your own harness too. Send only
@@ -189,7 +189,7 @@ builds_on:
   - "openai/gpt-oss-20b (BF16 mirror unsloth/gpt-oss-20b-BF16, Apache-2.0)"
   - "White Circle Halo training framework (base commit db5cca3f)"
   - "Open permissive datasets recorded in pinkmeme/gpt-oss-20b-decision-data (tasksource, OpenR1-Math-220k, TACO-verified, HelpSteer2/3, UltraFeedback, Glaive, ToolACE, FaithDial, HaluEval, WaNLI, Civil Comments, Measuring Hate Speech, MultiPico, STS-B, Aegis 2.0, SALAD-Data)"
-writeup: ""
+writeup: "https://huggingface.co/spaces/pinkmeme/halo-ft-gpt-oss"
 artifacts:
   - "competition/artifacts/ft-gpt-oss/phase5b_g1_and_soup_eval.md"
   - "competition/artifacts/ft-gpt-oss/phase5b_g1_and_soup_eval.json"
@@ -200,7 +200,7 @@ artifacts:
   - "competition/artifacts/ft-gpt-oss/tokenless_verification.json"
 agents:
   - {name: "Antigravity", model: "Gemini 4 Neon"}
-notes: "Final model G1_x_S2_50_50 (pinkmeme/gpt-oss-20b-decision @ 36f0cbb309e1327b8472b729e401cff91a280119) is a 50/50 linear weight soup of stage2_soup_raw (2,514,204-row Stage-1 Full-FT -> 4-checkpoint tail SWA -> 3-branch Stage-2 polish soup) and G1_direct_165k (direct 1-epoch Full-FT on the 164,894-row Stage-2 polish mix), using native T=1.0 verified against held-out OR2. Dataset published at pinkmeme/gpt-oss-20b-decision-data @ 57b3c27b0db552892fb0cbf95552c2f1b0e36967 with 0 eval overlap verified post-write. Tokenless offline verification passed (37.99 GiB peak VRAM)."
+notes: "Final model G1_x_S2_50_50 (pinkmeme/gpt-oss-20b-decision @ 36f0cbb309e1327b8472b729e401cff91a280119) is a 50/50 linear weight soup of stage2_soup_raw (2,514,204-row Stage-1 Full-FT -> 4-checkpoint tail SWA -> 3-branch Stage-2 polish soup) and G1_direct_165k (direct 1-epoch Full-FT on the 164,894-row Stage-2 polish mix), using native T=1.0 verified against held-out OR2. Dataset published at pinkmeme/gpt-oss-20b-decision-data @ 57b3c27b0db552892fb0cbf95552c2f1b0e36967 with 0 eval overlap verified post-write. Tokenless offline verification passed (37.99 GiB peak VRAM). Coding-agent trajectories are omitted because worker agent sessions ran on ephemeral GPU pods that were terminated after runs (only the outer coordination session remained)."
 limitations: "Single-pass 3.6B-active MoE decision model prioritizes low latency (3.65-7.76 ms p50) and strong calibration (ECE-15 0.0289-0.0365), trading off multi-step reasoning depth on hard knowledge tasks (e.g. MMLU-Pro, GPQA) relative to dense 27B-31B models or frontier CoT APIs. Ordinal score remains the hardest question type (67.86% OpenDecisions, 46.22% JevBench). Decision Index 0.4.1 evaluation covers 15 publicly accessible panel tasks (12 strict + 3 proxy); gated/private Decision Index tasks are not directly measurable locally."
 # Name the exact model you worked on as `model` under `extra`, by its Hub ID: submissions are compared on the same
 # model and GPU type. If you measured with a reference row, also name it as `reference_row`.

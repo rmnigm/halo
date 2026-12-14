@@ -15,7 +15,7 @@ update this file in the same commit as the manifest, and state no number here th
 
 ## What changed and why
 
-We added native **Decision Model SFT, inference, and model-merging support** to Halo and full fine-tuned **`openai/gpt-oss-20b`** (`unsloth/gpt-oss-20b-BF16`, 20.7B total / 3.6B active MoE) into a single-pass bidirectional decision model (`G1_x_S2_50_50`) with **zero decision-model distillation**:
+I added native **Decision Model SFT, inference, and model-merging support** to Halo and full fine-tuned **`openai/gpt-oss-20b`** (`unsloth/gpt-oss-20b-BF16`, 20.7B total / 3.6B active MoE) into a single-pass bidirectional decision model (`G1_x_S2_50_50`) with **zero decision-model distillation**:
 
 1. **Generic Halo Decision Model stack (`halo/configs/decision.py`, `halo/data/decision_protocol.py`, `halo/data/collators/decision.py`, `halo/models/decision/readout.py`, `halo/model_loading/decision.py`, `halo/trainers/decision/*`, `halo/checkpoint/tools/model_merge.py`, `scripts/training/decision.py`):** Adds 255-way `lm_head`-initialized `DecisionReadoutHead`, fp32 `hybrid_ce` + Brier + ordinal EMD² loss, `load_decision_model`, `model_merge.py` readout-head averaging, and generic recipes (`examples/decision/`).
 2. **Generic bidirectional attention hooks (`halo/models/attention/bidirectional.py`, `layout.py`, `backend_setup.py`):** Lifts causality cleanly for both LoRA and full fine-tuning (`bidirectional` or selective `noncausal_full_attention`, preserving causality on the 12/24 GPT-OSS sliding-window layers while lifting the 12/24 global full-attention layers on native Blackwell `flash_attention_4` with live FP32 trainable sinks).

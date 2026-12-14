@@ -624,9 +624,11 @@ def test_launch_table_cache_refresh_and_stream_isolation(monkeypatch, capability
 
     cuda_type = type("CudaTensor", (torch.Tensor,), {"device": torch.device("cuda", 0)})
     monkeypatch.setattr(torch.Tensor, "to", lambda t, *args, **kw: t)
-    monkeypatch.setattr(torch.cuda, "current_stream", lambda _: types.SimpleNamespace(cuda_stream=sid))
     tensors = tuple(t.as_subclass(cuda_type) for t in a.tensors)
     for sid in (101, 202):
+        monkeypatch.setattr(
+            torch.cuda, "current_stream", lambda _, stream_id=sid: types.SimpleNamespace(cuda_stream=stream_id)
+        )
         launch([a._replace(param=tensors[0], tensors=tensors)], None, None, cache, ("k", 0))
         assert (("k", 0), sid) in cache
     assert builds.call_count == 5

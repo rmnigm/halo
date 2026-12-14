@@ -1,3 +1,4 @@
+#!/usr/bin/env python
 """CUDA FP8 projection accuracy, adapter gradients, memory savings and warm-up at Muse Glimmer sizes."""
 
 from copy import deepcopy
@@ -12,10 +13,12 @@ from halo.env import env_pinned
 from halo.kernels import frozen_lora_linear as fl
 from halo.kernels import lora_dropout_linear as lora
 from halo.models.packed_lora import FrozenQuantizedPackedBase, run_packed_projection
+from tests.common.adapters import randomize_adapters
 from tests.common.harness import gpu_test_main, record_check
+from tests.common.lora_dropout_reference import LORA_KERNELS, activation_cases, ref_mask
 from tests.common.numerics import fro_rel_err
+from tests.common.rank_log import log
 from tests.common.triton_inspection import after_warmup, cuda_randn
-from tests.gpu.kernels.test_lora_dropout_linear import LORA_KERNELS, activation_cases, ref_mask
 
 BF16, FP16 = torch.bfloat16, torch.float16
 _QUANT = (fl._quantize_rowwise_fp8_kernel, fl._scale_and_quantize_rowwise_fp8_kernel)
@@ -92,6 +95,7 @@ def test_packed_peft_vram_savings_and_warmup():
     base.mlp.down_proj = linear(19968, 6656)
     cfg = LoraConfig(r=16, lora_alpha=32, target_modules=r"mlp\.(gate_proj|up_proj|down_proj)")
     pm = get_peft_model(base.requires_grad_(False), cfg).train()
+    randomize_adapters(pm, lora_b_only=True, std=0.05)
     mlp, gu_key, dn_key = pm.base_model.model.mlp, "_halo_packed_gate_up_w", "_halo_packed_down_w"
 
     def warm():
@@ -146,7 +150,7 @@ def run(ctx):
         record_check(checks, "x_source_activation_pruning_parity", test_x_source_activation_pruning_parity)
         record_check(checks, "packed_peft_vram_savings_and_warmup", test_packed_peft_vram_savings_and_warmup)
     else:
-        print("SKIP: GPU compute capability < (9, 0)")
+        log("release/fp8 checks not run: GPU compute capability < (9, 0)")
     return {"checks": checks}
 
 

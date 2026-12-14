@@ -5,9 +5,14 @@ import subprocess
 from contextlib import contextmanager
 
 import torch
+import torch.nn as nn
 import triton
 from triton.backends.compiler import GPUTarget
 from triton.compiler import ASTSource
+
+from halo.env import env_pinned
+
+_SM120_MAX_SHARED_BYTES = 98_304
 
 
 def compile_ptx(kernel, arch, pointers, constants, *, aligned=False, **options):
@@ -19,14 +24,14 @@ def compile_ptx(kernel, arch, pointers, constants, *, aligned=False, **options):
     attrs = {(i,): [["tt.divisibility", 16]] for i, n in enumerate(kernel.arg_names) if aligned and n in vec}
     src = ASTSource(kernel, signature=sig, constexprs=constants, attrs=attrs)
     c = triton.compile(src, target=GPUTarget("cuda", arch, 32), options=options)
-    assert f'ttg.target = "cuda:{arch}"' in c.asm["ttgir"] and c.metadata.shared <= 98304
+    assert f'ttg.target = "cuda:{arch}"' in c.asm["ttgir"] and c.metadata.shared <= _SM120_MAX_SHARED_BYTES
     return c.asm["ptx"]
 
 
-def assert_no_spills(ptx, tmp_path, max_regs=None):
+def assert_no_spills(ptx, tmp_path, max_regs=None, *, arch="sm_120a"):
     src, ptxas = tmp_path / "kernel.ptx", triton.knobs.nvidia.ptxas.path
     src.write_text(ptx)
-    cmd = [ptxas, "-v", "--regAllocOptLevel=2", "--gpu-name=sm_120a", src, "-o", src.with_suffix(".cubin")]
+    cmd = [ptxas, "-v", "--regAllocOptLevel=2", f"--gpu-name={arch}", src, "-o", src.with_suffix(".cubin")]
     log = subprocess.run(cmd, capture_output=True, text=True, check=True).stderr
     spills = re.findall(r"(\d+) bytes spill stores, (\d+) bytes spill loads", log)
     assert spills and all(a == b == "0" for a, b in spills), log
@@ -63,5 +68,22 @@ def after_warmup(kernels, warm, *, check_spills=False):
         cache = fn.device_caches[dev][0]
         assert keys == cache.keys(), fn.__name__
         if check_spills:
-            spills = [c.n_spills for c in cache.values()]
-            assert spills and all(n == 0 for n in spills), (fn.__name__, spills)
+            assert_cached_zero_spills(fn)
+
+
+def assert_cached_zero_spills(kernel, *, min_compiled: int = 1) -> None:
+    """Verify every cached binary for ``kernel`` on the current CUDA device compiles with zero spills."""
+    cache = kernel.device_caches[torch.cuda.current_device()][0]
+    spills = [c.n_spills for c in cache.values()]
+    assert len(spills) >= min_compiled and all(n == 0 for n in spills), (kernel.__name__, spills)
+
+
+def warm_nvfp4(kernels, warm):
+    """Run ``after_warmup`` for an NVFP4 warmer over a tiny BF16/FP16 linear pair."""
+
+    def prepare():
+        dtypes = (torch.bfloat16, torch.float16)
+        with env_pinned("HALO_FROZEN_FP8_BASE", "1"), env_pinned("HALO_FROZEN_FP8_BWD_NVFP4", "1"):
+            warm(nn.ModuleList(nn.Linear(128, 128, bias=False, device="cuda", dtype=dt) for dt in dtypes))
+
+    return after_warmup(kernels, prepare)

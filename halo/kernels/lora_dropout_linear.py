@@ -24,14 +24,16 @@ X_SRC_SIGMOID_MUL = 3
 X_SRC_PACKED_SILU_MUL_FP8 = 4
 
 SUPPORTED_DTYPES = (torch.bfloat16, torch.float16, torch.float32)
-_MAX_BRANCHES = 3
+MAX_FUSED_LORA_BRANCHES = 3
 _MAX_RANK = 128
 _DEFAULT_WARMUP_RANKS = (8, 16, 32, 64)
 _DEFAULT_WARMUP_BRANCH_COUNTS = (1, 2, 3)
 _SPLIT_REDUCE_BLOCK = 1024
 _DX_LARGE_M_THRESHOLD = 8192
 _FWD_NO_SPLIT_M_THRESHOLD = 8192
-_seed_scratch = torch.empty((_MAX_BRANCHES,), dtype=torch.int64, device="cpu")
+_COMMON_NO_SPEC = ("M", "oct_stride", "r0", "r1", "r2", "seed0", "seed1", "seed2", "row_offset", "thresh_u16")
+_DX_NO_SPEC = (*_COMMON_NO_SPEC, "scale0", "scale1", "scale2")
+_seed_scratch = torch.empty((MAX_FUSED_LORA_BRANCHES,), dtype=torch.int64, device="cpu")
 _dropout_state = threading.local()
 
 
@@ -156,8 +158,8 @@ def _resolve_tile_config(
     if dtype == torch.float32:
         return block_m, 32, block_r, 4, 1 if is_dx else 2
     # fwd B=3 BLOCK_R>=64 uses BK=32 for 0 spills in 4 warps (2 CTAs/SM); fwd B=2 & dwa B=3 use 8 warps at BK=64.
-    block_k = 32 if (is_fwd and num_branches == _MAX_BRANCHES and block_r >= 64) else 64
-    use_8w = block_r >= 64 and ((is_fwd and num_branches == 2) or (is_dwa and num_branches == _MAX_BRANCHES))
+    block_k = 32 if (is_fwd and num_branches == MAX_FUSED_LORA_BRANCHES and block_r >= 64) else 64
+    use_8w = block_r >= 64 and ((is_fwd and num_branches == 2) or (is_dwa and num_branches == MAX_FUSED_LORA_BRANCHES))
     stages = 1 if is_dx else (3 if num_branches == 1 else 2)
     if unsplit_fp8_fwd and (block_r, num_branches) in ((16, 3), (32, 1)):
         stages -= 1
@@ -260,10 +262,6 @@ def _load_rank_tile(ptr, stride, rows, cols, mask, offsets, rank, EVEN: tl.const
         valid = offsets < rank
         mask = mask & (valid[:, None] if RANK_ROWS else valid[None, :])
     return tl.load(ptr + rows * stride + cols, mask=mask, other=0.0)
-
-
-_COMMON_NO_SPEC = ("M", "oct_stride", "r0", "r1", "r2", "seed0", "seed1", "seed2", "row_offset", "thresh_u16")
-_DX_NO_SPEC = (*_COMMON_NO_SPEC, "scale0", "scale1", "scale2")
 
 
 @triton.jit(do_not_specialize=[*_COMMON_NO_SPEC, "inv_keep", "k_tiles_per_split"])
@@ -643,9 +641,9 @@ def _checked_branches(tensors, p, seeds, *, weights=False, ref=None):
     n = len(tensors)
     if not 0.0 <= float(p) < 1.0:
         raise ValueError(f"dropout probability p must be in [0.0, 1.0), got {p}")
-    if not 1 <= n <= _MAX_BRANCHES or len(seeds) != n:
+    if not 1 <= n <= MAX_FUSED_LORA_BRANCHES or len(seeds) != n:
         raise ValueError(
-            f"Expected 1..{_MAX_BRANCHES} LoRA branches with one seed each, got {n} and {len(seeds)} seeds"
+            f"Expected 1..{MAX_FUSED_LORA_BRANCHES} LoRA branches with one seed each, got {n} and {len(seeds)} seeds"
         )
     name, rank_axis = ("w_a", 0) if weights else ("d_ha", 1)
     checked = tuple(_matrix(t, f"{name}[{i}]") for i, t in enumerate(tensors))
@@ -661,8 +659,10 @@ def _checked_branches(tensors, p, seeds, *, weights=False, ref=None):
 
 def sample_lora_dropout_seeds(num_branches: int, *, generator: torch.Generator | None = None) -> tuple[int, ...]:
     """Draw ``num_branches`` 63-bit integer seeds on CPU without synchronizing the CUDA stream."""
-    if not (1 <= num_branches <= _MAX_BRANCHES):
-        raise ValueError(f"sample_lora_dropout_seeds: expected 1..{_MAX_BRANCHES} LoRA branches, got {num_branches}")
+    if not (1 <= num_branches <= MAX_FUSED_LORA_BRANCHES):
+        raise ValueError(
+            f"sample_lora_dropout_seeds: expected 1..{MAX_FUSED_LORA_BRANCHES} LoRA branches, got {num_branches}"
+        )
     return tuple(_seed_scratch[:num_branches].random_(0, (1 << 63) - 1, generator=generator).tolist())
 
 
@@ -670,7 +670,7 @@ def supports_fused_lora_dropout_linear(
     x_2d: torch.Tensor, w_a_list: Sequence[torch.Tensor], p: float = 0.0, *, allow_fp32_weights: bool = False
 ) -> bool:
     """True when ``(x_2d, w_a_list, p)`` can run on the fused CUDA Triton (or ``TRITON_INTERPRET=1``) kernels."""
-    if not (0.0 <= float(p) < 1.0) or not (1 <= len(w_a_list) <= _MAX_BRANCHES):
+    if not (0.0 <= float(p) < 1.0) or not (1 <= len(w_a_list) <= MAX_FUSED_LORA_BRANCHES):
         return False
     interpret = _is_triton_interpret()
 
@@ -872,7 +872,7 @@ def warm_lora_dropout_linear(
     ):
         return
     norm_dtypes = {d for d in norm_weight_dtypes or () if d in SUPPORTED_DTYPES} or {dtype}
-    groups = [(r,) * n for r, n in product(ranks, branch_counts) if 1 <= n <= _MAX_BRANCHES]
+    groups = [(r,) * n for r, n in product(ranks, branch_counts) if 1 <= n <= MAX_FUSED_LORA_BRANCHES]
     for k in k_values:
         if k <= 0:
             continue
@@ -891,7 +891,7 @@ def warm_lora_dropout_linear(
             sources.append((X_SRC_CENTERED_RMSNORM, h, x.new_zeros((k,), dtype=nd), rstd))
         for group in (*groups, *_mixed_ranks):
             n = len(group)
-            if not 1 <= n <= _MAX_BRANCHES or not all(1 <= r <= _MAX_RANK for r in group):
+            if not 1 <= n <= MAX_FUSED_LORA_BRANCHES or not all(1 <= r <= _MAX_RANK for r in group):
                 continue
             ws = tuple(x.new_zeros((r, k)) for r in group)
             gs = tuple(x.new_zeros((2, r)) for r in group)
@@ -951,7 +951,7 @@ def warm_lora_dropout_kernels(model: nn.Module) -> None:
         siblings = defaultdict(list)
         for owner, width, rank, _ in entries:
             siblings[owner, width].append(rank)
-        max_n = min(_MAX_BRANCHES, max(map(len, siblings.values()), default=_MAX_BRANCHES))
+        max_n = min(MAX_FUSED_LORA_BRANCHES, max(map(len, siblings.values()), default=MAX_FUSED_LORA_BRANCHES))
         ranks = tuple(sorted({r for _, _, r, _ in entries})) or _DEFAULT_WARMUP_RANKS
         # Mixed ranks can change both EVEN_R and individual stride specializations.
         mixed = {

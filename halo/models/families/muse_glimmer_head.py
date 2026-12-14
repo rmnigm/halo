@@ -13,6 +13,8 @@ from transformers.modeling_outputs import CausalLMOutputWithPast
 from transformers.models.muse_glimmer import modeling_muse_glimmer
 
 from halo.env import frozen_fp8_base_enabled, muse_glimmer_fused_head_enabled
+from halo.kernels.frozen_lora_linear import FP8_SUPPORTED_DTYPES
+from halo.kernels.lora_dropout_linear import SUPPORTED_DTYPES, is_plain_tensor
 from halo.kernels.muse_glimmer_head import fused_muse_head_loss, warm_muse_head_ce
 from halo.models.gradient_checkpointing import patch_layer_forward
 from halo.models.head_transform import MuseHeadTransform
@@ -30,7 +32,6 @@ from halo.runtime.ranks import is_global_main_process
 logger = logging.getLogger(__name__)
 _PATCHED_ATTR = "_halo_muse_glimmer_fused_head"
 _PACKED_LM_HEAD_ATTR = "_halo_packed_lm_head"
-_FUSED_DTYPES = frozenset({torch.bfloat16, torch.float16, torch.float32})
 _HEAD_ONLY_ARGS = frozenset(
     (
         "labels",
@@ -50,7 +51,7 @@ def _can_fuse_lm_head(lm_head: nn.Module | None) -> bool:
     if not is_plain_projection(lm_head):
         return False
     w = lm_head.weight
-    return type(w) is nn.Parameter and type(w.data) is torch.Tensor and w.is_cuda and w.dtype in _FUSED_DTYPES
+    return type(w) is nn.Parameter and is_plain_tensor(w) and w.is_cuda and w.dtype in SUPPORTED_DTYPES
 
 
 def _warm_muse_head(model: nn.Module) -> None:
@@ -59,7 +60,7 @@ def _warm_muse_head(model: nn.Module) -> None:
     head = getattr(model, "lm_head", None)
     if not model_type_matches(getattr(model, "config", None), "muse_glimmer") or not _can_fuse_lm_head(head):
         return
-    if head.weight.ndim == 2 and head.weight.dtype in (torch.float16, torch.bfloat16):
+    if head.weight.ndim == 2 and head.weight.dtype in FP8_SUPPORTED_DTYPES:
         warm_muse_head_ce(head.weight, MuseHeadTransform.transform(model.config).softcap)
 
 
@@ -70,7 +71,7 @@ def _shares_input_embeddings(model: nn.Module, lm_head: nn.Linear) -> bool:
     hw = lm_head.weight
     ptr = hw.untyped_storage().data_ptr() if hw.numel() else None
     return any(
-        w is hw or (ptr and type(w.data) is torch.Tensor and w.untyped_storage().data_ptr() == ptr)
+        w is hw or (ptr and is_plain_tensor(w) and w.untyped_storage().data_ptr() == ptr)
         for w in params
         if w is not None
     )
@@ -140,7 +141,7 @@ def apply_muse_glimmer_head_patch() -> None:
         transform, n_items = MuseHeadTransform.transform(self.config), bound.get("num_items_in_batch")
         head_args = {"labels": labels, "shift_labels": shift_labels, "num_items_in_batch": n_items}
         fields = {n: getattr(outputs, n) for n in out_fields if hasattr(outputs, n)}
-        if hidden.is_cuda and hidden.dtype in _FUSED_DTYPES:
+        if hidden.is_cuda and hidden.dtype in SUPPORTED_DTYPES:
             qb = _resolve_quantized_lm_head(self, lm_head, hidden)
             head_args.update(output_multiplier=transform.logit_scale, softcap=transform.softcap)
             loss, acc = fused_muse_head_loss(

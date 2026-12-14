@@ -44,13 +44,18 @@ def test_restore_on_first_use_and_cleanup(monkeypatch, model, case):
     clear.assert_called_once_with()
     assert cb.offloaded_modules == names and moved == [(name, "cpu") for name in names]
     assert all(len(modules[n]._forward_pre_hooks) == 1 for n in names)
+    assert media._find_cuda_input_device({"a": [torch.ones(1)]}) == torch.device("cpu")
+    for record in cb._records.values():
+        record.device = torch.device("cuda:0")
+    monkeypatch.setattr(media, "_find_cuda_input_device", lambda _obj: torch.device("cuda:1"))
     for _ in range(2):
         modules[names[0]](torch.ones(2, 4))
-    assert moved[len(names) :] == [(names[0], "cpu")]
+    assert moved[len(names) :] == [(names[0], "cuda:1")]
     assert [n for n, m in modules.items() if m._forward_pre_hooks] == names[1:]
+    expected_final = [(n, "cpu") for n in names] + [(names[0], "cuda:1")] + [(n, "cuda:0") for n in names[1:]]
     for _ in range(2):
         cb.on_train_end(None, None, None, model=model)
-        assert moved == [(n, "cpu") for n in names] * 2
+        assert moved == expected_final
         assert not cb.offloaded_modules and not any(m._forward_pre_hooks for m in modules.values())
 
 
@@ -72,7 +77,6 @@ def test_factory_uses_only_text_rows_without_generation(monkeypatch, model):
     assert not installed(multimodal_rows=False, generate_callback=TrainerCallback())
     text = nn.Linear(4, 4)
     text.config = NS(model_type="qwen3")
-    monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
     assert not installed(text, multimodal_rows=False)
 
 

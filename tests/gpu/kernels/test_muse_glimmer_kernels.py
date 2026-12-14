@@ -1,3 +1,4 @@
+#!/usr/bin/env python
 """CUDA parity, determinism, storage, warm-up and register spills for Muse Glimmer."""
 
 from copy import deepcopy
@@ -27,7 +28,6 @@ from halo.models.head_transform import MuseHeadTransform
 from halo.models.packed_lora import FrozenQuantizedPackedBase, iter_frozen_fp8_weights, restore_all_packed_base_weights
 from tests.common import muse_glimmer_fixtures as fx
 from tests.common.harness import gpu_test_main, record_check
-from tests.common.muse_glimmer_fixtures import ref_rms
 from tests.common.numerics import fro_rel_err
 from tests.common.triton_inspection import after_warmup, assert_bytes, cuda_randn
 
@@ -77,8 +77,8 @@ def _post(s, r, w, pre=None, *, fp8=False, **kw):
 
 
 def _ref_norm(x, w, r=None, pre=None):
-    h = ref_rms(x, w, _EPS) if r is None else r + ref_rms(x, w, _POST)
-    return (h,) if pre is None else (h, ref_rms(h, pre, _EPS))
+    h = fx.ref_rms(x, w, _EPS) if r is None else r + fx.ref_rms(x, w, _POST)
+    return (h,) if pre is None else (h, fx.ref_rms(h, pre, _EPS))
 
 
 def _norms(dtype, tol, mode, width):
@@ -338,33 +338,25 @@ def _decoder_graph(ema=False):
     def maxima(decoder):
         return [w.dgu_amax_ema for _, w in iter_frozen_fp8_weights(decoder) if w.dgu_amax_ema is not None]
 
-    block = mg.run_sandwich_decoder_block
-    calls = 0
-
-    def counted_block(*args, **kwargs):
-        nonlocal calls
-        calls += 1
-        return block(*args, **kwargs)
-
     with (
         env_pinned("HALO_MUSE_GLIMMER_KERNELS", "1"),
         env_pinned("HALO_MUSE_GLIMMER_CUDAGRAPH", "1"),
         env_pinned("HALO_FROZEN_FP8_BASE", "1"),
         patch.object(fl, "sample_lora_dropout_seeds", side_effect=lambda n: seeds[:n]) as draw,
-        patch.object(mg, "run_sandwich_decoder_block", counted_block),
+        patch.object(mg, "run_sandwich_decoder_block", wraps=mg.run_sandwich_decoder_block) as block_spy,
     ):
         if ema:
             # Default token cap keeps >= 2,048-token batches on the faster eager path.
             for _ in range(2):
-                calls = 0
+                block_spy.reset_mock()
                 step(text)
-                assert calls == len(text.layers)
+                assert block_spy.call_count == len(text.layers)
                 with env_pinned("HALO_MUSE_GLIMMER_CUDAGRAPH", "0"):
                     step(eager)
-            calls = 0
+            block_spy.reset_mock()
         with patch.object(graph, "_MAX_TOKENS", max(graph._MAX_TOKENS, h.size(0) * h.size(1))):
             step(text)
-            assert calls == len(text.layers)
+            assert block_spy.call_count == len(text.layers)
             with env_pinned("HALO_MUSE_GLIMMER_CUDAGRAPH", "0"):
                 step(eager)
             if ema:
@@ -382,9 +374,9 @@ def _decoder_graph(ema=False):
             for attention_mask, extra in ((mask, {}), (None, {}), (mask, one_doc_varlen)):
                 rng = torch.Generator().set_state(torch.get_rng_state())
                 salt = torch.empty(1, dtype=torch.int64).random_(generator=rng).item()
-                calls = 0
+                block_spy.reset_mock()
                 out, grads = step(text, attention_mask, **extra)
-                assert calls == (3 * len(text.layers) if previous is None else 0)
+                assert block_spy.call_count == (3 * len(text.layers) if previous is None else 0)
                 if previous is not None:
                     assert not torch.equal(previous, out)
                 previous = out
@@ -397,7 +389,7 @@ def _decoder_graph(ema=False):
                 draw.side_effect = lambda n: seeds[:n]
 
             packed_cu = torch.arange(0, (bsz * 2 + 1) * (seq // 2), seq // 2, device=h.device, dtype=torch.int32)
-            calls = 0
+            block_spy.reset_mock()
             step(
                 text,
                 None,
@@ -406,17 +398,17 @@ def _decoder_graph(ema=False):
                 max_length_q=seq // 2,
                 max_length_k=seq // 2,
             )
-            assert calls == len(text.layers)
+            assert block_spy.call_count == len(text.layers)
 
             assert restore_all_packed_base_weights(text)
-            calls = 0
+            block_spy.reset_mock()
             step(text)
-            assert calls == len(text.layers)
+            assert block_spy.call_count == len(text.layers)
             padded = mask.clone()
             padded[:, -1] = 0
-            calls = 0
+            block_spy.reset_mock()
             step(text, padded)
-            assert calls == len(text.layers)
+            assert block_spy.call_count == len(text.layers)
             # A capture error after warmup must not poison this step or retry every iteration.
             step(text)
             with (
@@ -768,7 +760,8 @@ def run(ctx):
         for mode, width in (("rms", _H), ("rms", 10000), ("post", _H), ("sandwich", _H), ("sandwich", 10000)):
             record_check(checks, f"{mode}[{dt},{width}]", partial(_norms, dt, tol, mode, width))
         for fn in (_qk, _sigmoid, _head_loss):
-            record_check(checks, f"{fn.__name__}[{dt}]", partial(fn, dt, max(tol, 1e-4) if fn is _head_loss else tol))
+            name = f"{fn.__name__.lstrip('_')}[{dt}]"
+            record_check(checks, name, partial(fn, dt, max(tol, 1e-4) if fn is _head_loss else tol))
     cases = [_warmup, _tiny_lora, _sandwich, _fp8_producers, _saved_gate, _norm_amax, _amax_special]
     if fl.supports_frozen_fp8_device(_DEVICE):
         record_check(checks, "frozen_fp8_head", partial(_head_loss, BF16, 5e-2, True))

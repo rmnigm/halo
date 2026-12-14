@@ -1,10 +1,10 @@
+#!/usr/bin/env python
 """Blackwell NVFP4 byte encoding, streaming and cached GEMMs, warmup, and spill checks."""
 
 from functools import partial
 from itertools import product
 
 import torch
-import torch.nn as nn
 
 from halo.env import env_pinned
 from halo.kernels import frozen_nvfp4_linear as nv
@@ -12,7 +12,7 @@ from halo.kernels.frozen_lora_linear import FrozenFP8Weight, fp8_rowwise_backwar
 from halo.kernels.frozen_nvfp4_linear import quantize_nvfp4_swizzled as quantize
 from tests.common.harness import cuda_syncs_are_errors, gpu_test_main, record_check
 from tests.common.numerics import fro_rel_err
-from tests.common.triton_inspection import after_warmup, assert_bytes, cuda_randn
+from tests.common.triton_inspection import assert_bytes, assert_cached_zero_spills, cuda_randn, warm_nvfp4
 
 BF16, FP8, U8 = torch.bfloat16, torch.float8_e4m3fn, torch.uint8
 _TYPES = (BF16, torch.float16)
@@ -55,8 +55,7 @@ def _streaming_and_spills():
         if n <= 1280:
             assert_bytes(payload, nv.quantize_bwd_from_fp8(fw.w_fp8.cpu(), fw.w_scale.cpu(), global_scale=gs.cpu()))
 
-    cache = nv._quantize_bwd_from_fp8_kernel.device_caches[torch.cuda.current_device()][0]
-    assert cache and all(c.n_spills == 0 for c in cache.values())
+    assert_cached_zero_spills(nv._quantize_bwd_from_fp8_kernel)
     w, dy = rand(512, 256, scale=0.15), rand(129, 512)
     with env_pinned("HALO_FROZEN_FP8_BWD_NVFP4", "1"):
         fw = FrozenFP8Weight.from_tensor(w)
@@ -74,20 +73,12 @@ def _streaming_and_spills():
         assert fw.w_nvfp4_bwd_cache is None
 
 
-def warm_nvfp4(kernels, warm):
-    def prepare():
-        with env_pinned("HALO_FROZEN_FP8_BASE", "1"), env_pinned("HALO_FROZEN_FP8_BWD_NVFP4", "1"):
-            warm(nn.ModuleList(nn.Linear(128, 128, bias=False, device="cuda", dtype=dt) for dt in _TYPES))
-
-    return after_warmup(kernels, prepare)
-
-
 def _warmup():
     kernels = (nv._global_scale_kernel, nv._quantize_nvfp4_kernel, nv._quantize_bwd_from_fp8_kernel)
     with warm_nvfp4(kernels, nv.warm_frozen_nvfp4_kernels):
         for dt, (m, k, n) in product(_TYPES, ((1, 128, 256), (17, 256, 128), (129, 384, 512))):
             w = torch.zeros(n, k, device="cuda", dtype=FP8)
-            payload = nv.quantize_bwd_from_fp8(w, torch.ones(n, device="cuda"), out_dtype=dt)
+            payload = nv.quantize_bwd_from_fp8(w, torch.ones(n, device="cuda"))
             nv.nvfp4_mm(torch.ones(m, n, device="cuda", dtype=dt), *payload)
 
 

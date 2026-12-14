@@ -10,9 +10,9 @@
  "cpus_pinned": null,
  "warm_up": "run",
  "base_commit": "db5cca3f2f529557a50dc9c76d116469dfbbdb32",
- "head_commit": "a0c664df187bcfbc3df4421d50c2405beaf5b990",
+ "head_commit": "9c23400c7bf29c96abcd9dfe7f3f36c4a9ae60b2",
  "head": {
-  "commit": "a0c664df187bcfbc3df4421d50c2405beaf5b990",
+  "commit": "9c23400c7bf29c96abcd9dfe7f3f36c4a9ae60b2",
   "modified": false,
   "changes_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
  },
@@ -410,32 +410,32 @@
     {
      "batch": 1,
      "outcome": "fits",
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/max-batch/1024x1"
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/max-batch/1024x1"
     },
     {
      "batch": 2,
      "outcome": "fits",
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/max-batch/1024x2"
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/max-batch/1024x2"
     },
     {
      "batch": 4,
      "outcome": "fits",
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/max-batch/1024x4"
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/max-batch/1024x4"
     },
     {
      "batch": 8,
      "outcome": "fits",
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/max-batch/1024x8"
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/max-batch/1024x8"
     },
     {
      "batch": 16,
      "outcome": "does not fit",
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/max-batch/1024x16"
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/max-batch/1024x16"
     },
     {
      "batch": 12,
      "outcome": "does not fit",
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/max-batch/1024x12"
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/max-batch/1024x12"
     }
    ]
   },
@@ -447,32 +447,32 @@
     {
      "batch": 1,
      "outcome": "fits",
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/max-batch/2048x1"
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/max-batch/2048x1"
     },
     {
      "batch": 2,
      "outcome": "fits",
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/max-batch/2048x2"
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/max-batch/2048x2"
     },
     {
      "batch": 4,
      "outcome": "fits",
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/max-batch/2048x4"
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/max-batch/2048x4"
     },
     {
      "batch": 8,
      "outcome": "does not fit",
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/max-batch/2048x8"
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/max-batch/2048x8"
     },
     {
      "batch": 6,
      "outcome": "does not fit",
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/max-batch/2048x6"
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/max-batch/2048x6"
     },
     {
      "batch": 5,
      "outcome": "fits",
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/max-batch/2048x5"
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/max-batch/2048x5"
     }
    ]
   },
@@ -484,22 +484,22 @@
     {
      "batch": 1,
      "outcome": "fits",
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/max-batch/4096x1"
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/max-batch/4096x1"
     },
     {
      "batch": 2,
      "outcome": "fits",
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/max-batch/4096x2"
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/max-batch/4096x2"
     },
     {
      "batch": 4,
      "outcome": "does not fit",
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/max-batch/4096x4"
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/max-batch/4096x4"
     },
     {
      "batch": 3,
      "outcome": "does not fit",
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/max-batch/4096x3"
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/max-batch/4096x3"
     }
    ]
   },
@@ -511,12 +511,12 @@
     {
      "batch": 1,
      "outcome": "fits",
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/max-batch/8192x1"
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/max-batch/8192x1"
     },
     {
      "batch": 2,
      "outcome": "does not fit",
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/max-batch/8192x2"
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/max-batch/8192x2"
     }
    ]
   },
@@ -528,7 +528,7 @@
     {
      "batch": 1,
      "outcome": "does not fit",
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/max-batch/16384x1"
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/max-batch/16384x1"
     }
    ]
   },
@@ -540,7 +540,7 @@
     {
      "batch": 1,
      "outcome": "does not fit",
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/max-batch/32768x1"
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/max-batch/32768x1"
     }
    ]
   }
@@ -554,14 +554,14 @@
    "base_peak_allocated_gib": 61.00523042678833,
    "head_fits": true,
    "head_peak_allocated_gib": 52.801085472106934,
-   "base_rate": 1350.9714483916982,
+   "base_rate": 1445.018071911297,
    "base_repeats": [
-    1338.1227082463774,
-    1350.9714483916982,
-    1355.7237498420984
+    1442.409694524514,
+    1465.8648977611454,
+    1445.018071911297
    ],
-   "base_time_to_first_step_s": 55.40357065200806,
-   "base_time_to_window_s": 58.378398180007935,
+   "base_time_to_first_step_s": 32.351988792419434,
+   "base_time_to_window_s": 35.10393714904785,
    "base_step1_grad_norm": 2.3125,
    "base_step1_grad_norm_range": [
     2.3125,
@@ -569,96 +569,96 @@
    ],
    "base_launches": [
     {
-     "tokens_per_second_per_gpu": 1338.1227082463774,
+     "tokens_per_second_per_gpu": 1442.409694524514,
      "peak_mem_allocated_gib": 61.00523042678833,
      "peak_mem_reserved_gib": 61.921875,
-     "time_to_first_step_s": 55.40357065200806,
-     "time_to_window_s": 58.378398180007935,
+     "time_to_first_step_s": 32.351839780807495,
+     "time_to_window_s": 35.10183143615723,
      "step1_loss": 0.9761897921562195,
-     "loss_mean": 0.7754625640809536,
+     "loss_mean": 0.7763360117872556,
      "step1_grad_norm": 2.3125,
-     "grad_norm_median": 1.32421875,
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/1024x1/base-1"
+     "grad_norm_median": 1.27734375,
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/1024x1/base-1"
     },
     {
-     "tokens_per_second_per_gpu": 1350.9714483916982,
+     "tokens_per_second_per_gpu": 1465.8648977611454,
      "peak_mem_allocated_gib": 61.00523042678833,
      "peak_mem_reserved_gib": 61.921875,
-     "time_to_first_step_s": 55.193334341049194,
-     "time_to_window_s": 58.19208002090454,
+     "time_to_first_step_s": 32.56081986427307,
+     "time_to_window_s": 35.30256247520447,
      "step1_loss": 0.9761897921562195,
-     "loss_mean": 0.776756513863802,
+     "loss_mean": 0.7749309800565243,
      "step1_grad_norm": 2.3125,
-     "grad_norm_median": 1.2578125,
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/1024x1/base-2"
+     "grad_norm_median": 1.3203125,
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/1024x1/base-2"
     },
     {
-     "tokens_per_second_per_gpu": 1355.7237498420984,
+     "tokens_per_second_per_gpu": 1445.018071911297,
      "peak_mem_allocated_gib": 61.00523042678833,
      "peak_mem_reserved_gib": 61.921875,
-     "time_to_first_step_s": 55.873658657073975,
-     "time_to_window_s": 58.843522787094116,
+     "time_to_first_step_s": 32.351988792419434,
+     "time_to_window_s": 35.10393714904785,
      "step1_loss": 0.9761897921562195,
-     "loss_mean": 0.7748266110817591,
+     "loss_mean": 0.776255652308464,
      "step1_grad_norm": 2.3125,
-     "grad_norm_median": 1.2578125,
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/1024x1/base-3"
+     "grad_norm_median": 1.25,
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/1024x1/base-3"
     }
    ],
-   "head_rate": 4815.032142584779,
+   "head_rate": 4912.202568233156,
    "head_repeats": [
-    4827.569985718929,
-    4806.410862091805,
-    4815.032142584779
+    4945.70047666039,
+    4898.085841251135,
+    4912.202568233156
    ],
-   "head_time_to_first_step_s": 59.48310399055481,
-   "head_time_to_window_s": 62.688655853271484,
-   "head_step1_grad_norm": 2.336402416229248,
+   "head_time_to_first_step_s": 35.25931215286255,
+   "head_time_to_window_s": 37.66672325134277,
+   "head_step1_grad_norm": 2.3522942066192627,
    "head_step1_grad_norm_range": [
-    2.331455707550049,
-    2.353731870651245
+    2.3286564350128174,
+    2.43988037109375
    ],
    "head_launches": [
     {
-     "tokens_per_second_per_gpu": 4827.569985718929,
+     "tokens_per_second_per_gpu": 4945.70047666039,
      "peak_mem_allocated_gib": 52.801085472106934,
      "peak_mem_reserved_gib": 53.98828125,
-     "time_to_first_step_s": 60.09352397918701,
-     "time_to_window_s": 63.298566579818726,
+     "time_to_first_step_s": 35.25931215286255,
+     "time_to_window_s": 37.66672325134277,
      "step1_loss": 0.9785579442977905,
-     "loss_mean": 0.7774393434325854,
-     "step1_grad_norm": 2.353731870651245,
-     "grad_norm_median": 1.27639502286911,
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/1024x1/head-1"
+     "loss_mean": 0.7776136187215646,
+     "step1_grad_norm": 2.43988037109375,
+     "grad_norm_median": 1.321227252483368,
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/1024x1/head-1"
     },
     {
-     "tokens_per_second_per_gpu": 4806.410862091805,
+     "tokens_per_second_per_gpu": 4898.085841251135,
      "peak_mem_allocated_gib": 52.801085472106934,
      "peak_mem_reserved_gib": 53.98828125,
-     "time_to_first_step_s": 59.48310399055481,
-     "time_to_window_s": 62.688655853271484,
+     "time_to_first_step_s": 34.522164821624756,
+     "time_to_window_s": 36.86731505393982,
      "step1_loss": 0.9785579442977905,
-     "loss_mean": 0.7763019800186157,
-     "step1_grad_norm": 2.336402416229248,
-     "grad_norm_median": 1.2802284955978394,
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/1024x1/head-2"
+     "loss_mean": 0.777160589893659,
+     "step1_grad_norm": 2.3286564350128174,
+     "grad_norm_median": 1.2609405517578125,
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/1024x1/head-2"
     },
     {
-     "tokens_per_second_per_gpu": 4815.032142584779,
+     "tokens_per_second_per_gpu": 4912.202568233156,
      "peak_mem_allocated_gib": 52.801085472106934,
      "peak_mem_reserved_gib": 53.98828125,
-     "time_to_first_step_s": 57.34041881561279,
-     "time_to_window_s": 60.55880689620972,
+     "time_to_first_step_s": 38.75656032562256,
+     "time_to_window_s": 41.07868933677673,
      "step1_loss": 0.9785579442977905,
-     "loss_mean": 0.7760368747015794,
-     "step1_grad_norm": 2.331455707550049,
-     "grad_norm_median": 1.2069666981697083,
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/1024x1/head-3"
+     "loss_mean": 0.7765363442401091,
+     "step1_grad_norm": 2.3522942066192627,
+     "grad_norm_median": 1.2621667981147766,
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/1024x1/head-3"
     }
    ],
-   "noise_margin": 0.012243176073687318,
+   "noise_margin": 0.01938626705550602,
    "within_noise": false,
-   "speedup": 3.564125761737577,
+   "speedup": 3.3994056293952655,
    "checks": {
     "finite_loss": {
      "pass": true,
@@ -695,9 +695,9 @@
     },
     "loss_mean": {
      "pass": true,
-     "base_mean": 0.7756818963421716,
-     "head_mean": 0.7765927327175935,
-     "allowed": 0.003878409481710858,
+     "base_mean": 0.7758408813840814,
+     "head_mean": 0.7771035176184443,
+     "allowed": 0.003879204406920407,
      "outside": []
     }
    },
@@ -720,14 +720,14 @@
    "base_peak_allocated_gib": 84.68769407272339,
    "head_fits": true,
    "head_peak_allocated_gib": 81.46215152740479,
-   "base_rate": 1353.7307465005035,
+   "base_rate": 1362.1847927055103,
    "base_repeats": [
-    1354.3744586642238,
-    1353.7307465005035,
-    1353.5963539099953
+    1362.1896288712817,
+    1362.1059727279662,
+    1362.1847927055103
    ],
-   "base_time_to_first_step_s": 59.54813742637634,
-   "base_time_to_window_s": 83.6071515083313,
+   "base_time_to_first_step_s": 37.681560754776,
+   "base_time_to_window_s": 61.59768891334534,
    "base_step1_grad_norm": 1.4140625,
    "base_step1_grad_norm_range": [
     1.4140625,
@@ -735,96 +735,96 @@
    ],
    "base_launches": [
     {
-     "tokens_per_second_per_gpu": 1354.3744586642238,
+     "tokens_per_second_per_gpu": 1362.1896288712817,
      "peak_mem_allocated_gib": 84.68769407272339,
      "peak_mem_reserved_gib": 88.81640625,
-     "time_to_first_step_s": 59.54813742637634,
-     "time_to_window_s": 83.6071515083313,
+     "time_to_first_step_s": 37.681560754776,
+     "time_to_window_s": 61.59768891334534,
      "step1_loss": 0.8027679920196533,
-     "loss_mean": 0.8875418206055959,
-     "step1_grad_norm": 1.4140625,
-     "grad_norm_median": 0.509765625,
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/1024x8/base-1"
-    },
-    {
-     "tokens_per_second_per_gpu": 1353.7307465005035,
-     "peak_mem_allocated_gib": 84.68769407272339,
-     "peak_mem_reserved_gib": 88.81640625,
-     "time_to_first_step_s": 58.97775864601135,
-     "time_to_window_s": 83.04368305206299,
-     "step1_loss": 0.8027679920196533,
-     "loss_mean": 0.8870713661114374,
-     "step1_grad_norm": 1.4140625,
-     "grad_norm_median": 0.505859375,
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/1024x8/base-2"
-    },
-    {
-     "tokens_per_second_per_gpu": 1353.5963539099953,
-     "peak_mem_allocated_gib": 84.68769407272339,
-     "peak_mem_reserved_gib": 88.81640625,
-     "time_to_first_step_s": 59.559497117996216,
-     "time_to_window_s": 83.62010741233826,
-     "step1_loss": 0.8027679920196533,
-     "loss_mean": 0.8877869968612989,
+     "loss_mean": 0.887716181576252,
      "step1_grad_norm": 1.4140625,
      "grad_norm_median": 0.4892578125,
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/1024x8/base-3"
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/1024x8/base-1"
+    },
+    {
+     "tokens_per_second_per_gpu": 1362.1059727279662,
+     "peak_mem_allocated_gib": 84.68769407272339,
+     "peak_mem_reserved_gib": 88.81640625,
+     "time_to_first_step_s": 38.07408356666565,
+     "time_to_window_s": 62.00832390785217,
+     "step1_loss": 0.8027679920196533,
+     "loss_mean": 0.8881545215845108,
+     "step1_grad_norm": 1.4140625,
+     "grad_norm_median": 0.4873046875,
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/1024x8/base-2"
+    },
+    {
+     "tokens_per_second_per_gpu": 1362.1847927055103,
+     "peak_mem_allocated_gib": 84.68769407272339,
+     "peak_mem_reserved_gib": 88.81640625,
+     "time_to_first_step_s": 37.56278467178345,
+     "time_to_window_s": 61.49712133407593,
+     "step1_loss": 0.8027679920196533,
+     "loss_mean": 0.8876171310742696,
+     "step1_grad_norm": 1.4140625,
+     "grad_norm_median": 0.4853515625,
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/1024x8/base-3"
     }
    ],
-   "head_rate": 5791.4888972599365,
+   "head_rate": 5794.861924561801,
    "head_repeats": [
-    5798.248917458108,
-    5786.357869999919,
-    5791.4888972599365
+    5805.768339793835,
+    5785.483979941363,
+    5794.861924561801
    ],
-   "head_time_to_first_step_s": 60.83776903152466,
-   "head_time_to_window_s": 67.82119679450989,
-   "head_step1_grad_norm": 2.4108405113220215,
+   "head_time_to_first_step_s": 36.704800605773926,
+   "head_time_to_window_s": 43.53717565536499,
+   "head_step1_grad_norm": 2.1365902423858643,
    "head_step1_grad_norm_range": [
-    2.3859472274780273,
-    2.5489940643310547
+    2.0851705074310303,
+    2.183394432067871
    ],
    "head_launches": [
     {
-     "tokens_per_second_per_gpu": 5798.248917458108,
+     "tokens_per_second_per_gpu": 5805.768339793835,
      "peak_mem_allocated_gib": 81.46215152740479,
-     "peak_mem_reserved_gib": 83.310546875,
-     "time_to_first_step_s": 60.83776903152466,
-     "time_to_window_s": 67.82119679450989,
+     "peak_mem_reserved_gib": 83.232421875,
+     "time_to_first_step_s": 37.0080361366272,
+     "time_to_window_s": 43.80411076545715,
      "step1_loss": 0.8045356273651123,
-     "loss_mean": 0.8903357436259588,
-     "step1_grad_norm": 2.5489940643310547,
-     "grad_norm_median": 0.4772755205631256,
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/1024x8/head-1"
+     "loss_mean": 0.8901059875885645,
+     "step1_grad_norm": 2.1365902423858643,
+     "grad_norm_median": 0.4500911682844162,
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/1024x8/head-1"
     },
     {
-     "tokens_per_second_per_gpu": 5786.357869999919,
+     "tokens_per_second_per_gpu": 5785.483979941363,
      "peak_mem_allocated_gib": 81.46215152740479,
-     "peak_mem_reserved_gib": 83.349609375,
-     "time_to_first_step_s": 60.445656061172485,
-     "time_to_window_s": 67.56845545768738,
+     "peak_mem_reserved_gib": 83.330078125,
+     "time_to_first_step_s": 36.704800605773926,
+     "time_to_window_s": 43.53717565536499,
      "step1_loss": 0.8045356273651123,
-     "loss_mean": 0.8894616812467575,
-     "step1_grad_norm": 2.3859472274780273,
-     "grad_norm_median": 0.4612499624490738,
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/1024x8/head-2"
+     "loss_mean": 0.8913832927743593,
+     "step1_grad_norm": 2.183394432067871,
+     "grad_norm_median": 0.4717594087123871,
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/1024x8/head-2"
     },
     {
-     "tokens_per_second_per_gpu": 5791.4888972599365,
+     "tokens_per_second_per_gpu": 5794.861924561801,
      "peak_mem_allocated_gib": 81.46215152740479,
-     "peak_mem_reserved_gib": 83.193359375,
-     "time_to_first_step_s": 61.58143186569214,
-     "time_to_window_s": 68.57569575309753,
+     "peak_mem_reserved_gib": 83.212890625,
+     "time_to_first_step_s": 36.30100703239441,
+     "time_to_window_s": 43.09864544868469,
      "step1_loss": 0.8045356273651123,
-     "loss_mean": 0.8900226131081581,
-     "step1_grad_norm": 2.4108405113220215,
-     "grad_norm_median": 0.4552193135023117,
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/1024x8/head-3"
+     "loss_mean": 0.8896218463778496,
+     "step1_grad_norm": 2.0851705074310303,
+     "grad_norm_median": 0.46344077587127686,
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/1024x8/head-3"
     }
    ],
    "noise_margin": 0.01,
    "within_noise": false,
-   "speedup": 4.278168987615428,
+   "speedup": 4.254093831903898,
    "checks": {
     "finite_loss": {
      "pass": true,
@@ -861,9 +861,9 @@
     },
     "loss_mean": {
      "pass": true,
-     "base_mean": 0.8874667278594441,
-     "head_mean": 0.8899400126602915,
-     "allowed": 0.004437333639297221,
+     "base_mean": 0.8878292780783442,
+     "head_mean": 0.8903703755802578,
+     "allowed": 0.004439146390391721,
      "outside": []
     }
    },
@@ -886,14 +886,14 @@
    "base_peak_allocated_gib": 64.38893556594849,
    "head_fits": true,
    "head_peak_allocated_gib": 53.6305136680603,
-   "base_rate": 1479.3649827624154,
+   "base_rate": 1511.9860022419941,
    "base_repeats": [
-    1479.3457844436678,
-    1480.4825893720133,
-    1479.3649827624154
+    1510.2753088028794,
+    1511.9860022419941,
+    1514.351615674124
    ],
-   "base_time_to_first_step_s": 55.121089220047,
-   "base_time_to_window_s": 60.566577672958374,
+   "base_time_to_first_step_s": 33.0577187538147,
+   "base_time_to_window_s": 38.38033604621887,
    "base_step1_grad_norm": 1.9140625,
    "base_step1_grad_norm_range": [
     1.9140625,
@@ -901,96 +901,96 @@
    ],
    "base_launches": [
     {
-     "tokens_per_second_per_gpu": 1479.3457844436678,
+     "tokens_per_second_per_gpu": 1510.2753088028794,
      "peak_mem_allocated_gib": 64.38893556594849,
      "peak_mem_reserved_gib": 65.814453125,
-     "time_to_first_step_s": 55.56546139717102,
-     "time_to_window_s": 61.016117572784424,
+     "time_to_first_step_s": 33.0577187538147,
+     "time_to_window_s": 38.38033604621887,
      "step1_loss": 1.1919894218444824,
-     "loss_mean": 0.8227742326756319,
+     "loss_mean": 0.8234915211796761,
      "step1_grad_norm": 1.9140625,
-     "grad_norm_median": 0.892578125,
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/2048x1/base-1"
+     "grad_norm_median": 0.861328125,
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/2048x1/base-1"
     },
     {
-     "tokens_per_second_per_gpu": 1480.4825893720133,
+     "tokens_per_second_per_gpu": 1511.9860022419941,
      "peak_mem_allocated_gib": 64.38893556594849,
      "peak_mem_reserved_gib": 65.814453125,
-     "time_to_first_step_s": 55.06056547164917,
-     "time_to_window_s": 60.517014503479004,
+     "time_to_first_step_s": 33.073525190353394,
+     "time_to_window_s": 38.38944149017334,
      "step1_loss": 1.1919894218444824,
-     "loss_mean": 0.8237504214048386,
+     "loss_mean": 0.8243430505196253,
      "step1_grad_norm": 1.9140625,
      "grad_norm_median": 0.923828125,
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/2048x1/base-2"
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/2048x1/base-2"
     },
     {
-     "tokens_per_second_per_gpu": 1479.3649827624154,
+     "tokens_per_second_per_gpu": 1514.351615674124,
      "peak_mem_allocated_gib": 64.38893556594849,
      "peak_mem_reserved_gib": 65.814453125,
-     "time_to_first_step_s": 55.121089220047,
-     "time_to_window_s": 60.566577672958374,
+     "time_to_first_step_s": 32.6550657749176,
+     "time_to_window_s": 37.97879719734192,
      "step1_loss": 1.1919894218444824,
-     "loss_mean": 0.822079673409462,
+     "loss_mean": 0.8231690724690756,
      "step1_grad_norm": 1.9140625,
-     "grad_norm_median": 0.908203125,
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/2048x1/base-3"
+     "grad_norm_median": 0.904296875,
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/2048x1/base-3"
     }
    ],
-   "head_rate": 5402.817872130762,
+   "head_rate": 5460.622740920659,
    "head_repeats": [
-    5401.556341656819,
-    5402.817872130762,
-    5405.022860272165
+    5460.622740920659,
+    5465.438707266907,
+    5458.811077862058
    ],
-   "head_time_to_first_step_s": 59.10679745674133,
-   "head_time_to_window_s": 61.50400471687317,
-   "head_step1_grad_norm": 1.9800621271133423,
+   "head_time_to_first_step_s": 34.791255950927734,
+   "head_time_to_window_s": 36.89696669578552,
+   "head_step1_grad_norm": 1.9635553359985352,
    "head_step1_grad_norm_range": [
-    1.9764550924301147,
-    1.9854601621627808
+    1.930932879447937,
+    1.9814385175704956
    ],
    "head_launches": [
     {
-     "tokens_per_second_per_gpu": 5401.556341656819,
+     "tokens_per_second_per_gpu": 5460.622740920659,
      "peak_mem_allocated_gib": 53.6305136680603,
-     "peak_mem_reserved_gib": 54.6015625,
-     "time_to_first_step_s": 58.19519543647766,
-     "time_to_window_s": 60.57397532463074,
+     "peak_mem_reserved_gib": 54.54296875,
+     "time_to_first_step_s": 34.791255950927734,
+     "time_to_window_s": 36.89696669578552,
      "step1_loss": 1.1918641328811646,
-     "loss_mean": 0.8246782633165518,
-     "step1_grad_norm": 1.9854601621627808,
-     "grad_norm_median": 0.8902930915355682,
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/2048x1/head-1"
+     "loss_mean": 0.8238020067413648,
+     "step1_grad_norm": 1.9814385175704956,
+     "grad_norm_median": 0.8894301354885101,
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/2048x1/head-1"
     },
     {
-     "tokens_per_second_per_gpu": 5402.817872130762,
+     "tokens_per_second_per_gpu": 5465.438707266907,
      "peak_mem_allocated_gib": 53.6305136680603,
-     "peak_mem_reserved_gib": 54.640625,
-     "time_to_first_step_s": 59.51993727684021,
-     "time_to_window_s": 61.87721514701843,
+     "peak_mem_reserved_gib": 54.54296875,
+     "time_to_first_step_s": 35.00998330116272,
+     "time_to_window_s": 37.114234924316406,
      "step1_loss": 1.1918641328811646,
-     "loss_mean": 0.8234568797051907,
-     "step1_grad_norm": 1.9764550924301147,
-     "grad_norm_median": 0.9157305359840393,
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/2048x1/head-2"
+     "loss_mean": 0.8234254183868567,
+     "step1_grad_norm": 1.9635553359985352,
+     "grad_norm_median": 0.9106265306472778,
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/2048x1/head-2"
     },
     {
-     "tokens_per_second_per_gpu": 5405.022860272165,
+     "tokens_per_second_per_gpu": 5458.811077862058,
      "peak_mem_allocated_gib": 53.6305136680603,
-     "peak_mem_reserved_gib": 54.484375,
-     "time_to_first_step_s": 59.10679745674133,
-     "time_to_window_s": 61.50400471687317,
+     "peak_mem_reserved_gib": 54.5234375,
+     "time_to_first_step_s": 34.781001329422,
+     "time_to_window_s": 36.87449312210083,
      "step1_loss": 1.1918641328811646,
-     "loss_mean": 0.8256507975359758,
-     "step1_grad_norm": 1.9800621271133423,
-     "grad_norm_median": 0.8993783295154572,
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/2048x1/head-3"
+     "loss_mean": 0.8242042573789755,
+     "step1_grad_norm": 1.930932879447937,
+     "grad_norm_median": 0.8871220350265503,
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/2048x1/head-3"
     }
    ],
    "noise_margin": 0.01,
    "within_noise": false,
-   "speedup": 3.6521196155678166,
+   "speedup": 3.611556411781307,
    "checks": {
     "finite_loss": {
      "pass": true,
@@ -1027,9 +1027,9 @@
     },
     "loss_mean": {
      "pass": true,
-     "base_mean": 0.8228681091633109,
-     "head_mean": 0.8245953135192394,
-     "allowed": 0.0041143405458165545,
+     "base_mean": 0.823667881389459,
+     "head_mean": 0.8238105608357323,
+     "allowed": 0.004118339406947295,
      "outside": []
     }
    },
@@ -1052,14 +1052,14 @@
    "base_peak_allocated_gib": 91.45460844039917,
    "head_fits": true,
    "head_peak_allocated_gib": 85.1655101776123,
-   "base_rate": 1313.577219066814,
+   "base_rate": 1319.5100412993445,
    "base_repeats": [
-    1313.577219066814,
-    1313.852663430816,
-    1313.3837482394604
+    1320.8653228213475,
+    1319.491645730299,
+    1319.5100412993445
    ],
-   "base_time_to_first_step_s": 62.02706551551819,
-   "base_time_to_window_s": 93.28393793106079,
+   "base_time_to_first_step_s": 39.21141290664673,
+   "base_time_to_window_s": 70.26281571388245,
    "base_step1_grad_norm": 1.0546875,
    "base_step1_grad_norm_range": [
     1.0546875,
@@ -1067,96 +1067,96 @@
    ],
    "base_launches": [
     {
-     "tokens_per_second_per_gpu": 1313.577219066814,
+     "tokens_per_second_per_gpu": 1320.8653228213475,
      "peak_mem_allocated_gib": 91.45460844039917,
      "peak_mem_reserved_gib": 92.00390625,
-     "time_to_first_step_s": 60.642582654953,
-     "time_to_window_s": 91.88214182853699,
+     "time_to_first_step_s": 39.43715047836304,
+     "time_to_window_s": 70.46854662895203,
      "step1_loss": 0.9116829037666321,
-     "loss_mean": 0.8805857573946317,
+     "loss_mean": 0.8805493861436844,
      "step1_grad_norm": 1.0546875,
-     "grad_norm_median": 0.4052734375,
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/2048x5/base-1"
+     "grad_norm_median": 0.4345703125,
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/2048x5/base-1"
     },
     {
-     "tokens_per_second_per_gpu": 1313.852663430816,
+     "tokens_per_second_per_gpu": 1319.491645730299,
      "peak_mem_allocated_gib": 91.45460844039917,
      "peak_mem_reserved_gib": 92.00390625,
-     "time_to_first_step_s": 62.02706551551819,
-     "time_to_window_s": 93.28393793106079,
+     "time_to_first_step_s": 39.21141290664673,
+     "time_to_window_s": 70.26281571388245,
      "step1_loss": 0.9116829037666321,
-     "loss_mean": 0.8805098161101341,
+     "loss_mean": 0.8803804640968641,
      "step1_grad_norm": 1.0546875,
-     "grad_norm_median": 0.4208984375,
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/2048x5/base-2"
+     "grad_norm_median": 0.427734375,
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/2048x5/base-2"
     },
     {
-     "tokens_per_second_per_gpu": 1313.3837482394604,
+     "tokens_per_second_per_gpu": 1319.5100412993445,
      "peak_mem_allocated_gib": 91.45460844039917,
      "peak_mem_reserved_gib": 92.00390625,
-     "time_to_first_step_s": 62.06955695152283,
-     "time_to_window_s": 93.34229969978333,
+     "time_to_first_step_s": 39.08388137817383,
+     "time_to_window_s": 70.10783648490906,
      "step1_loss": 0.9116829037666321,
-     "loss_mean": 0.8806054716308912,
+     "loss_mean": 0.8809273342291514,
      "step1_grad_norm": 1.0546875,
-     "grad_norm_median": 0.4130859375,
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/2048x5/base-3"
+     "grad_norm_median": 0.419921875,
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/2048x5/base-3"
     }
    ],
-   "head_rate": 5583.224850963725,
+   "head_rate": 5572.595264025673,
    "head_repeats": [
-    5592.043629795642,
-    5581.761466047075,
-    5583.224850963725
+    5592.144576283329,
+    5572.595264025673,
+    5565.2257883889515
    ],
-   "head_time_to_first_step_s": 60.85125970840454,
-   "head_time_to_window_s": 69.67910170555115,
-   "head_step1_grad_norm": 3.1198182106018066,
+   "head_time_to_first_step_s": 37.43817973136902,
+   "head_time_to_window_s": 46.08937430381775,
+   "head_step1_grad_norm": 2.842766046524048,
    "head_step1_grad_norm_range": [
-    2.656412363052368,
-    3.1878418922424316
+    2.702840566635132,
+    2.9843974113464355
    ],
    "head_launches": [
     {
-     "tokens_per_second_per_gpu": 5592.043629795642,
-     "peak_mem_allocated_gib": 85.1655101776123,
-     "peak_mem_reserved_gib": 87.091796875,
-     "time_to_first_step_s": 60.825846433639526,
-     "time_to_window_s": 69.6217393875122,
+     "tokens_per_second_per_gpu": 5592.144576283329,
+     "peak_mem_allocated_gib": 85.02625799179077,
+     "peak_mem_reserved_gib": 86.974609375,
+     "time_to_first_step_s": 37.43817973136902,
+     "time_to_window_s": 46.08937430381775,
      "step1_loss": 0.9132934212684631,
-     "loss_mean": 0.883200948437055,
-     "step1_grad_norm": 3.1198182106018066,
-     "grad_norm_median": 0.37996408343315125,
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/2048x5/head-1"
+     "loss_mean": 0.8835792193810145,
+     "step1_grad_norm": 2.842766046524048,
+     "grad_norm_median": 0.3868713974952698,
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/2048x5/head-1"
     },
     {
-     "tokens_per_second_per_gpu": 5581.761466047075,
+     "tokens_per_second_per_gpu": 5572.595264025673,
      "peak_mem_allocated_gib": 85.1655101776123,
-     "peak_mem_reserved_gib": 86.994140625,
-     "time_to_first_step_s": 60.894230127334595,
-     "time_to_window_s": 69.72667288780212,
+     "peak_mem_reserved_gib": 87.189453125,
+     "time_to_first_step_s": 37.60625386238098,
+     "time_to_window_s": 46.35171318054199,
      "step1_loss": 0.9132934212684631,
-     "loss_mean": 0.88347194592158,
-     "step1_grad_norm": 3.1878418922424316,
-     "grad_norm_median": 0.3925338238477707,
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/2048x5/head-2"
+     "loss_mean": 0.8831475252906481,
+     "step1_grad_norm": 2.702840566635132,
+     "grad_norm_median": 0.44231554865837097,
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/2048x5/head-2"
     },
     {
-     "tokens_per_second_per_gpu": 5583.224850963725,
+     "tokens_per_second_per_gpu": 5565.2257883889515,
      "peak_mem_allocated_gib": 85.1655101776123,
-     "peak_mem_reserved_gib": 87.169921875,
-     "time_to_first_step_s": 60.85125970840454,
-     "time_to_window_s": 69.67910170555115,
+     "peak_mem_reserved_gib": 87.033203125,
+     "time_to_first_step_s": 36.97584939002991,
+     "time_to_window_s": 45.619702100753784,
      "step1_loss": 0.9132934212684631,
-     "loss_mean": 0.8829549327492714,
-     "step1_grad_norm": 2.656412363052368,
-     "grad_norm_median": 0.43381164968013763,
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/2048x5/head-3"
+     "loss_mean": 0.8834037358562151,
+     "step1_grad_norm": 2.9843974113464355,
+     "grad_norm_median": 0.42940108478069305,
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/2048x5/head-3"
     }
    ],
    "noise_margin": 0.01,
    "within_noise": false,
-   "speedup": 4.2503971368581865,
+   "speedup": 4.223230661085566,
    "checks": {
     "finite_loss": {
      "pass": true,
@@ -1193,9 +1193,9 @@
     },
     "loss_mean": {
      "pass": true,
-     "base_mean": 0.8805670150452191,
-     "head_mean": 0.8832092757026354,
-     "allowed": 0.004402835075226095,
+     "base_mean": 0.8806190614899,
+     "head_mean": 0.883376826842626,
+     "allowed": 0.0044030953074495,
      "outside": []
     }
    },
@@ -1218,14 +1218,14 @@
    "base_peak_allocated_gib": 71.1563458442688,
    "head_fits": true,
    "head_peak_allocated_gib": 62.51355981826782,
-   "base_rate": 1334.4892142799447,
+   "base_rate": 1348.6648791907448,
    "base_repeats": [
-    1333.6468543934363,
-    1334.8669082379317,
-    1334.4892142799447
+    1346.525420525454,
+    1349.0409173843275,
+    1348.6648791907448
    ],
-   "base_time_to_first_step_s": 55.384538650512695,
-   "base_time_to_window_s": 67.55814027786255,
+   "base_time_to_first_step_s": 34.552847146987915,
+   "base_time_to_window_s": 46.59274244308472,
    "base_step1_grad_norm": 1.21875,
    "base_step1_grad_norm_range": [
     1.21875,
@@ -1233,96 +1233,96 @@
    ],
    "base_launches": [
     {
-     "tokens_per_second_per_gpu": 1333.6468543934363,
+     "tokens_per_second_per_gpu": 1346.525420525454,
      "peak_mem_allocated_gib": 71.1563458442688,
      "peak_mem_reserved_gib": 73.623046875,
-     "time_to_first_step_s": 55.04484963417053,
-     "time_to_window_s": 67.23011898994446,
+     "time_to_first_step_s": 34.426472425460815,
+     "time_to_window_s": 46.48530554771423,
      "step1_loss": 1.068738579750061,
-     "loss_mean": 0.8590990751981735,
+     "loss_mean": 0.859144943455855,
      "step1_grad_norm": 1.21875,
-     "grad_norm_median": 0.607421875,
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/4096x1/base-1"
+     "grad_norm_median": 0.609375,
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/4096x1/base-1"
     },
     {
-     "tokens_per_second_per_gpu": 1334.8669082379317,
+     "tokens_per_second_per_gpu": 1349.0409173843275,
      "peak_mem_allocated_gib": 71.1563458442688,
      "peak_mem_reserved_gib": 73.623046875,
-     "time_to_first_step_s": 55.48257064819336,
-     "time_to_window_s": 67.65966892242432,
+     "time_to_first_step_s": 34.552847146987915,
+     "time_to_window_s": 46.59274244308472,
      "step1_loss": 1.068738579750061,
-     "loss_mean": 0.8588065728545189,
+     "loss_mean": 0.8604922269781431,
      "step1_grad_norm": 1.21875,
-     "grad_norm_median": 0.630859375,
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/4096x1/base-2"
+     "grad_norm_median": 0.677734375,
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/4096x1/base-2"
     },
     {
-     "tokens_per_second_per_gpu": 1334.4892142799447,
+     "tokens_per_second_per_gpu": 1348.6648791907448,
      "peak_mem_allocated_gib": 71.1563458442688,
      "peak_mem_reserved_gib": 73.623046875,
-     "time_to_first_step_s": 55.384538650512695,
-     "time_to_window_s": 67.55814027786255,
+     "time_to_first_step_s": 34.55707812309265,
+     "time_to_window_s": 46.61261224746704,
      "step1_loss": 1.068738579750061,
-     "loss_mean": 0.8584120646119118,
+     "loss_mean": 0.8597817048430443,
      "step1_grad_norm": 1.21875,
-     "grad_norm_median": 0.62890625,
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/4096x1/base-3"
+     "grad_norm_median": 0.638671875,
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/4096x1/base-3"
     }
    ],
-   "head_rate": 5494.423587221863,
+   "head_rate": 5509.40374223974,
    "head_repeats": [
-    5492.969109332034,
-    5498.599584122939,
-    5494.423587221863
+    5509.40374223974,
+    5518.950621636089,
+    5501.52510605211
    ],
-   "head_time_to_first_step_s": 58.13982176780701,
-   "head_time_to_window_s": 62.091397523880005,
-   "head_step1_grad_norm": 1.2519495487213135,
+   "head_time_to_first_step_s": 35.262206077575684,
+   "head_time_to_window_s": 39.00689435005188,
+   "head_step1_grad_norm": 1.245015263557434,
    "head_step1_grad_norm_range": [
-    1.2375253438949585,
-    1.2612216472625732
+    1.2304422855377197,
+    1.2600350379943848
    ],
    "head_launches": [
     {
-     "tokens_per_second_per_gpu": 5492.969109332034,
+     "tokens_per_second_per_gpu": 5509.40374223974,
+     "peak_mem_allocated_gib": 62.51355981826782,
+     "peak_mem_reserved_gib": 63.96484375,
+     "time_to_first_step_s": 35.2289879322052,
+     "time_to_window_s": 38.96946597099304,
+     "step1_loss": 1.068830132484436,
+     "loss_mean": 0.860638439655304,
+     "step1_grad_norm": 1.245015263557434,
+     "grad_norm_median": 0.6373456120491028,
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/4096x1/head-1"
+    },
+    {
+     "tokens_per_second_per_gpu": 5518.950621636089,
+     "peak_mem_allocated_gib": 62.51355981826782,
+     "peak_mem_reserved_gib": 63.92578125,
+     "time_to_first_step_s": 35.69936537742615,
+     "time_to_window_s": 39.43945121765137,
+     "step1_loss": 1.068830132484436,
+     "loss_mean": 0.8600097844998041,
+     "step1_grad_norm": 1.2304422855377197,
+     "grad_norm_median": 0.6310352087020874,
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/4096x1/head-2"
+    },
+    {
+     "tokens_per_second_per_gpu": 5501.52510605211,
      "peak_mem_allocated_gib": 62.51355981826782,
      "peak_mem_reserved_gib": 63.90625,
-     "time_to_first_step_s": 57.494898080825806,
-     "time_to_window_s": 61.42653560638428,
+     "time_to_first_step_s": 35.262206077575684,
+     "time_to_window_s": 39.00689435005188,
      "step1_loss": 1.068830132484436,
-     "loss_mean": 0.8598999455571175,
-     "step1_grad_norm": 1.2375253438949585,
-     "grad_norm_median": 0.628360241651535,
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/4096x1/head-1"
-    },
-    {
-     "tokens_per_second_per_gpu": 5498.599584122939,
-     "peak_mem_allocated_gib": 62.51355981826782,
-     "peak_mem_reserved_gib": 63.61328125,
-     "time_to_first_step_s": 58.13982176780701,
-     "time_to_window_s": 62.091397523880005,
-     "step1_loss": 1.068830132484436,
-     "loss_mean": 0.8605022902290026,
-     "step1_grad_norm": 1.2612216472625732,
-     "grad_norm_median": 0.6122631430625916,
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/4096x1/head-2"
-    },
-    {
-     "tokens_per_second_per_gpu": 5494.423587221863,
-     "peak_mem_allocated_gib": 62.51355981826782,
-     "peak_mem_reserved_gib": 63.9453125,
-     "time_to_first_step_s": 58.23094177246094,
-     "time_to_window_s": 62.18747854232788,
-     "step1_loss": 1.068830132484436,
-     "loss_mean": 0.8614976008733114,
-     "step1_grad_norm": 1.2519495487213135,
-     "grad_norm_median": 0.6872874200344086,
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/4096x1/head-3"
+     "loss_mean": 0.8605798880259196,
+     "step1_grad_norm": 1.2600350379943848,
+     "grad_norm_median": 0.6084680259227753,
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/4096x1/head-3"
     }
    ],
    "noise_margin": 0.01,
    "within_noise": false,
-   "speedup": 4.117248403679688,
+   "speedup": 4.0850798647219255,
    "checks": {
     "finite_loss": {
      "pass": true,
@@ -1359,9 +1359,9 @@
     },
     "loss_mean": {
      "pass": true,
-     "base_mean": 0.8587725708882014,
-     "head_mean": 0.8606332788864771,
-     "allowed": 0.0042938628544410065,
+     "base_mean": 0.8598062917590141,
+     "head_mean": 0.8604093707270092,
+     "allowed": 0.0042990314587950705,
      "outside": []
     }
    },
@@ -1384,14 +1384,14 @@
    "base_peak_allocated_gib": 84.68918180465698,
    "head_fits": true,
    "head_peak_allocated_gib": 81.46363925933838,
-   "base_rate": 1322.390739065752,
+   "base_rate": 1331.9179950736218,
    "base_repeats": [
-    1321.9441261825568,
-    1322.390739065752,
-    1323.7361563318455
+    1331.8259108540067,
+    1332.3528030363184,
+    1331.9179950736218
    ],
-   "base_time_to_first_step_s": 59.77924919128418,
-   "base_time_to_window_s": 84.43048095703125,
+   "base_time_to_first_step_s": 37.592384338378906,
+   "base_time_to_window_s": 62.06133723258972,
    "base_step1_grad_norm": 1.0625,
    "base_step1_grad_norm_range": [
     1.0625,
@@ -1399,96 +1399,96 @@
    ],
    "base_launches": [
     {
-     "tokens_per_second_per_gpu": 1321.9441261825568,
+     "tokens_per_second_per_gpu": 1331.8259108540067,
      "peak_mem_allocated_gib": 84.68918180465698,
      "peak_mem_reserved_gib": 88.818359375,
-     "time_to_first_step_s": 59.77924919128418,
-     "time_to_window_s": 84.43048095703125,
+     "time_to_first_step_s": 37.515366315841675,
+     "time_to_window_s": 61.99343276023865,
      "step1_loss": 1.0060994625091553,
-     "loss_mean": 0.8594454030195872,
+     "loss_mean": 0.8602582067251205,
      "step1_grad_norm": 1.0625,
-     "grad_norm_median": 0.4384765625,
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/4096x2/base-1"
+     "grad_norm_median": 0.4775390625,
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/4096x2/base-1"
     },
     {
-     "tokens_per_second_per_gpu": 1322.390739065752,
+     "tokens_per_second_per_gpu": 1332.3528030363184,
      "peak_mem_allocated_gib": 84.68918180465698,
      "peak_mem_reserved_gib": 88.818359375,
-     "time_to_first_step_s": 59.74086093902588,
-     "time_to_window_s": 84.35487651824951,
+     "time_to_first_step_s": 37.592384338378906,
+     "time_to_window_s": 62.06651163101196,
      "step1_loss": 1.0060994625091553,
-     "loss_mean": 0.8603796660900116,
+     "loss_mean": 0.8596719404061636,
      "step1_grad_norm": 1.0625,
-     "grad_norm_median": 0.48046875,
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/4096x2/base-2"
+     "grad_norm_median": 0.4658203125,
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/4096x2/base-2"
     },
     {
-     "tokens_per_second_per_gpu": 1323.7361563318455,
+     "tokens_per_second_per_gpu": 1331.9179950736218,
      "peak_mem_allocated_gib": 84.68918180465698,
      "peak_mem_reserved_gib": 88.818359375,
-     "time_to_first_step_s": 60.96211051940918,
-     "time_to_window_s": 85.57829403877258,
+     "time_to_first_step_s": 37.597252368927,
+     "time_to_window_s": 62.06133723258972,
      "step1_loss": 1.0060994625091553,
-     "loss_mean": 0.8602077489097913,
+     "loss_mean": 0.8608336548010508,
      "step1_grad_norm": 1.0625,
-     "grad_norm_median": 0.4853515625,
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/4096x2/base-3"
+     "grad_norm_median": 0.501953125,
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/4096x2/base-3"
     }
    ],
-   "head_rate": 5441.78331614466,
+   "head_rate": 5438.6444320726305,
    "head_repeats": [
-    5446.85263147218,
-    5437.676400054517,
-    5441.78331614466
+    5440.466226077659,
+    5438.6444320726305,
+    5436.44326780081
    ],
-   "head_time_to_first_step_s": 60.6438250541687,
-   "head_time_to_window_s": 68.06375169754028,
-   "head_step1_grad_norm": 1.0678766965866089,
+   "head_time_to_first_step_s": 36.39266061782837,
+   "head_time_to_window_s": 43.581254720687866,
+   "head_step1_grad_norm": 1.0676974058151245,
    "head_step1_grad_norm_range": [
-    1.0610761642456055,
-    1.0765715837478638
+    1.0429168939590454,
+    1.0809721946716309
    ],
    "head_launches": [
     {
-     "tokens_per_second_per_gpu": 5446.85263147218,
+     "tokens_per_second_per_gpu": 5440.466226077659,
+     "peak_mem_allocated_gib": 81.46363925933838,
+     "peak_mem_reserved_gib": 83.29296875,
+     "time_to_first_step_s": 36.97305989265442,
+     "time_to_window_s": 44.1538302898407,
+     "step1_loss": 1.0060425996780396,
+     "loss_mean": 0.8612653637925783,
+     "step1_grad_norm": 1.0429168939590454,
+     "grad_norm_median": 0.4405905157327652,
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/4096x2/head-1"
+    },
+    {
+     "tokens_per_second_per_gpu": 5438.6444320726305,
+     "peak_mem_allocated_gib": 81.46363925933838,
+     "peak_mem_reserved_gib": 83.2734375,
+     "time_to_first_step_s": 36.317765951156616,
+     "time_to_window_s": 43.50351428985596,
+     "step1_loss": 1.0060425996780396,
+     "loss_mean": 0.861161599556605,
+     "step1_grad_norm": 1.0809721946716309,
+     "grad_norm_median": 0.45366546511650085,
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/4096x2/head-2"
+    },
+    {
+     "tokens_per_second_per_gpu": 5436.44326780081,
      "peak_mem_allocated_gib": 81.46363925933838,
      "peak_mem_reserved_gib": 83.234375,
-     "time_to_first_step_s": 58.33935332298279,
-     "time_to_window_s": 65.71743679046631,
+     "time_to_first_step_s": 36.39266061782837,
+     "time_to_window_s": 43.581254720687866,
      "step1_loss": 1.0060425996780396,
-     "loss_mean": 0.861454427242279,
-     "step1_grad_norm": 1.0678766965866089,
-     "grad_norm_median": 0.4368404150009155,
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/4096x2/head-1"
-    },
-    {
-     "tokens_per_second_per_gpu": 5437.676400054517,
-     "peak_mem_allocated_gib": 81.46363925933838,
-     "peak_mem_reserved_gib": 83.15625,
-     "time_to_first_step_s": 60.71591758728027,
-     "time_to_window_s": 68.09329295158386,
-     "step1_loss": 1.0060425996780396,
-     "loss_mean": 0.8620544498165449,
-     "step1_grad_norm": 1.0610761642456055,
-     "grad_norm_median": 0.4794894754886627,
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/4096x2/head-2"
-    },
-    {
-     "tokens_per_second_per_gpu": 5441.78331614466,
-     "peak_mem_allocated_gib": 81.46363925933838,
-     "peak_mem_reserved_gib": 83.15625,
-     "time_to_first_step_s": 60.6438250541687,
-     "time_to_window_s": 68.06375169754028,
-     "step1_loss": 1.0060425996780396,
-     "loss_mean": 0.8617584655682246,
-     "step1_grad_norm": 1.0765715837478638,
-     "grad_norm_median": 0.46092939376831055,
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/4096x2/head-3"
+     "loss_mean": 0.8623799309134483,
+     "step1_grad_norm": 1.0676974058151245,
+     "grad_norm_median": 0.47811663150787354,
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/4096x2/head-3"
     }
    ],
    "noise_margin": 0.01,
    "within_noise": false,
-   "speedup": 4.115109971194439,
+   "speedup": 4.0833177809659436,
    "checks": {
     "finite_loss": {
      "pass": true,
@@ -1525,9 +1525,9 @@
     },
     "loss_mean": {
      "pass": true,
-     "base_mean": 0.8600109393397967,
-     "head_mean": 0.8617557808756828,
-     "allowed": 0.004300054696698983,
+     "base_mean": 0.8602546006441116,
+     "head_mean": 0.8616022980875438,
+     "allowed": 0.004301273003220558,
      "outside": []
     }
    },
@@ -1550,111 +1550,111 @@
    "base_peak_allocated_gib": 84.69116640090942,
    "head_fits": true,
    "head_peak_allocated_gib": 81.46562385559082,
-   "base_rate": 1294.9298720344427,
+   "base_rate": 1302.2000935799317,
    "base_repeats": [
-    1294.4163529184812,
-    1294.9298720344427,
-    1295.2500149164666
+    1302.7617763178514,
+    1301.69477236909,
+    1302.2000935799317
    ],
-   "base_time_to_first_step_s": 60.151201009750366,
-   "base_time_to_window_s": 85.30624961853027,
+   "base_time_to_first_step_s": 37.67402219772339,
+   "base_time_to_window_s": 62.71720576286316,
    "base_step1_grad_norm": 1.015625,
    "base_step1_grad_norm_range": [
     1.015625,
-    1.0234375
+    1.015625
    ],
    "base_launches": [
     {
-     "tokens_per_second_per_gpu": 1294.4163529184812,
+     "tokens_per_second_per_gpu": 1302.7617763178514,
      "peak_mem_allocated_gib": 84.69116640090942,
      "peak_mem_reserved_gib": 88.658203125,
-     "time_to_first_step_s": 60.421892404556274,
-     "time_to_window_s": 85.58022117614746,
+     "time_to_first_step_s": 37.54792642593384,
+     "time_to_window_s": 62.58941888809204,
      "step1_loss": 1.0054030418395996,
-     "loss_mean": 0.8727373133103052,
+     "loss_mean": 0.8729613398512205,
      "step1_grad_norm": 1.015625,
-     "grad_norm_median": 0.4677734375,
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/8192x1/base-1"
+     "grad_norm_median": 0.4599609375,
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/8192x1/base-1"
     },
     {
-     "tokens_per_second_per_gpu": 1294.9298720344427,
+     "tokens_per_second_per_gpu": 1301.69477236909,
      "peak_mem_allocated_gib": 84.69116640090942,
      "peak_mem_reserved_gib": 88.658203125,
-     "time_to_first_step_s": 60.151201009750366,
-     "time_to_window_s": 85.30624961853027,
+     "time_to_first_step_s": 37.855478048324585,
+     "time_to_window_s": 62.897398948669434,
      "step1_loss": 1.0054030418395996,
-     "loss_mean": 0.8727303172151247,
+     "loss_mean": 0.8721190045277277,
      "step1_grad_norm": 1.015625,
-     "grad_norm_median": 0.46484375,
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/8192x1/base-2"
+     "grad_norm_median": 0.462890625,
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/8192x1/base-2"
     },
     {
-     "tokens_per_second_per_gpu": 1295.2500149164666,
+     "tokens_per_second_per_gpu": 1302.2000935799317,
      "peak_mem_allocated_gib": 84.69116640090942,
      "peak_mem_reserved_gib": 88.658203125,
-     "time_to_first_step_s": 59.555903673172,
-     "time_to_window_s": 84.70662236213684,
+     "time_to_first_step_s": 37.67402219772339,
+     "time_to_window_s": 62.71720576286316,
      "step1_loss": 1.0054030418395996,
-     "loss_mean": 0.8726642454663912,
-     "step1_grad_norm": 1.0234375,
-     "grad_norm_median": 0.51171875,
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/8192x1/base-3"
+     "loss_mean": 0.8722581615050634,
+     "step1_grad_norm": 1.015625,
+     "grad_norm_median": 0.47265625,
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/8192x1/base-3"
     }
    ],
-   "head_rate": 5259.327224877149,
+   "head_rate": 5262.950604776767,
    "head_repeats": [
-    5254.677906038792,
-    5259.327224877149,
-    5259.331086966376
+    5263.589972450837,
+    5262.950604776767,
+    5250.783341762701
    ],
-   "head_time_to_first_step_s": 60.71048378944397,
-   "head_time_to_window_s": 68.29258227348328,
-   "head_step1_grad_norm": 0.958798885345459,
+   "head_time_to_first_step_s": 36.99787664413452,
+   "head_time_to_window_s": 44.40073561668396,
+   "head_step1_grad_norm": 0.950670599937439,
    "head_step1_grad_norm_range": [
-    0.9456630945205688,
-    0.9595942497253418
+    0.9491904973983765,
+    0.9665617942810059
    ],
    "head_launches": [
     {
-     "tokens_per_second_per_gpu": 5254.677906038792,
+     "tokens_per_second_per_gpu": 5263.589972450837,
      "peak_mem_allocated_gib": 81.46562385559082,
-     "peak_mem_reserved_gib": 83.17578125,
-     "time_to_first_step_s": 60.280980587005615,
-     "time_to_window_s": 67.87169337272644,
+     "peak_mem_reserved_gib": 83.1953125,
+     "time_to_first_step_s": 37.10421633720398,
+     "time_to_window_s": 44.55368494987488,
      "step1_loss": 1.0052403211593628,
-     "loss_mean": 0.8737614577015241,
-     "step1_grad_norm": 0.958798885345459,
-     "grad_norm_median": 0.43708714842796326,
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/8192x1/head-1"
+     "loss_mean": 0.8740211973587672,
+     "step1_grad_norm": 0.9491904973983765,
+     "grad_norm_median": 0.4897100180387497,
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/8192x1/head-1"
     },
     {
-     "tokens_per_second_per_gpu": 5259.327224877149,
+     "tokens_per_second_per_gpu": 5262.950604776767,
      "peak_mem_allocated_gib": 81.46562385559082,
-     "peak_mem_reserved_gib": 83.15625,
-     "time_to_first_step_s": 60.71048378944397,
-     "time_to_window_s": 68.29258227348328,
+     "peak_mem_reserved_gib": 83.1171875,
+     "time_to_first_step_s": 36.99787664413452,
+     "time_to_window_s": 44.40073561668396,
      "step1_loss": 1.0052403211593628,
-     "loss_mean": 0.8739086762070656,
-     "step1_grad_norm": 0.9456630945205688,
-     "grad_norm_median": 0.4409724175930023,
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/8192x1/head-2"
+     "loss_mean": 0.8735422243674597,
+     "step1_grad_norm": 0.9665617942810059,
+     "grad_norm_median": 0.44993317127227783,
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/8192x1/head-2"
     },
     {
-     "tokens_per_second_per_gpu": 5259.331086966376,
+     "tokens_per_second_per_gpu": 5250.783341762701,
      "peak_mem_allocated_gib": 81.46562385559082,
-     "peak_mem_reserved_gib": 83.234375,
-     "time_to_first_step_s": 61.51788806915283,
-     "time_to_window_s": 69.0978934764862,
+     "peak_mem_reserved_gib": 83.09765625,
+     "time_to_first_step_s": 36.964152097702026,
+     "time_to_window_s": 44.392871379852295,
      "step1_loss": 1.0052403211593628,
-     "loss_mean": 0.8735410744945208,
-     "step1_grad_norm": 0.9595942497253418,
-     "grad_norm_median": 0.45575839281082153,
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/8192x1/head-3"
+     "loss_mean": 0.8742993623018265,
+     "step1_grad_norm": 0.950670599937439,
+     "grad_norm_median": 0.4583534151315689,
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/8192x1/head-3"
     }
    ],
    "noise_margin": 0.01,
    "within_noise": false,
-   "speedup": 4.061476484911347,
+   "speedup": 4.041583648107546,
    "checks": {
     "finite_loss": {
      "pass": true,
@@ -1691,9 +1691,9 @@
     },
     "loss_mean": {
      "pass": true,
-     "base_mean": 0.8727106253306071,
-     "head_mean": 0.8737370694677035,
-     "allowed": 0.004363553126653035,
+     "base_mean": 0.872446168628004,
+     "head_mean": 0.8739542613426844,
+     "allowed": 0.0043622308431400195,
      "outside": []
     }
    },
@@ -1715,56 +1715,56 @@
    "base_fits": false,
    "base_peak_allocated_gib": null,
    "head_fits": true,
-   "head_peak_allocated_gib": 84.89217519760132,
-   "head_rate": 4262.370296520106,
+   "head_peak_allocated_gib": 84.9350233078003,
+   "head_rate": 4256.372002051524,
    "head_repeats": [
-    4260.971683637234,
-    4269.289669697938,
-    4262.370296520106
+    4259.3995628647035,
+    4256.372002051524,
+    4255.120421723923
    ],
-   "head_time_to_first_step_s": 63.84381127357483,
-   "head_time_to_window_s": 80.62453293800354,
-   "head_step1_grad_norm": 0.9584264159202576,
+   "head_time_to_first_step_s": 40.053444385528564,
+   "head_time_to_window_s": 56.794297218322754,
+   "head_step1_grad_norm": 0.9610255360603333,
    "head_step1_grad_norm_range": [
-    0.9538933634757996,
-    0.975699782371521
+    0.9608619213104248,
+    0.9647691249847412
    ],
    "head_launches": [
     {
-     "tokens_per_second_per_gpu": 4260.971683637234,
-     "peak_mem_allocated_gib": 84.83504438400269,
-     "peak_mem_reserved_gib": 87.857421875,
-     "time_to_first_step_s": 64.12240219116211,
-     "time_to_window_s": 81.1318712234497,
+     "tokens_per_second_per_gpu": 4259.3995628647035,
+     "peak_mem_allocated_gib": 84.9350233078003,
+     "peak_mem_reserved_gib": 87.837890625,
+     "time_to_first_step_s": 39.66519212722778,
+     "time_to_window_s": 56.33893346786499,
      "step1_loss": 0.8827905654907227,
-     "loss_mean": 0.8874934365351995,
-     "step1_grad_norm": 0.975699782371521,
-     "grad_norm_median": 0.3390626460313797,
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/16384x1/head-1"
+     "loss_mean": 0.8874254624048868,
+     "step1_grad_norm": 0.9608619213104248,
+     "grad_norm_median": 0.3465135991573334,
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/16384x1/head-1"
     },
     {
-     "tokens_per_second_per_gpu": 4269.289669697938,
-     "peak_mem_allocated_gib": 84.89217519760132,
-     "peak_mem_reserved_gib": 87.701171875,
-     "time_to_first_step_s": 63.84381127357483,
-     "time_to_window_s": 80.62453293800354,
-     "step1_loss": 0.8827905654907227,
-     "loss_mean": 0.8869718164205551,
-     "step1_grad_norm": 0.9538933634757996,
-     "grad_norm_median": 0.32038140296936035,
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/16384x1/head-2"
-    },
-    {
-     "tokens_per_second_per_gpu": 4262.370296520106,
-     "peak_mem_allocated_gib": 84.82076168060303,
+     "tokens_per_second_per_gpu": 4256.372002051524,
+     "peak_mem_allocated_gib": 84.9350233078003,
      "peak_mem_reserved_gib": 87.408203125,
-     "time_to_first_step_s": 63.5053985118866,
-     "time_to_window_s": 80.34688353538513,
+     "time_to_first_step_s": 43.57771348953247,
+     "time_to_window_s": 60.24527335166931,
      "step1_loss": 0.8827905654907227,
-     "loss_mean": 0.8881935377915701,
-     "step1_grad_norm": 0.9584264159202576,
-     "grad_norm_median": 0.35899461805820465,
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/16384x1/head-3"
+     "loss_mean": 0.8874904066324234,
+     "step1_grad_norm": 0.9610255360603333,
+     "grad_norm_median": 0.35591308772563934,
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/16384x1/head-2"
+    },
+    {
+     "tokens_per_second_per_gpu": 4255.120421723923,
+     "peak_mem_allocated_gib": 84.87789249420166,
+     "peak_mem_reserved_gib": 87.681640625,
+     "time_to_first_step_s": 40.053444385528564,
+     "time_to_window_s": 56.794297218322754,
+     "step1_loss": 0.8827905654907227,
+     "loss_mean": 0.8867939561605453,
+     "step1_grad_norm": 0.9647691249847412,
+     "grad_norm_median": 0.32710225880146027,
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/16384x1/head-3"
     }
    ]
   },
@@ -1776,61 +1776,61 @@
    "base_peak_allocated_gib": null,
    "head_fits": true,
    "head_peak_allocated_gib": 84.34314632415771,
-   "head_rate": 2758.0216146864227,
+   "head_rate": 2751.1983416555,
    "head_repeats": [
-    2758.0216146864227,
-    2754.93040176272,
-    2758.0296659284136
+    2751.1983416555,
+    2751.8941543441224,
+    2747.5530562776635
    ],
-   "head_time_to_first_step_s": 70.51778531074524,
-   "head_time_to_window_s": 119.53087258338928,
-   "head_step1_grad_norm": 1.0249693393707275,
+   "head_time_to_first_step_s": 50.737140417099,
+   "head_time_to_window_s": 99.79968285560608,
+   "head_step1_grad_norm": 1.0258349180221558,
    "head_step1_grad_norm_range": [
-    1.0189621448516846,
-    1.036901593208313
+    1.0229276418685913,
+    1.0277001857757568
    ],
    "head_launches": [
     {
-     "tokens_per_second_per_gpu": 2758.0216146864227,
+     "tokens_per_second_per_gpu": 2751.1983416555,
      "peak_mem_allocated_gib": 84.34314632415771,
-     "peak_mem_reserved_gib": 88.15234375,
-     "time_to_first_step_s": 70.51778531074524,
-     "time_to_window_s": 119.53087258338928,
+     "peak_mem_reserved_gib": 88.11328125,
+     "time_to_first_step_s": 49.37629771232605,
+     "time_to_window_s": 98.26241636276245,
      "step1_loss": 0.8998621702194214,
-     "loss_mean": 0.8789616674184799,
-     "step1_grad_norm": 1.036901593208313,
-     "grad_norm_median": 0.2669398635625839,
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/32768x1/head-1"
+     "loss_mean": 0.8794097130497297,
+     "step1_grad_norm": 1.0277001857757568,
+     "grad_norm_median": 0.26182542741298676,
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/32768x1/head-1"
     },
     {
-     "tokens_per_second_per_gpu": 2754.93040176272,
+     "tokens_per_second_per_gpu": 2751.8941543441224,
      "peak_mem_allocated_gib": 84.34314632415771,
-     "peak_mem_reserved_gib": 87.8203125,
-     "time_to_first_step_s": 70.21381735801697,
-     "time_to_window_s": 119.28017807006836,
+     "peak_mem_reserved_gib": 88.171875,
+     "time_to_first_step_s": 50.737140417099,
+     "time_to_window_s": 99.79968285560608,
      "step1_loss": 0.8998621702194214,
-     "loss_mean": 0.8797164534529051,
-     "step1_grad_norm": 1.0189621448516846,
-     "grad_norm_median": 0.30681033432483673,
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/32768x1/head-2"
+     "loss_mean": 0.878880408902963,
+     "step1_grad_norm": 1.0229276418685913,
+     "grad_norm_median": 0.2686273157596588,
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/32768x1/head-2"
     },
     {
-     "tokens_per_second_per_gpu": 2758.0296659284136,
-     "peak_mem_allocated_gib": 84.3145809173584,
-     "peak_mem_reserved_gib": 87.87890625,
-     "time_to_first_step_s": 70.58817481994629,
-     "time_to_window_s": 119.70524501800537,
+     "tokens_per_second_per_gpu": 2747.5530562776635,
+     "peak_mem_allocated_gib": 84.34314632415771,
+     "peak_mem_reserved_gib": 87.9765625,
+     "time_to_first_step_s": 53.74379777908325,
+     "time_to_window_s": 102.66923260688782,
      "step1_loss": 0.8998621702194214,
-     "loss_mean": 0.8785175184408823,
-     "step1_grad_norm": 1.0249693393707275,
-     "grad_norm_median": 0.25382082164287567,
-     "dir": "/tmp/halo-scratch/ref/results/official-a0c664df/32768x1/head-3"
+     "loss_mean": 0.8788904969890913,
+     "step1_grad_norm": 1.0258349180221558,
+     "grad_norm_median": 0.254900299012661,
+     "dir": "/tmp/halo-scratch/ref/results/official-9c23400c/32768x1/head-3"
     }
    ]
   }
  ],
  "verdict": {
-  "gain": 3.9966304066203335,
+  "gain": 3.9449811959299335,
   "points_measured": 7,
   "points_outside_noise": 7,
   "points_fit_on_head_only": [
@@ -1840,7 +1840,7 @@
   "failed": [],
   "pass": true
  },
- "wall_seconds": 10133.3,
- "launch_seconds": 9933.3,
+ "wall_seconds": 8630.8,
+ "launch_seconds": 8496.3,
  "launches": 76
 }

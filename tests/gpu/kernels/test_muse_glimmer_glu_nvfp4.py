@@ -1,3 +1,4 @@
+#!/usr/bin/env python
 """GLU NVFP4 backward parity, delayed amax scaling, warmup, synchronization, and live register budgets."""
 
 from functools import partial
@@ -15,8 +16,7 @@ from halo.kernels import muse_glimmer_glu_nvfp4 as glu
 from halo.kernels.muse_glimmer_glu_nvfp4 import packed_silu_mul_bwd_nvfp4 as backward
 from tests.common.harness import cuda_syncs_are_errors, gpu_test_main, record_check
 from tests.common.numerics import fro_rel_err
-from tests.common.triton_inspection import assert_bytes, cuda_randn
-from tests.gpu.kernels.test_frozen_nvfp4_linear import warm_nvfp4
+from tests.common.triton_inspection import assert_bytes, assert_cached_zero_spills, cuda_randn, warm_nvfp4
 
 BF16, FP16, FP8, U8 = torch.bfloat16, torch.float16, torch.float8_e4m3fn, torch.uint8
 _QUANT_TOL = 0.14
@@ -75,8 +75,8 @@ def _backward_ema():
             assert torch.isfinite(rebuilt).all() and fro_rel_err(rebuilt, dgu) < _QUANT_TOL
             if not step:
                 before = fw.dgu_amax_ema[0].item()
-                for x, g, check in ((gu, nan, torch.isnan), (torch.ones_like(gu), inf, torch.isposinf)):
-                    assert check(backward(x, g, fw)[1][2]) and fw.dgu_amax_ema[0].item() == before
+                for bad_x, g, check in ((gu, nan, torch.isnan), (torch.ones_like(gu), inf, torch.isposinf)):
+                    assert check(backward(bad_x, g, fw)[1][2]) and fw.dgu_amax_ema[0].item() == before
 
 
 def _autograd():
@@ -151,8 +151,7 @@ def _fused_lora_tiles():
                     ref_wb = ((g.float().T @ ha[i].float()) * handoff[4 + i]).to(dwb.dtype)
                     assert fro_rel_err(dha, ref_ha) < 1e-3 and fro_rel_err(dwb, ref_wb) < 1e-3
     if torch.cuda.get_device_capability() == (12, 0):
-        compiled = glu._packed_silu_mul_bwd_nvfp4_lora_kernel.device_caches[torch.cuda.current_device()][0].values()
-        assert compiled and all(c.n_spills == 0 for c in compiled)
+        assert_cached_zero_spills(glu._packed_silu_mul_bwd_nvfp4_lora_kernel)
 
 
 def _fused_lora_autograd():
@@ -220,8 +219,7 @@ def _warmup_and_spills():
                     with cuda_syncs_are_errors():
                         glu.packed_silu_mul_bwd_nvfp4_lora(x, dy, fw, handoff, gu_scale=sc)
     if torch.cuda.get_device_capability() == (12, 0):
-        compiled = kernels[2].device_caches[torch.cuda.current_device()][0].values()
-        assert len(compiled) >= 8 and all(c.n_spills == 0 for c in compiled)
+        assert_cached_zero_spills(kernels[2], min_compiled=8)
     zeros = partial(torch.zeros, device="cuda")
     dy, gs, dgu = zeros(128, 128, dtype=BF16), torch.ones((), device="cuda"), zeros(128, 256, dtype=BF16)
     q, sc, amax = zeros(128, 128, dtype=U8), zeros(2048, dtype=FP8), zeros((), dtype=torch.int32)
@@ -239,7 +237,7 @@ def run(ctx):
     checks = {}
     for fn in (_backward_ema, _autograd, _fused_lora_tiles, _fused_lora_autograd, _warmup_and_spills):
         record_check(checks, fn.__name__.lstrip("_"), fn)
-    return {"checks": checks, "metrics": {}}
+    return {"checks": checks}
 
 
 if __name__ == "__main__":

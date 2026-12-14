@@ -15,6 +15,7 @@ from halo.env import frozen_fp8_base_enabled, frozen_fp8_bwd_nvfp4_enabled, muse
 from halo.kernels.frozen_lora_linear import (
     FP8_E4M3_MAX,
     FP8_SCALE_EPS,
+    FP8_SUPPORTED_DTYPES,
     FrozenFP8Weight,
     fp8_weight_uses_nvfp4_bwd,
     pop_precomputed_grad_amax,
@@ -45,13 +46,12 @@ from halo.kernels.muse_glimmer_glu_nvfp4 import (
     prepare_nvfp4_ema_step,
 )
 
+MAX_FP8_GLU_BLOCK = 32768
 _MAX_SINGLE_BLOCK = 8192
 _DW_GROUPS = 256
 _QKVG_BWD_GROUPS = 512
 _SIGMOID_BLOCK = 1024
-_MAX_FP8_GLU_BLOCK = 32768
 _LOOPED_FP8_GLU_BLOCK = 8192
-_FP8_DTYPES = (torch.bfloat16, torch.float16)
 _FP8_E4M3_MAX_CONST = tl.constexpr(FP8_E4M3_MAX)
 _FP8_SCALE_EPS_CONST = tl.constexpr(FP8_SCALE_EPS)
 
@@ -69,7 +69,7 @@ def _can_save_fp8_norm_hat(x, w_post, n_cols: int, *, dtype=None, grad_enabled: 
     dt = x.dtype if dtype is None else dtype
     use_grad = torch.is_grad_enabled() if grad_enabled is None else grad_enabled
     n_rows = x.numel() // n_cols if n_cols > 0 else 0
-    ok = use_grad and not w_post.requires_grad and dt in _FP8_DTYPES and n_rows >= GLU_NVFP4_MIN_TOKENS
+    ok = use_grad and not w_post.requires_grad and dt in FP8_SUPPORTED_DTYPES and n_rows >= GLU_NVFP4_MIN_TOKENS
     return ok and x.is_cuda and frozen_fp8_base_enabled() and supports_frozen_fp8_device(x.device)
 
 
@@ -85,7 +85,13 @@ def can_fuse_norm_nvfp4_bwd(
     if fp8_weight is None or fp8_weight.out_features != n_cols or x.shape[:-1].numel() < min_tokens:
         return False
     ok_cols = 0 < n_cols <= _MAX_SINGLE_BLOCK and n_cols % 16 == 0
-    ok_x = x.is_cuda and is_plain_tensor(x) and x.dtype in _FP8_DTYPES and torch.is_grad_enabled() and x.requires_grad
+    ok_x = (
+        x.is_cuda
+        and is_plain_tensor(x)
+        and x.dtype in FP8_SUPPORTED_DTYPES
+        and torch.is_grad_enabled()
+        and x.requires_grad
+    )
     ok_w = not w_post.requires_grad and (w_pre is None or not w_pre.requires_grad)
     return (
         ok_cols and ok_x and ok_w and supports_frozen_nvfp4_device(x.device) and fp8_weight_uses_nvfp4_bwd(fp8_weight)
@@ -960,7 +966,7 @@ def qk_norm_rope(
 
 
 def can_fuse_qkvg_norm_rope_inplace(qkvg: torch.Tensor, cos, sin, *, head_dim: int, qk_scale_factor: float) -> bool:
-    ok_q = qkvg.ndim == 3 and qkvg.is_contiguous() and qkvg.dtype in _FP8_DTYPES and _can_run_triton(qkvg)
+    ok_q = qkvg.ndim == 3 and qkvg.is_contiguous() and qkvg.dtype in FP8_SUPPORTED_DTYPES and _can_run_triton(qkvg)
     if not (ok_q and 0 < head_dim <= 2048 and qk_scale_factor > 0.0):
         return False
     if cos is None and sin is None:
@@ -1287,8 +1293,8 @@ class _PackedSiluMul(torch.autograd.Function):
 
 
 def supports_fp8_saved_gate_up(gate_up: torch.Tensor) -> bool:
-    ok_dim = gate_up.ndim > 0 and gate_up.shape[-1] % 2 == 0 and 0 < gate_up.shape[-1] // 2 <= _MAX_FP8_GLU_BLOCK
-    return ok_dim and gate_up.dtype in _FP8_DTYPES and _can_run_triton(gate_up)
+    ok_dim = gate_up.ndim > 0 and gate_up.shape[-1] % 2 == 0 and 0 < gate_up.shape[-1] // 2 <= MAX_FP8_GLU_BLOCK
+    return ok_dim and gate_up.dtype in FP8_SUPPORTED_DTYPES and _can_run_triton(gate_up)
 
 
 def packed_silu_mul_fused(
@@ -1305,11 +1311,11 @@ def packed_silu_mul_fused(
         raise ValueError("packed_silu_mul_fused requires an even last dimension containing [gate | up]")
     if save_fp8_gu and (not emit_fp8 or not supports_fp8_saved_gate_up(gate_up)):
         raise ValueError(
-            "packed_silu_mul_fused with save_fp8_gu requires CUDA BF16/FP16 with gate/up width in [1, 32768]"
+            f"packed_silu_mul_fused with save_fp8_gu requires CUDA BF16/FP16 with gate/up width in [1, {MAX_FP8_GLU_BLOCK}]"
         )
     width = gate_up.shape[-1] // 2
     fuse_nvfp4 = nvfp4_weight if can_fuse_glu_nvfp4_bwd(gate_up, nvfp4_weight) else None
-    can_triton_fp8 = emit_fp8 and _can_run_triton(gate_up) and 0 < width <= _MAX_FP8_GLU_BLOCK
+    can_triton_fp8 = emit_fp8 and _can_run_triton(gate_up) and 0 < width <= MAX_FP8_GLU_BLOCK
     if not emit_bf16 and not can_triton_fp8:
         raise ValueError("emit_bf16=False requires Triton packed SiLU with emit_fp8=True")
     if precomputed_fp8 is not None:
@@ -1422,7 +1428,7 @@ def warm_muse_glimmer_kernels(model: nn.Module, *, text_cfg=None) -> None:
     qk_scale = float(getattr(tc, "qk_scale_factor", 1.0))
 
     for dt in warmup_dtypes:
-        fp8 = frozen_fp8_base_enabled() and dt in _FP8_DTYPES
+        fp8 = frozen_fp8_base_enabled() and dt in FP8_SUPPORTED_DTYPES
         zeros = partial(torch.zeros, device=device, dtype=dt, requires_grad=True)
         if 0 < hidden_size <= _MAX_SINGLE_BLOCK:
             _warm_norms(device, dt, norm_dtype, hidden_size, rms_eps, post_eps, fp8)

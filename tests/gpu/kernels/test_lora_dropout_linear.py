@@ -1,3 +1,4 @@
+#!/usr/bin/env python
 """CUDA LoRA parity, independent Philox mapping, transform reconstruction, spill and warmup checks."""
 
 from __future__ import annotations
@@ -19,34 +20,13 @@ from halo.kernels.lora_dropout_linear import fused_dropout_lora_a_dwa as dwa
 from halo.kernels.lora_dropout_linear import fused_dropout_lora_a_fwd as fwd
 from halo.kernels.muse_glimmer import packed_silu_mul_fused, packed_silu_mul_with_fp8_saved
 from tests.common.harness import gpu_test_main, record_check
+from tests.common.lora_dropout_reference import LORA_KERNELS, activation_cases, ref_mask
 from tests.common.numerics import fro_rel_err
 from tests.common.triton_inspection import after_warmup, assert_bytes, cuda_randn
 
 BF16, FP16, FP32, FP8 = torch.bfloat16, torch.float16, torch.float32, torch.float8_e4m3fn
 DTYPE_TOLS = ((FP32, 1e-5), (FP16, 2e-2), (BF16, 2.5e-2))
-_GROUPED = ld._lora_dropout_fwd_kernel, ld._lora_dropout_dwa_kernel, ld._lora_dropout_dx_kernel
-LORA_KERNELS = (*_GROUPED, ld._grouped_split_reduce_cast_kernel)
-
-
-@triton.jit
-def _ref_philox_mask_kernel(out, m: tl.int32, k: tl.int32, seed: tl.int64, offset: tl.int64, threshold: tl.int32):
-    rows, cols = tl.program_id(0) * 64 + tl.arange(0, 64), tl.program_id(1) * 64 + tl.arange(0, 64)
-    octet = (rows[:, None].to(tl.int64) + offset) * tl.cdiv(k, 8) + (cols[None, :] // 8).to(tl.int64)
-    a, b, c, d = tl.randint4x(seed, octet, n_rounds=7)
-    pair = (cols[None, :] % 8) // 2
-    word = tl.where(pair == 0, a, tl.where(pair == 1, b, tl.where(pair == 2, c, d))).to(tl.uint32, bitcast=True)
-    lane = tl.where(cols[None, :] % 2 == 0, word & 0xFFFF, word >> 16).to(tl.int32)
-    dest = out + rows[:, None].to(tl.int64) * k + cols[None, :]
-    tl.store(dest, (lane >= threshold).to(tl.float32), mask=(rows[:, None] < m) & (cols[None, :] < k))
-
-
-def ref_mask(m, k, p, seed, *, row_offset=0):
-    if not p:
-        return torch.ones((m, k), device="cuda", dtype=FP32)
-    out = torch.empty((m, k), device="cuda", dtype=FP32)
-    signed = (seed + (1 << 63)) % (1 << 64) - (1 << 63)
-    _ref_philox_mask_kernel[(triton.cdiv(m, 64), triton.cdiv(k, 64))](out, m, k, signed, row_offset, round(p * 65536))
-    return out
+_GROUPED = LORA_KERNELS[:3]
 
 
 @triton.jit
@@ -137,20 +117,6 @@ def _determinism_distribution_and_overflow():
     _close(fwd(x, [w], 0.3, [seed], row_offset=ro)[0], F.linear(xe, w), 1e-4, "i64 fwd")
     _close(dwa(x, [g], 0.3, [seed], row_offset=ro)[0], g.T @ xe, 1e-4, "i64 dwa")
     _close(ld.fused_dropout_lora_a_dx([g], [w], 0.3, [seed], row_offset=ro), (g @ w) * mask / 0.7, 1e-4, "i64 dx")
-
-
-def activation_cases(rand, m, k):
-    """FP32 references for LoRA activation reconstruction, including a strided attention gate."""
-    h, wn = rand(m, k, scale=0.5), rand(k, scale=0.2)
-    rstd = torch.rsqrt(h.float().square().mean(-1) + 1e-5)
-    gu = rand(m, 2 * k, scale=0.5)
-    g, u = gu.float().chunk(2, -1)
-    ao, gate = rand(m, k, scale=0.5), rand(m, 2 * k + 512, scale=0.5)[:, k + 512 :]
-    return (
-        (h.float() * rstd[:, None] * (1 + wn.float()), (ld.X_SRC_CENTERED_RMSNORM, h, wn, rstd)),
-        (g * g.sigmoid() * u, (ld.X_SRC_PACKED_SILU_MUL, gu)),
-        (ao.float() * gate.float().sigmoid(), (ld.X_SRC_SIGMOID_MUL, ao, gate)),
-    )
 
 
 def _transforms():

@@ -79,6 +79,7 @@ def _ce_chunk(logits, targets, loss, acc, softcap, needs_dx):
         return torch.autograd.grad(losses.sum(), x)[0].to(logits.dtype) if needs_dx else None
 
 
+@torch.no_grad()
 def warm_muse_head_ce(weight: torch.Tensor, softcap: float | None) -> None:
     """Warm the same direct Liger calls the frozen head makes, without packing its weights."""
     targets = torch.zeros(1, dtype=torch.long, device=weight.device)
@@ -181,8 +182,6 @@ def fused_muse_head_loss(
         return zero + (weight[:0].sum().float() if train_w else 0.0), zero.detach()
     if h.ndim == 3:
         h = (h[:, :-1] if shifted else h).reshape(-1, width)
-    if h.size(0) != targets.numel():
-        raise ValueError("Shifted target count does not match hidden rows.")
     if output_multiplier not in (None, 1.0):
         h = h * output_multiplier
     h, targets = h.to(dtype).contiguous(), targets.long().contiguous()

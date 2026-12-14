@@ -21,6 +21,7 @@ from halo.kernels.frozen_nvfp4_linear import (
     NVFP4_BWD_K_ALIGNMENT,
     NVFP4_DIM_ALIGNMENT,
     nvfp4_bwd_global_scale_from_fp8_scale,
+    nvfp4_max_nan,
     nvfp4_mm,
     nvfp4_mm_prequant,
     nvfp4_quantized_nbytes,
@@ -29,7 +30,6 @@ from halo.kernels.frozen_nvfp4_linear import (
     supports_frozen_nvfp4_device,
 )
 from halo.kernels.frozen_nvfp4_linear import cuda_device_capability as _cap
-from halo.kernels.frozen_nvfp4_linear import nvfp4_max_nan as max_nan_combine
 from halo.kernels.lora_dropout_linear import (
     X_SRC_IDENTITY,
     as_2d_row_major,
@@ -45,9 +45,10 @@ from halo.kernels.lora_dropout_linear import (
 FP8_E4M3_MAX = 448.0
 FP8_SCALE_EPS = 1e-12
 FP8_DIM_ALIGNMENT = 16
-FP8_MIN_CAPABILITY = (9, 0)
 FP8_SUPPORTED_DTYPES = (torch.bfloat16, torch.float16)
+CHUNKED_GLU_FWD_MIN_TOKENS = 2048
 
+_FP8_MIN_CAPABILITY = (9, 0)
 _MAX_SINGLE_PASS_COLS = 8192
 _LOOP_BLOCK_COLS = 2048
 _DEQUANT_BLOCK_K = 1024
@@ -55,6 +56,9 @@ _TRANSPOSE_BLOCK = 128
 
 _FP8_E4M3_MAX_CE = tl.constexpr(FP8_E4M3_MAX)
 _FP8_SCALE_EPS_CE = tl.constexpr(FP8_SCALE_EPS)
+
+_lora_b_handoff: ContextVar[list | None] = ContextVar("lora_b_handoff", default=None)
+_lora_b_fwd_consumer: ContextVar[object | None] = ContextVar("lora_b_fwd_consumer", default=None)
 
 
 class _PrecomputedGradCache:
@@ -88,8 +92,6 @@ class _PrecomputedGradCache:
 _precomputed_grad_amax = _PrecomputedGradCache()
 _precomputed_grad_nvfp4 = _PrecomputedGradCache()
 _precomputed_grad_fused_glu = _PrecomputedGradCache(broadcast=True)
-_lora_b_handoff: ContextVar[list | None] = ContextVar("lora_b_handoff", default=None)
-_lora_b_fwd_consumer: ContextVar[object | None] = ContextVar("lora_b_fwd_consumer", default=None)
 
 
 @contextmanager
@@ -172,7 +174,7 @@ def to_fp8_nan_preserving(vals):
 @triton.jit
 def quantize_fp8_row_values(values_f32):
     """Quantize one register-resident row, with zero in masked lanes, preserving NaNs."""
-    amax = tl.reduce(tl.abs(values_f32), axis=0, combine_fn=max_nan_combine)
+    amax = tl.reduce(tl.abs(values_f32), axis=0, combine_fn=nvfp4_max_nan)
     scale = tl.maximum(amax * (1.0 / _FP8_E4M3_MAX_CE), _FP8_SCALE_EPS_CE, propagate_nan=tl.PropagateNan.ALL)
     return to_fp8_nan_preserving(values_f32 * (1.0 / scale)), scale
 
@@ -202,7 +204,7 @@ def _rowwise_fp8_quant_impl(
             cols = start + tl.arange(0, BLOCK_K)
             v = _load_scaled_f32(x_row, ws, cols, cols < n_cols, HAS_WS)
             amax_acc = tl.maximum(amax_acc, tl.abs(v), propagate_nan=tl.PropagateNan.ALL)
-        amax = tl.reduce(amax_acc, axis=0, combine_fn=max_nan_combine)
+        amax = tl.reduce(amax_acc, axis=0, combine_fn=nvfp4_max_nan)
         scale = tl.maximum(amax * (1.0 / _FP8_E4M3_MAX_CE), _FP8_SCALE_EPS_CE, propagate_nan=tl.PropagateNan.ALL)
         inv_scale = 1.0 / scale
         tl.store(scale_ptr + row, scale)
@@ -257,7 +259,7 @@ def _dequant_rowwise_fp8_kernel(w_ptr, scale_ptr, out_ptr, n_cols, stride_w, str
 
 def supports_frozen_fp8_device(device: torch.device) -> bool:
     """True when ``device`` is a CUDA SM90+ GPU supporting row-wise ``torch._scaled_mm``."""
-    return device.type == "cuda" and _cap(device) >= FP8_MIN_CAPABILITY
+    return device.type == "cuda" and _cap(device) >= _FP8_MIN_CAPABILITY
 
 
 def supports_frozen_fp8_bwd_nvfp4(device: torch.device, out_features: int, in_features: int) -> bool:
@@ -422,7 +424,7 @@ class FrozenFP8Weight:
     def nvfp4_backward(self) -> tuple[Tensor, Tensor, Tensor]:
         """Read the cached payload or stream one conversion without retaining it."""
         return self.w_nvfp4_bwd_cache or quantize_bwd_from_fp8(
-            self.w_fp8, self.w_scale, out_dtype=self.orig_dtype, global_scale=self.nvfp4_bwd_global_scale
+            self.w_fp8, self.w_scale, global_scale=self.nvfp4_bwd_global_scale
         )
 
     def fp8_backward(self) -> Tensor:
@@ -678,7 +680,7 @@ def _linear_forward(ctx, x, base, specs, args, p=None):
         and out.is_cuda
         and out.dtype == torch.bfloat16
         and out.is_contiguous()
-        and out.shape[0] >= 2048
+        and out.shape[0] >= CHUNKED_GLU_FWD_MIN_TOKENS
         and specs[0][0] == 0
         and specs[0][1] == specs[1][0] == specs[1][1]
         and 2 * specs[0][1] == out.shape[1]

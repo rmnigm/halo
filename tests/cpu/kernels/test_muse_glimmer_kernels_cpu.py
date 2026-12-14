@@ -18,7 +18,6 @@ from halo import env
 from halo.kernels import frozen_lora_linear as fl
 from halo.kernels import lora_dropout_linear as lora
 from halo.kernels import muse_glimmer as mk
-from halo.kernels.muse_glimmer_head import _SPARSE_COMPACTION_MIN_TOKENS
 from halo.models import packed_lora as pl
 from halo.models.families import muse_glimmer as mg
 from tests.common import muse_glimmer_fixtures as fx
@@ -253,7 +252,7 @@ def test_warmup_and_env():
         for raw in ("", "0", "1"):
             with env.env_pinned("HALO_" + fn.__name__.removesuffix("_enabled").upper(), raw):
                 assert fn() is (raw != "0")
-    assert env.DEFAULT_SELECTIVE_GC_BUDGET_FRACTION == 0.9 and _SPARSE_COMPACTION_MIN_TOKENS == 2048
+    assert env.DEFAULT_SELECTIVE_GC_BUDGET_FRACTION == 0.9
 
 
 @pytest.mark.parametrize("consumer", [None, object()])

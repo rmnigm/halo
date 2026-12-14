@@ -647,7 +647,7 @@ def test_a_composite_whose_every_sub_model_takes_flash_keeps_it():
         (10, None, "flash_attention_4"),
     ],
 )
-def test_blackwell_flash_detection_and_live_sinks(major, failure, expected, monkeypatch):
+def test_blackwell_flash_detection(major, failure, expected, monkeypatch):
     def kernel(impl, varlen=True):
         if failure and impl == "flash_attention_2":
             raise failure
@@ -663,15 +663,20 @@ def test_blackwell_flash_detection_and_live_sinks(major, failure, expected, monk
             assert warn.called and "ABI mismatch" in warn.call_args.args[0]
         else:
             warn.assert_not_called()
-    if expected == "flash_attention_2":
-        dims = {"num_hidden_layers": 1, "hidden_size": 64, "intermediate_size": 128}
-        dims.update(num_attention_heads=4, num_key_value_heads=2)
-        qwen, sinks = Qwen3Config(**dims), CONFIG_MAPPING["gpt_oss"](**dims, head_dim=16)
-        resolve, policy = attention_mod.resolve_attn_implementation, SinksPolicy.NEUTRALIZED
-        assert resolve(qwen, None, torch.bfloat16, sinks_policy=policy) == expected
-        assert resolve(qwen, "flash_attention_4", torch.bfloat16, sinks_policy=policy) == "flash_attention_4"
-        assert resolve(sinks, None, torch.bfloat16, sinks_policy=SinksPolicy.LIVE) == "flex_attention"
-        assert resolve(sinks, None, torch.bfloat16, sinks_policy=policy) == expected
+
+
+def test_sm120_resolve_keeps_explicit_fa4_and_routes_live_sinks_to_flex(monkeypatch):
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "get_device_capability", lambda *a, **kw: (12, 0))
+    monkeypatch.setattr(attention_mod, "flash_kernel", lambda impl, varlen=True: object())
+    dims = {"num_hidden_layers": 1, "hidden_size": 64, "intermediate_size": 128}
+    dims.update(num_attention_heads=4, num_key_value_heads=2)
+    qwen, sinks = Qwen3Config(**dims), CONFIG_MAPPING["gpt_oss"](**dims, head_dim=16)
+    resolve, policy = attention_mod.resolve_attn_implementation, SinksPolicy.NEUTRALIZED
+    assert resolve(qwen, None, torch.bfloat16, sinks_policy=policy) == "flash_attention_2"
+    assert resolve(qwen, "flash_attention_4", torch.bfloat16, sinks_policy=policy) == "flash_attention_4"
+    assert resolve(sinks, None, torch.bfloat16, sinks_policy=SinksPolicy.LIVE) == "flex_attention"
+    assert resolve(sinks, None, torch.bfloat16, sinks_policy=policy) == "flash_attention_2"
 
 
 if __name__ == "__main__":

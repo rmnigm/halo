@@ -26,16 +26,16 @@ This submission accelerates single-GPU LoRA SFT on `meta-models/Muse-Glimmer-30B
 
 Measured by official 3-repeat `compare.py run muse-glimmer-30b-sft-lora-1gpu --base db5cca3f2f529557a50dc9c76d116469dfbbdb32` on `1× NVIDIA RTX 6000 PRO` (`competition/artifacts/opt-meta/result.json`, `verdict.pass = true`, all 7 checks passed on every repeat: `finite_loss`, `batch_digests`, `order`, `data`, `step1_loss`, `loss_band`, `loss_mean`):
 
-- **Headline (geometric mean over 7 base-passing points):** `1,348.8 → 5,390.7 tokens/s/GPU` (**`3.997×`**, `+299.7%`, all 7 points outside noise)
-- `seq 1k, batch 1`: `1,351.0 → 4,815.0` (`3.564×`, peak `61.0 → 52.8 GiB`)
-- `seq 1k, batch 8`: `1,353.7 → 5,791.5` (`4.278×`, peak `84.7 → 81.5 GiB`)
-- `seq 2k, batch 1`: `1,479.4 → 5,402.8` (`3.652×`, peak `64.4 → 53.6 GiB`)
-- `seq 2k, batch 5`: `1,313.6 → 5,583.2` (`4.250×`, peak `91.5 → 85.2 GiB`)
-- `seq 4k, batch 1`: `1,334.5 → 5,494.4` (`4.117×`, peak `71.2 → 62.5 GiB`)
-- `seq 4k, batch 2`: `1,322.4 → 5,441.8` (`4.115×`, peak `84.7 → 81.5 GiB`)
-- `seq 8k, batch 1`: `1,294.9 → 5,259.3` (`4.061×`, peak `84.7 → 81.5 GiB`)
-- `seq 16k, batch 1`: `OOM → 4,262.4` (unlocked, peak `84.9 GiB`)
-- `seq 32k, batch 1`: `OOM → 2,758.0` (unlocked, peak `84.3 GiB`)
+- **Headline (geometric mean over 7 base-passing points):** `1,372.7 → 5,415.5 tokens/s/GPU` (**`3.945×`**, `+294.5%`, all 7 points outside noise)
+- `seq 1k, batch 1`: `1,445.0 → 4,912.2` (`3.399×`, peak `61.0 → 52.8 GiB`)
+- `seq 1k, batch 8`: `1,362.2 → 5,794.9` (`4.254×`, peak `84.7 → 81.5 GiB`)
+- `seq 2k, batch 1`: `1,512.0 → 5,460.6` (`3.612×`, peak `64.4 → 53.6 GiB`)
+- `seq 2k, batch 5`: `1,319.5 → 5,572.6` (`4.223×`, peak `91.5 → 85.2 GiB`)
+- `seq 4k, batch 1`: `1,348.7 → 5,509.4` (`4.085×`, peak `71.2 → 62.5 GiB`)
+- `seq 4k, batch 2`: `1,331.9 → 5,438.6` (`4.083×`, peak `84.7 → 81.5 GiB`)
+- `seq 8k, batch 1`: `1,302.2 → 5,263.0` (`4.042×`, peak `84.7 → 81.5 GiB`)
+- `seq 16k, batch 1`: `OOM → 4,256.4` (unlocked, peak `84.9 GiB`)
+- `seq 32k, batch 1`: `OOM → 2,751.2` (unlocked, peak `84.3 GiB`)
 
 ## How to reproduce
 
@@ -51,7 +51,7 @@ python scripts/benchmarks/reference/compare.py run muse-glimmer-30b-sft-lora-1gp
 
 - GPUs: 1 (`RTX 6000 PRO`)
 - Config: `scripts/benchmarks/reference/configs/muse-glimmer-30b-sft-lora-1gpu.yaml`
-- Wall-clock minutes: ~2 minutes per `compare.py measure --point 4096x1` launch (~169 minutes for the full 9-point 3-repeat `compare.py run`).
+- Wall-clock minutes: ~2 minutes per `compare.py measure --point 4096x1` launch (~144 minutes for the full 9-point 3-repeat `compare.py run`).
 
 ## What it builds on
 

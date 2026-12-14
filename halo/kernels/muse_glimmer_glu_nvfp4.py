@@ -357,6 +357,7 @@ def packed_silu_mul_bwd_nvfp4_lora(
     return payload, (dha_g.to(dtype), dwb_g.to(dtg)), (dha_u.to(dtype), dwb_u.to(dtu))
 
 
+@torch.no_grad()
 def warm_muse_glimmer_glu_nvfp4_kernels(model: nn.Module) -> None:
     if not (muse_glimmer_kernels_enabled() and fused_glu_enabled()):
         return

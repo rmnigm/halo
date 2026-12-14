@@ -106,7 +106,8 @@ def test_precomputed_grad_handoff_and_mlp_dispatch(monkeypatch):
         assert glu.can_fuse_glu_nvfp4_bwd(x, fw) is (m >= 2048)
 
 
-def test_fused_glu_capture_and_broadcast_backward():
+def test_fused_glu_capture_and_broadcast_backward(monkeypatch):
+    monkeypatch.setattr(fl._precomputed_grad_fused_glu, "_entries", {})
     torch.manual_seed(113)
     fw = fl.FrozenFP8Weight.from_tensor(torch.randn(128, 128, dtype=BF16))
     fw.w_nvfp4_bwd_cache = quantize_bwd_from_fp8(fw.w_fp8, fw.w_scale)
@@ -185,10 +186,18 @@ def test_sm120_spill_and_register_budget(tmp_path, fp8, emit):
     if emit:
         assert "cvt.rn.satfinite.e2m1x2.f32" in ptx and "div.rn.f32" in ptx
     assert_no_spills(ptx, tmp_path, max_regs=104)
-    if not fp8:
-        ce = {"FLOOR": glu.NVFP4_GLOBAL_SCALE_FLOOR, "ZERO_FALLBACK": glu._EMA_ZERO_FALLBACK_SCALE}
-        ce.update(DIVISOR=glu._EMA_GLOBAL_SCALE_DIVISOR, DECAY=glu._EMA_DECAY, INIT=emit)
-        compile_ptx(glu._advance_amax_ema_kernel, 120, ("*fp32",) * 2, ce, num_warps=1)
+
+
+@pytest.mark.parametrize("init", [False, True])
+def test_sm120_advance_amax_ema_compiles(init):
+    ce = {
+        "FLOOR": glu.NVFP4_GLOBAL_SCALE_FLOOR,
+        "ZERO_FALLBACK": glu._EMA_ZERO_FALLBACK_SCALE,
+        "DIVISOR": glu._EMA_GLOBAL_SCALE_DIVISOR,
+        "DECAY": glu._EMA_DECAY,
+        "INIT": init,
+    }
+    compile_ptx(glu._advance_amax_ema_kernel, 120, ("*fp32",) * 2, ce, num_warps=1)
 
 
 if __name__ == "__main__":

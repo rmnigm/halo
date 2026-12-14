@@ -193,7 +193,7 @@ def _scale_from_amax(amax: Tensor, divisor: float) -> Tensor:
     return (amax / divisor).clamp_min(NVFP4_GLOBAL_SCALE_FLOOR)
 
 
-def nvfp4_global_scale(amax: Tensor) -> Tensor:
+def _nvfp4_global_scale(amax: Tensor) -> Tensor:
     """Derive a 0-d FP32 NVFP4 global scale from a tensor ``amax`` without host sync."""
     return _scale_from_amax(amax, _GLOBAL_SCALE_DIVISOR)
 
@@ -229,7 +229,9 @@ def _dequantize_eager(q: Tensor, scales: Tensor, global_scale: Tensor) -> Tensor
     return (vals.reshape(rows, cols // 16, 16) * logical.unsqueeze(-1) * global_scale).reshape(rows, cols)
 
 
-def allocate_nvfp4_payload(n_rows, n_cols, device, *, zero_scales=False):
+def allocate_nvfp4_payload(
+    n_rows: int, n_cols: int, device: torch.device, *, zero_scales: bool = False
+) -> tuple[Tensor, Tensor, int]:
     """Allocate packed codes, swizzled scales and report K tiles. Zero padding for partial producer grids."""
     mt, kt = _scale_tiles(n_rows, n_cols // 16)
     codes = torch.empty((n_rows, n_cols // 2), device=device, dtype=torch.uint8)
@@ -249,21 +251,26 @@ def _require_nvfp4_cuda(device: torch.device) -> None:
         raise ValueError("NVFP4 quantization requires CUDA SM100+ and PyTorch with float4_e2m1fn_x2/scaled_mm.")
 
 
+def _require_f32_scalar(value: Tensor, device: torch.device, message: str) -> None:
+    if value.ndim != 0 or value.dtype != torch.float32 or value.device != device:
+        raise ValueError(message)
+
+
 def quantize_nvfp4_swizzled(x_2d: Tensor, *, amax: Tensor | None = None) -> tuple[Tensor, Tensor, Tensor]:
     """Quantize ``[M, K]``, K divisible by 16, optionally reusing its float32 scalar absolute maximum."""
     if x_2d.ndim != 2 or x_2d.shape[1] == 0 or x_2d.shape[1] % 16:
         raise ValueError("NVFP4 quantization requires a 2D matrix with positive K divisible by 16.")
     if x_2d.dtype not in (torch.bfloat16, torch.float16, torch.float32):
         raise ValueError("NVFP4 quantization requires bfloat16, float16 or float32 input.")
-    if amax is not None and (amax.dtype != torch.float32 or amax.ndim != 0 or amax.device != x_2d.device):
-        raise ValueError("NVFP4 amax must be a float32 scalar on the input device.")
+    if amax is not None:
+        _require_f32_scalar(amax, x_2d.device, "NVFP4 amax must be a float32 scalar on the input device.")
     m, k = x_2d.shape
     amax_f32 = nvfp4_abs_amax(x_2d) if amax is None else amax.detach()
     if m and not x_2d.is_cuda:
-        return _quantize_eager(x_2d, nvfp4_global_scale(amax_f32))
+        return _quantize_eager(x_2d, _nvfp4_global_scale(amax_f32))
     q, scales, kt = allocate_nvfp4_payload(m, k, x_2d.device)
     if not m:
-        return q.view(torch.float4_e2m1fn_x2), scales, nvfp4_global_scale(amax_f32)
+        return q.view(torch.float4_e2m1fn_x2), scales, _nvfp4_global_scale(amax_f32)
     _require_nvfp4_cuda(x_2d.device)
     global_scale = torch.empty_like(amax_f32)
     grid = (triton.cdiv(m, 128) * 128 // (_QUANT_BLOCKS // 4), kt)
@@ -276,7 +283,7 @@ def quantize_nvfp4_swizzled(x_2d: Tensor, *, amax: Tensor | None = None) -> tupl
 
 @torch.no_grad()
 def quantize_bwd_from_fp8(
-    w_fp8: Tensor, w_scale: Tensor, *, out_dtype: torch.dtype = torch.bfloat16, global_scale: Tensor | None = None
+    w_fp8: Tensor, w_scale: Tensor, *, global_scale: Tensor | None = None
 ) -> tuple[Tensor, Tensor, Tensor]:
     """Quantize transposed row-wise FP8 weight ``(w_fp8 * w_scale).T`` ``[K, N]`` to NVFP4 in one CUDA pass."""
     if w_fp8.ndim != 2 or not w_fp8.numel() or w_fp8.shape[0] % 16:
@@ -284,13 +291,13 @@ def quantize_bwd_from_fp8(
     n, k = w_fp8.shape
     if w_scale.numel() != n:
         raise ValueError(f"Expected w_scale with {n} elements, got {w_scale.numel()}.")
-    if out_dtype not in (torch.bfloat16, torch.float16, torch.float32):
-        raise ValueError("quantize_bwd_from_fp8 requires bfloat16, float16 or float32 out_dtype.")
     w_2d = w_fp8.contiguous()
-    if global_scale is not None and (
-        global_scale.ndim != 0 or global_scale.dtype != torch.float32 or global_scale.device != w_2d.device
-    ):
-        raise ValueError("quantize_bwd_from_fp8 requires global_scale to be a 0-d float32 tensor on w_fp8's device.")
+    if global_scale is not None:
+        _require_f32_scalar(
+            global_scale,
+            w_2d.device,
+            "quantize_bwd_from_fp8 requires global_scale to be a 0-d float32 tensor on w_fp8's device.",
+        )
     s_1d = w_scale.reshape(-1).to(device=w_2d.device, dtype=torch.float32).contiguous()
     gs = nvfp4_bwd_global_scale_from_fp8_scale(s_1d) if global_scale is None else global_scale
     if w_2d.is_cuda:
@@ -359,8 +366,6 @@ def nvfp4_warmup_types(model: nn.Module):
 def warm_frozen_nvfp4_kernels(model: nn.Module) -> None:
     for device, dtype in nvfp4_warmup_types(model):
         x = torch.zeros((128, 128), device=device, dtype=dtype)
-        payload = quantize_bwd_from_fp8(
-            x.to(torch.float8_e4m3fn), x.new_ones((128,), dtype=torch.float32), out_dtype=dtype
-        )
+        payload = quantize_bwd_from_fp8(x.to(torch.float8_e4m3fn), x.new_ones((128,), dtype=torch.float32))
         nvfp4_mm(x, *payload)
-        nvfp4_global_scale(nvfp4_abs_amax(x[:, ::2]))
+        _nvfp4_global_scale(nvfp4_abs_amax(x[:, ::2]))

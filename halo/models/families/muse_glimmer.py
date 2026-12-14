@@ -16,6 +16,7 @@ from transformers.models.muse_glimmer import modeling_muse_glimmer
 from halo.env import frozen_fp8_base_enabled, muse_glimmer_kernels_enabled
 from halo.kernels import lora_dropout_linear as lora
 from halo.kernels.frozen_lora_linear import (
+    CHUNKED_GLU_FWD_MIN_TOKENS,
     FrozenFP8Weight,
     capture_lora_b_handoff,
     fp8_weight_uses_nvfp4_bwd,
@@ -25,7 +26,7 @@ from halo.kernels.frozen_lora_linear import (
 from halo.kernels.frozen_nvfp4_linear import warm_frozen_nvfp4_kernels
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled, is_silu_activation
 from halo.kernels.muse_glimmer import (
-    _MAX_FP8_GLU_BLOCK,
+    MAX_FP8_GLU_BLOCK,
     can_fuse_qkvg_norm_rope_inplace,
     centered_rms_norm,
     centered_rms_norm_with_fp8,
@@ -73,6 +74,8 @@ _PACKED_OUT_ATTR = "_halo_packed_o_w"
 _PENDING_ATTR = "_halo_pending_projection"
 _MLP_CLASS_NAMES = ("MuseGlimmerTextMLP", "MuseGlimmerMLP")
 _SANDWICH_NORM_ATTRS = ("post_attention_layernorm", "pre_feedforward_layernorm", "post_feedforward_layernorm")
+_VARLEN_KEYS = frozenset(("cu_seq_lens_q", "cu_seq_lens_k", "max_length_q", "max_length_k"))
+_GRAPH_OPT_KEYS = frozenset(("output_attentions", "output_hidden_states", "return_dict"))
 _SILU_GLU = GluCombine.silu()
 
 
@@ -205,13 +208,12 @@ def _patch_mlp() -> bool:
         if (
             fused_glu_enabled()
             and torch.is_grad_enabled()
-            and x.is_cuda
             and x.dtype == torch.bfloat16
             and x.ndim >= 2
             and gw
             and gw == getattr(self.up_proj, "out_features", 0)
-            and gw <= _MAX_FP8_GLU_BLOCK
-            and x.numel() // x.shape[-1] >= 2048
+            and gw <= MAX_FP8_GLU_BLOCK
+            and x.numel() // x.shape[-1] >= CHUNKED_GLU_FWD_MIN_TOKENS
         ):
             probe = x.new_empty((1,)).expand((*x.shape[:-1], gw))
             down_info = _resolve_fp8_consumer(self, _PACKED_DOWN_ATTR, (self.down_proj,), probe)
@@ -234,16 +236,19 @@ def _patch_mlp() -> bool:
             hidden = _SILU_GLU.packed(gu)
         else:
             width = gu.size(-1) // 2
-            if fp8_only_resolved is None:
-                probe = gu[..., :width]
-                info = _resolve_fp8_consumer(self, _PACKED_DOWN_ATTR, (self.down_proj,), probe)
-                save = info is not None and torch.is_grad_enabled() and supports_fp8_saved_gate_up(gu)
-                fp8_only = _use_fp8_only(info, probe, eligible=save and _can_accept_x_source(self))
-                del probe
-            else:
-                info = down_info
-                save = info is not None and torch.is_grad_enabled() and supports_fp8_saved_gate_up(gu)
-                fp8_only = bool(fp8_only_resolved and save)
+            probe = gu[..., :width] if fp8_only_resolved is None else None
+            info = (
+                _resolve_fp8_consumer(self, _PACKED_DOWN_ATTR, (self.down_proj,), probe)
+                if probe is not None
+                else down_info
+            )
+            save = info is not None and torch.is_grad_enabled() and supports_fp8_saved_gate_up(gu)
+            fp8_only = (
+                _use_fp8_only(info, probe, eligible=save and _can_accept_x_source(self))
+                if probe is not None
+                else bool(fp8_only_resolved and save)
+            )
+            del probe
             weight = _resolve_glu_nvfp4_weight(self, width)
             hidden, fp8, saved = packed_silu_mul_fused(
                 gu,
@@ -292,6 +297,8 @@ def _project_qkvg(attn, x, position_embeddings, bshd, pending):
     projs = (attn.q_proj, attn.k_proj, attn.v_proj, attn.gate_proj)
     info = pending.pop("packed_info", None) or resolve_packable_projections(attn, _PACKED_ATTN_ATTR, projs, x)
     if info is None:
+        if pending.get("prequant_fp8") is not None:
+            raise ValueError("prequant_fp8 requires an eligible frozen FP8 projection group.")
         q, k, v, gate = (proj(x) for proj in projs)
     else:
         base, dims, flags = info
@@ -457,21 +464,13 @@ def _mlp_input_and_forward(layer, residual, attn_out, post, pre):
     return mid, _call_with_x_source(mlp, info, payload, x)
 
 
-def run_sandwich_decoder_block(
-    layer: nn.Module,
-    hidden_states: torch.Tensor,
-    *,
-    attn_kwargs: dict,
-    post_attn_norm_attr: str = _SANDWICH_NORM_ATTRS[0],
-    pre_mlp_norm_attr: str = _SANDWICH_NORM_ATTRS[1],
-    post_mlp_norm_attr: str = _SANDWICH_NORM_ATTRS[2],
-) -> torch.Tensor:
+def run_sandwich_decoder_block(layer: nn.Module, hidden_states: torch.Tensor, *, attn_kwargs: dict) -> torch.Tensor:
     attn_out, residual = _attention_input_and_forward(layer, hidden_states, attn_kwargs, return_skip=True)
     mid, mlp_out = _mlp_input_and_forward(
-        layer, residual, attn_out, getattr(layer, post_attn_norm_attr), getattr(layer, pre_mlp_norm_attr)
+        layer, residual, attn_out, layer.post_attention_layernorm, layer.pre_feedforward_layernorm
     )
     del attn_out, residual
-    post = getattr(layer, post_mlp_norm_attr)
+    post = layer.post_feedforward_layernorm
     weight = _nvfp4_weight(getattr(layer.mlp, _PACKED_DOWN_ATTR, None))
     return fused_post_norm_add(
         mlp_out, mid, post.weight, _norm_epsilon(post), emit_grad_amax=weight is not None, nvfp4_weight=weight
@@ -521,10 +520,6 @@ def _patch_decoder_layer() -> bool:
         return run_sandwich_decoder_block(self, hidden_states, attn_kwargs=kw)
 
     return _install_patch(cls, forward)
-
-
-_VARLEN_KEYS = frozenset(("cu_seq_lens_q", "cu_seq_lens_k", "max_length_q", "max_length_k"))
-_GRAPH_OPT_KEYS = frozenset(("output_attentions", "output_hidden_states", "return_dict"))
 
 
 def _is_dense_unpadded_batch(
@@ -609,7 +604,7 @@ def _patch_text_model() -> bool:
         ):
             dense, graph_kw = _is_dense_unpadded_batch(inputs_embeds, attention_mask, position_ids, kw)
             if dense:
-                hidden = graphed_decoder(self, inputs_embeds, graph_kw, dense=True)
+                hidden = graphed_decoder(self, inputs_embeds, graph_kw, checked=True)
                 if hidden is not None:
                     return BaseModelOutputWithPast(last_hidden_state=hidden)
                 return original(

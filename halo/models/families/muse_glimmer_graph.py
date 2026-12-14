@@ -22,6 +22,18 @@ _topology_version = 0
 _topology_hooks_installed = False
 
 
+@dataclass(slots=True)
+class _Topology:
+    version: int
+    hook_dicts: tuple[dict, ...]
+    params: tuple[torch.nn.Parameter, ...]
+    param_checks: tuple[tuple[torch.nn.Parameter, int, torch.Size, tuple[int, ...], torch.dtype, bool], ...]
+    weights: tuple
+    weight_checks: tuple[tuple[object, int, bool, int, int, int], ...]
+    env_key: tuple[torch.dtype | None, bool, bool]
+    identity_key: tuple
+
+
 def _bump_topology_version(*_args) -> None:
     global _topology_version
     _topology_version += 1
@@ -42,18 +54,6 @@ def _env_key():
         frozen_fp8_base_enabled(),
         frozen_fp8_bwd_nvfp4_enabled(),
     )
-
-
-@dataclass(slots=True)
-class _Topology:
-    version: int
-    hook_dicts: tuple[dict, ...]
-    params: tuple[torch.nn.Parameter, ...]
-    param_checks: tuple[tuple[torch.nn.Parameter, int, torch.Size, tuple[int, ...], torch.dtype, bool], ...]
-    weights: tuple
-    weight_checks: tuple[tuple[object, int, bool, int, int, int], ...]
-    env_key: tuple[torch.dtype | None, bool, bool]
-    identity_key: tuple
 
 
 def _collect_hook_dicts(model) -> tuple[dict, ...]:
@@ -238,7 +238,7 @@ def _has_any_hooks(model, state: _DecoderGraph | None) -> bool:
     )
 
 
-def _eligible(model, h, kw, state: _DecoderGraph | None = None):
+def _is_graph_eligible(model, h, kw, state: _DecoderGraph | None = None):
     return (
         model.training
         and torch.is_grad_enabled()
@@ -269,15 +269,15 @@ def can_graph_decoder(model, h, kw) -> bool:
     state = _graphs.get(model)
     if state is None and model in _graphs:
         return False
-    return _eligible(model, h, kw, state)
+    return _is_graph_eligible(model, h, kw, state)
 
 
-def graphed_decoder(model, h, kw, *, dense: bool):
+def graphed_decoder(model, h, kw, *, checked: bool = False):
     """Return the replayed hidden states, or None to run the original forward."""
     state = _graphs.get(model)
     if state is None and model in _graphs:
         return None
-    if not dense or not _eligible(model, h, kw, state):
+    if not checked and not _is_graph_eligible(model, h, kw, state):
         _graphs.pop(model, None)
         return None
     signature = (h.shape, h.dtype, h.device, h.requires_grad, torch.cuda.current_stream(h.device))

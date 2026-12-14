@@ -17,6 +17,7 @@ from halo.optimizers.adamw_bf16 import AdamWBF16
 from halo.trainers.distributed_trainer import DistributedTrainerMixin
 from halo.trainers.parallelism import grad_clipping
 from halo.trainers.sft import DistributedSFTTrainer
+from tests.common.models import TINY_QWEN3_CONFIG
 from tests.common.offline_grpo import OFFLINE_VOCAB, make_offline_tokenizer
 from tests.common.parallelism import make_parallelism_config
 
@@ -124,8 +125,18 @@ def test_clip_sees_late_gradients_after_first_parameter(cpu_accelerator, replace
 def test_sft_trainer_1gpu_dense_defers_clip_and_skips_nonfinite_steps(tmp_path):
     torch.manual_seed(0)
     vocab = len(OFFLINE_VOCAB)
-    dims = {"hidden_size": 32, "intermediate_size": 64, "num_hidden_layers": 2, "num_attention_heads": 4}
-    cfg = Qwen3Config(**dims, num_key_value_heads=2, head_dim=8, vocab_size=vocab, pad_token_id=0, eos_token_id=1)
+    cfg = Qwen3Config(
+        **{
+            **TINY_QWEN3_CONFIG,
+            "hidden_size": 32,
+            "intermediate_size": 64,
+            "num_hidden_layers": 2,
+            "head_dim": 8,
+            "vocab_size": vocab,
+            "pad_token_id": 0,
+            "eos_token_id": 1,
+        }
+    )
     model = Qwen3ForCausalLM(cfg)
     rows = [[3 + (i + j) % (vocab - 3) for j in range(16)] for i in range(16)]
     run = {"output_dir": str(tmp_path), "use_cpu": True, "bf16": False, "max_steps": 4, "max_grad_norm": 0.25}

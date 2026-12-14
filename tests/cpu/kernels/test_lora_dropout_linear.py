@@ -10,6 +10,7 @@ import torch.nn.functional as F
 import triton
 
 from halo.kernels import lora_dropout_linear as ld
+from tests.common.fake_cuda import CudaLike
 from tests.common.triton_inspection import assert_no_spills, compile_ptx
 
 BF16, FP16, FP32, FP8 = torch.bfloat16, torch.float16, torch.float32, torch.float8_e4m3fn
@@ -17,12 +18,8 @@ _FWD, _DWA, _DX = ld._lora_dropout_fwd_kernel, ld._lora_dropout_dwa_kernel, ld._
 _SOURCES = (ld.X_SRC_CENTERED_RMSNORM, ld.X_SRC_PACKED_SILU_MUL, ld.X_SRC_SIGMOID_MUL, ld.X_SRC_PACKED_SILU_MUL_FP8)
 
 
-class _ReportsCuda(torch.Tensor):
-    is_cuda = True
-
-
 def _cuda(*shape, dt=BF16):
-    return torch.empty(shape, dtype=dt).as_subclass(_ReportsCuda)
+    return torch.empty(shape, dtype=dt).as_subclass(CudaLike)
 
 
 def test_support_dx_boundaries_and_fp8_sources(monkeypatch):
@@ -159,11 +156,6 @@ def test_sm120_vectorization_and_spills(tmp_path, fn, xt, large, n):
     assert_no_spills(ptx, tmp_path)
 
 
-def test_sm120_unsplit_fp8_dwa_spills(tmp_path):
-    ptx = _compile(_DWA, 120, 1, flag=False, xt=ld.X_SRC_PACKED_SILU_MUL_FP8, aligned=True)
-    assert_no_spills(ptx, tmp_path)
-
-
 @pytest.mark.parametrize("n", (1, 2, 3))
 def test_sm120_fp8_forward_spills(tmp_path, n):
     for dt, split, drop in product((BF16, FP16), (False, True), (False, True)):
@@ -171,13 +163,19 @@ def test_sm120_fp8_forward_spills(tmp_path, n):
         assert_no_spills(ptx, tmp_path)
 
 
-def test_sm120_unsplit_register_pressure(tmp_path):
-    for n, rank, drop in ((3, 16, False), (1, 32, True)):
-        ptx = _compile(_FWD, 120, n, rank=rank, drop=drop, aligned=True, fp8=True, flag=False)
-        assert_no_spills(ptx, tmp_path)
-    for n, dt, xt in ((2, BF16, ld.X_SRC_CENTERED_RMSNORM), (1, FP16, ld.X_SRC_SIGMOID_MUL)):
-        ptx = _compile(_DWA, 120, n, dt, xt=xt, drop=False, aligned=True, flag=False)
-        assert_no_spills(ptx, tmp_path)
+@pytest.mark.parametrize(
+    "kernel,n,dt,kwargs",
+    [
+        (_DWA, 1, BF16, {"xt": ld.X_SRC_PACKED_SILU_MUL_FP8}),
+        (_FWD, 3, BF16, {"rank": 16, "drop": False, "fp8": True}),
+        (_FWD, 1, BF16, {"rank": 32, "drop": True, "fp8": True}),
+        (_DWA, 2, BF16, {"xt": ld.X_SRC_CENTERED_RMSNORM, "drop": False}),
+        (_DWA, 1, FP16, {"xt": ld.X_SRC_SIGMOID_MUL, "drop": False}),
+    ],
+)
+def test_sm120_unsplit_register_pressure(tmp_path, kernel, n, dt, kwargs):
+    ptx = _compile(kernel, 120, n, dt, flag=False, aligned=True, **kwargs)
+    assert_no_spills(ptx, tmp_path)
 
 
 def test_specialization_and_warmup(monkeypatch):

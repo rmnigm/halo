@@ -148,36 +148,41 @@ def test_factory_guards(monkeypatch):
     assert not installed()
 
 
-@pytest.mark.parametrize("width", [64, 128])
-def test_backward_cache_headroom(width, monkeypatch):
-    assert gc.FP8_COL_CACHE_SAFETY_RESERVE_BYTES == GIB
+def _pack_first_mlp_fp8(width: int):
     model = _model(width).bfloat16()
     mlp, x = plan.plan_layers(model)[0].mlp, torch.randn(1, 4, width, dtype=torch.bfloat16)
     projs = mlp.gate_proj.requires_grad_(False), mlp.up_proj.requires_grad_(False)
     base, *_ = resolve_packable_projections(mlp, "_halo_packed_gate_up_w", projs, x, require_cuda=False, use_fp8=True)
     assert isinstance(base, FrozenQuantizedPackedBase)
-    fw = base.weight
-    if width == 64:
-        cb = Callback(max_tokens=16, budget_fraction=1.0, total_device_bytes=4 * GIB, reader=_reader())
-        _train(model, cb, 2)
-        assert cb.cached_fp8_col_count == 1 and fw.w_col_cache is not None
-        step = StepMemory(50000, 45000, 50000, 10000, 1000, 50000, 0)
-        threshold = gc._predict_selective_peak(step, 8, set()) + GIB + fw.w_fp8.nbytes
-        cases = (threshold - 1, False, 0), (threshold, False, 1), (92000, True, 0)
-        baseline, attr = 40000, "w_col_cache"
-    else:
-        monkeypatch.setattr(fl, "supports_frozen_nvfp4_device", lambda d: True)
-        monkeypatch.setenv("HALO_FROZEN_FP8_BWD_NVFP4", "1")
-        assert fw.col_cache_bytes == fl.nvfp4_quantized_nbytes(128, 512)
-        step = StepMemory(*(int(n * GIB) for n in (40, 36, 40, 2.5, 0.1, 40, 0)))
-        cases = (int(48.5 * GIB), True, 1), (int(47.5 * GIB), True, 0)
-        baseline, attr = 30 * GIB, "w_nvfp4_bwd_cache"
-    for total, ckpt, cached in cases:
+    return model, base.weight
+
+
+def test_fp8_col_cache_headroom():
+    assert gc.FP8_COL_CACHE_SAFETY_RESERVE_BYTES == GIB
+    model, fw = _pack_first_mlp_fp8(64)
+    cb = Callback(max_tokens=16, budget_fraction=1.0, total_device_bytes=4 * GIB, reader=_reader())
+    _train(model, cb, 2)
+    assert cb.cached_fp8_col_count == 1 and fw.w_col_cache is not None
+    step = StepMemory(50000, 45000, 50000, 10000, 1000, 50000, 0)
+    threshold = gc._predict_selective_peak(step, 8, set()) + GIB + fw.w_fp8.nbytes
+    for total, ckpt, cached in ((threshold - 1, False, 0), (threshold, False, 1), (92000, True, 0)):
         fw.clear_col_major_cache()
-        cb = _probe(model, step, total, baseline)
+        cb = _probe(model, step, total, 40000)
         assert bool(cb.checkpointed_indices) == ckpt and cb.cached_fp8_col_count == cached
-        assert (getattr(fw, attr) is not None) == bool(cached)
-        assert width == 64 or (len(cb.checkpointed_indices) == 4 and cb.checkpointed_indices.isdisjoint({3, 7}))
+        assert (fw.w_col_cache is not None) == bool(cached)
+
+
+def test_nvfp4_bwd_cache_headroom(monkeypatch):
+    model, fw = _pack_first_mlp_fp8(128)
+    monkeypatch.setattr(fl, "supports_frozen_nvfp4_device", lambda d: True)
+    monkeypatch.setenv("HALO_FROZEN_FP8_BWD_NVFP4", "1")
+    assert fw.col_cache_bytes == fl.nvfp4_quantized_nbytes(128, 512)
+    step = StepMemory(*(int(n * GIB) for n in (40, 36, 40, 2.5, 0.1, 40, 0)))
+    for total, cached in ((int(48.5 * GIB), 1), (int(47.5 * GIB), 0)):
+        fw.clear_col_major_cache()
+        cb = _probe(model, step, total, 30 * GIB)
+        assert len(cb.checkpointed_indices) == 4 and cb.checkpointed_indices.isdisjoint({3, 7})
+        assert cb.cached_fp8_col_count == cached and (fw.w_nvfp4_bwd_cache is not None) == bool(cached)
 
 
 def test_nvfp4_cache_prioritizes_head_then_smallest_projections(monkeypatch):

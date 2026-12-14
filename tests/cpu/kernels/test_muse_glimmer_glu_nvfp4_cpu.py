@@ -168,7 +168,7 @@ def test_sm120_fused_glu_lora_spills(tmp_path, fp8, split, aligned):
         ce,
         aligned=aligned,
         num_warps=4,
-        num_stages=2,
+        num_stages=3 if fp8 else 2,
         enable_fp_fusion=False,
     )
     assert "cvt.rn.satfinite.e2m1x2.f32" in ptx and "mma.sync" in ptx

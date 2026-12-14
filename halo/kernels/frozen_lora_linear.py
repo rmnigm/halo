@@ -89,15 +89,18 @@ _precomputed_grad_amax = _PrecomputedGradCache()
 _precomputed_grad_nvfp4 = _PrecomputedGradCache()
 _precomputed_grad_fused_glu = _PrecomputedGradCache(broadcast=True)
 _lora_b_handoff: ContextVar[list | None] = ContextVar("lora_b_handoff", default=None)
+_lora_b_fwd_consumer: ContextVar[object | None] = ContextVar("lora_b_fwd_consumer", default=None)
 
 
 @contextmanager
-def capture_lora_b_handoff(out_list: list | None):
-    """Capture gate/up operands only in this projection, including nested checkpoint replay."""
+def capture_lora_b_handoff(out_list: list | None, *, fwd_consumer=None):
+    """Capture gate/up operands (and optional chunked forward consumer) only in this projection."""
     token = _lora_b_handoff.set(out_list)
+    fwd_token = _lora_b_fwd_consumer.set(fwd_consumer)
     try:
         yield
     finally:
+        _lora_b_fwd_consumer.reset(fwd_token)
         _lora_b_handoff.reset(token)
 
 
@@ -668,19 +671,50 @@ def _linear_forward(ctx, x, base, specs, args, p=None):
             raise ValueError(f"Fused LoRA dropout (p={p}) requires CUDA (or TRITON_INTERPRET=1) inputs.")
     needs = ctx.needs_input_grad
     need_dx = fused and needs[0]
+    fwd_consumer = _lora_b_fwd_consumer.get() if fused and n == 2 else None
+    use_fwd_consumer = (
+        fwd_consumer is not None
+        and ctx.quantized_weight is not None
+        and out.is_cuda
+        and out.dtype == torch.bfloat16
+        and out.is_contiguous()
+        and out.shape[0] >= 2048
+        and specs[0][0] == 0
+        and specs[0][1] == specs[1][0] == specs[1][1]
+        and 2 * specs[0][1] == out.shape[1]
+    )
+    deferred = [] if use_fwd_consumer else None
     for i, (offset, length, scaling) in enumerate(specs):
         a, b = pairs[2 * i : 2 * i + 2]
         need_a, need_b = needs[start + 2 * i : start + 2 * i + 2]
         ha, wb = (activations[i], b.to(x.dtype)) if fused else (a.reshape(x2.shape[0], a.shape[-1]), b)
         if fused and not ctx.trusted and (a.ndim != 2 or a.shape[1] != x.shape[-1] or b.shape != (length, a.shape[0])):
             raise ValueError("Fused LoRA expects weights [rank, K] and [slice width, rank].")
-        if out.shape[0] and length and ha.shape[1]:
+        if deferred is not None:
+            deferred.append((offset, length, scaling, ha, wb))
+        elif out.shape[0] and length and ha.shape[1]:
             dst = out.narrow(1, offset, length)
             torch.addmm(dst, ha, wb.t(), beta=1.0, alpha=scaling, out=dst)
         wa_idx = _save_if(saved, need_dx, wa[i]) if fused else None
         wb_idx = _save_if(saved, need_dx or need_a, wb)
         ha_idx = _save_if(saved, need_b, ha)
         ctx.branches.append((offset, length, scaling, wa_idx, wb_idx, ha_idx, a.shape, a.dtype, b.dtype))
+    if deferred is not None:
+        if all(ha.shape[1] and wb.is_contiguous() for _, _, _, ha, wb in deferred):
+            fwd_consumer(
+                out,
+                deferred[0][3],
+                deferred[0][4],
+                deferred[0][2],
+                deferred[1][3],
+                deferred[1][4],
+                deferred[1][2],
+            )
+        else:
+            for offset, length, scaling, ha, wb in deferred:
+                if out.shape[0] and length and ha.shape[1]:
+                    dst = out.narrow(1, offset, length)
+                    torch.addmm(dst, ha, wb.t(), beta=1.0, alpha=scaling, out=dst)
     if fused and n == 2 and (out_list := _lora_b_handoff.get()) is not None:
         _capture_gate_up(ctx, saved, x.dtype, out_list)
     if fused and any(needs[start : start + 2 * n : 2]):

@@ -350,7 +350,7 @@ def packed_silu_mul_bwd_nvfp4_lora(
         rank, float(sg), float(su), triton.cdiv(total_m_tiles, splits),
         BM=_LORA_BM, BN=GLU_NVFP4_BN, BLOCK_R=block_r, EVEN_R=rank == block_r,
         HAS_SPLIT_M=splits > 1, FP8_GATE_UP=gu_scale is not None,
-        num_warps=4, num_stages=2, enable_fp_fusion=False,
+        num_warps=4, num_stages=3 if gu_scale is not None else 2, enable_fp_fusion=False,
     )  # fmt: skip
     scalar = finish_nvfp4_ema_step(fp8_weight, state, emit_nvfp4=True)
     payload = q.view(torch.float4_e2m1fn_x2), scales, scalar

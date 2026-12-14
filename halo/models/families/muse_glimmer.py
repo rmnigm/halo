@@ -25,10 +25,12 @@ from halo.kernels.frozen_lora_linear import (
 from halo.kernels.frozen_nvfp4_linear import warm_frozen_nvfp4_kernels
 from halo.kernels.fused_glu import GluCombine, fused_glu_enabled, is_silu_activation
 from halo.kernels.muse_glimmer import (
+    _MAX_FP8_GLU_BLOCK,
     can_fuse_qkvg_norm_rope_inplace,
     centered_rms_norm,
     centered_rms_norm_with_fp8,
     centered_rms_norm_with_rstd,
+    chunked_lora_b_packed_silu_mul_fp8_fwd,
     fused_post_norm_add,
     fused_post_norm_add_pre_norm_with_fp8,
     fused_post_norm_add_pre_norm_with_rstd,
@@ -196,7 +198,33 @@ def _patch_mlp() -> bool:
                 raise RuntimeError("FP8-only MLP input requires the packed gate/up projection.")
             return original(self, x)
         lora_b_box = []
-        with capture_lora_b_handoff(lora_b_box):
+        precomputed_glu = []
+        down_info = None
+        fp8_only_resolved = None
+        gw = getattr(self.gate_proj, "out_features", 0)
+        if (
+            fused_glu_enabled()
+            and torch.is_grad_enabled()
+            and x.is_cuda
+            and x.dtype == torch.bfloat16
+            and x.ndim >= 2
+            and gw
+            and gw == getattr(self.up_proj, "out_features", 0)
+            and gw <= _MAX_FP8_GLU_BLOCK
+            and x.numel() // x.shape[-1] >= 2048
+        ):
+            probe = x.new_empty((1,)).expand((*x.shape[:-1], gw))
+            down_info = _resolve_fp8_consumer(self, _PACKED_DOWN_ATTR, (self.down_proj,), probe)
+            fp8_only_resolved = _use_fp8_only(
+                down_info, probe, eligible=down_info is not None and _can_accept_x_source(self)
+            )
+            del probe
+        fwd_consumer = (
+            (lambda *a: precomputed_glu.append(chunked_lora_b_packed_silu_mul_fp8_fwd(*a)))
+            if fp8_only_resolved
+            else None
+        )
+        with capture_lora_b_handoff(lora_b_box, fwd_consumer=fwd_consumer):
             gu = run_packed_projection(self, _PACKED_MLP_ATTR, (self.gate_proj, self.up_proj), x, **pending)
         del pending
         opts = {}
@@ -206,11 +234,16 @@ def _patch_mlp() -> bool:
             hidden = _SILU_GLU.packed(gu)
         else:
             width = gu.size(-1) // 2
-            probe = gu[..., :width]
-            info = _resolve_fp8_consumer(self, _PACKED_DOWN_ATTR, (self.down_proj,), probe)
-            save = info is not None and torch.is_grad_enabled() and supports_fp8_saved_gate_up(gu)
-            fp8_only = _use_fp8_only(info, probe, eligible=save and _can_accept_x_source(self))
-            del probe
+            if fp8_only_resolved is None:
+                probe = gu[..., :width]
+                info = _resolve_fp8_consumer(self, _PACKED_DOWN_ATTR, (self.down_proj,), probe)
+                save = info is not None and torch.is_grad_enabled() and supports_fp8_saved_gate_up(gu)
+                fp8_only = _use_fp8_only(info, probe, eligible=save and _can_accept_x_source(self))
+                del probe
+            else:
+                info = down_info
+                save = info is not None and torch.is_grad_enabled() and supports_fp8_saved_gate_up(gu)
+                fp8_only = bool(fp8_only_resolved and save)
             weight = _resolve_glu_nvfp4_weight(self, width)
             hidden, fp8, saved = packed_silu_mul_fused(
                 gu,
@@ -219,6 +252,7 @@ def _patch_mlp() -> bool:
                 save_fp8_gu=save,
                 nvfp4_weight=weight,
                 lora_b_handoff=lora_b_box[0] if lora_b_box else None,
+                precomputed_fp8=precomputed_glu[0] if precomputed_glu else None,
             )
             source = (lora.X_SRC_PACKED_SILU_MUL_FP8, *saved) if saved else (lora.X_SRC_PACKED_SILU_MUL, gu)
             opts = {"x_source": source, "prequant_fp8": fp8, "packed_info": info}
@@ -361,10 +395,11 @@ def _call_with_x_source(module, info, payload, *args, **kwargs):
         vars(module).pop(_PENDING_ATTR, None)
 
 
-def _attention_input_and_forward(layer, residual, kwargs):
+def _attention_input_and_forward(layer, residual, kwargs, *, return_skip: bool = False):
     attn, norm = layer.self_attn, layer.input_layernorm
     if not _can_fuse_sandwich_norm(norm, residual.device) or has_module_hooks(attn):
-        return attn(hidden_states=norm(residual), **kwargs)[0]
+        out = attn(hidden_states=norm(residual), **kwargs)[0]
+        return (out, residual) if return_skip else out
     accept = _can_accept_x_source(attn)
     info = None
     cache = kwargs.get("cache", kwargs.get("past_key_values", kwargs.get("cache_params")))
@@ -372,6 +407,13 @@ def _attention_input_and_forward(layer, residual, kwargs):
         projs = tuple(getattr(attn, name, None) for name in ("q_proj", "k_proj", "v_proj", "gate_proj"))
         if all(proj is not None for proj in projs):
             info = _resolve_fp8_consumer(attn, _PACKED_ATTN_ATTR, projs, residual)
+    fuse_skip = (
+        return_skip
+        and torch.is_grad_enabled()
+        and residual.requires_grad
+        and not norm.weight.requires_grad
+        and residual.dtype == torch.bfloat16
+    )
     args = residual, norm.weight, _norm_epsilon(norm)
     if info is not None:
         eligible = (
@@ -379,12 +421,20 @@ def _attention_input_and_forward(layer, residual, kwargs):
             and norm.weight.is_contiguous()
             and lora.try_view_2d_row_major(residual) is not None
         )
-        x, _, *payload = centered_rms_norm_with_fp8(
-            *args, return_x_source=True, emit_bf16=not _use_fp8_only(info, residual, eligible=eligible)
+        out = centered_rms_norm_with_fp8(
+            *args,
+            return_x_source=True,
+            emit_bf16=not _use_fp8_only(info, residual, eligible=eligible),
+            return_skip=fuse_skip,
         )
     else:
-        x, _, *payload = centered_rms_norm_with_rstd(*args, return_x_source=accept)
-    return _call_with_x_source(attn, info, payload, hidden_states=x, **kwargs)[0]
+        out = centered_rms_norm_with_rstd(*args, return_x_source=accept, return_skip=fuse_skip)
+    if fuse_skip:
+        x, residual, _, *payload = out
+    else:
+        x, _, *payload = out
+    attn_out = _call_with_x_source(attn, info, payload, hidden_states=x, **kwargs)[0]
+    return (attn_out, residual) if return_skip else attn_out
 
 
 def _mlp_input_and_forward(layer, residual, attn_out, post, pre):
@@ -416,11 +466,11 @@ def run_sandwich_decoder_block(
     pre_mlp_norm_attr: str = _SANDWICH_NORM_ATTRS[1],
     post_mlp_norm_attr: str = _SANDWICH_NORM_ATTRS[2],
 ) -> torch.Tensor:
-    attn_out = _attention_input_and_forward(layer, hidden_states, attn_kwargs)
+    attn_out, residual = _attention_input_and_forward(layer, hidden_states, attn_kwargs, return_skip=True)
     mid, mlp_out = _mlp_input_and_forward(
-        layer, hidden_states, attn_out, getattr(layer, post_attn_norm_attr), getattr(layer, pre_mlp_norm_attr)
+        layer, residual, attn_out, getattr(layer, post_attn_norm_attr), getattr(layer, pre_mlp_norm_attr)
     )
-    del attn_out
+    del attn_out, residual
     post = getattr(layer, post_mlp_norm_attr)
     weight = _nvfp4_weight(getattr(layer.mlp, _PACKED_DOWN_ATTR, None))
     return fused_post_norm_add(

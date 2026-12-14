@@ -522,7 +522,8 @@ def _run_fused_plan(x, base, dims, plan, source, prequant):
                 offset, width, scale = br.spec
                 delta = F.linear(ha, br.b.weight.to(x.dtype)).view(*x.shape[:-1], width)
                 _accumulate(deltas, offset, delta if scale == 1.0 else delta * scale)
-    out = FrozenLinearWithFusedLoRA.apply_validated(x, base, plan.specs, plan.p, *plan.weights, source, prequant)
+    with capture_lora_b_handoff(None) if deltas else nullcontext():
+        out = FrozenLinearWithFusedLoRA.apply_validated(x, base, plan.specs, plan.p, *plan.weights, source, prequant)
     return _add_extra_deltas(out, deltas, dims)
 
 

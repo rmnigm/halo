@@ -147,7 +147,12 @@ class GradientClippingMixin:
 
         def clip_grad_norm_(parameters, max_norm, norm_type=2) -> torch.Tensor:
             require_l2(norm_type, path)
-            params = trainable_clip_params(parameters)
+            cache = getattr(self, "_epoch_params", None)
+            params = (
+                parameters
+                if cache is not None and parameters is cache.trainable
+                else trainable_clip_params(parameters)
+            )
             # Structural, never grad-presence: the sync and the norm issue collectives.
             if not params:
                 return torch.tensor(0.0, device=current_device())
@@ -173,6 +178,16 @@ class GradientClippingMixin:
         optimizer = getattr(optimizer, "optimizer", optimizer)  # accelerate's AcceleratedOptimizer wrapper
         if optimizer is None or not hasattr(optimizer, "defer_grad_scale"):
             return None
+        cache = getattr(self, "_epoch_params", None)
+        if (
+            cache is not None
+            and params is cache.trainable
+            and cache.covers(self.optimizer)
+            and (optimizer.param_groups is self.optimizer.param_groups)
+        ):
+            return optimizer
+        if len(optimizer.param_groups) == 1 and params is optimizer.param_groups[0]["params"]:
+            return optimizer
         clipped = {id(p) for p in params if p.grad is not None}
         stepped = {id(p) for group in optimizer.param_groups for p in group["params"] if p.grad is not None}
         return optimizer if clipped == stepped else None
@@ -291,18 +306,25 @@ class GradientClippingMixin:
             f"expected a 1D full-shard mesh or a 2D HSDP mesh carrying {MeshDim.DP_SHARD!r}."
         )
 
-    # Keep the mixin entry point, but rediscover adapters even when the first parameter is unchanged.
-    _cached_clip_params = staticmethod(trainable_clip_params)
+    def _cached_clip_params(self, model):
+        cache = getattr(self, "_epoch_params", None)
+        if cache is not None and cache.model is model is self.model and hasattr(self.optimizer, "param_groups"):
+            cache.refresh(self.optimizer)
+            return cache.trainable
+        return trainable_clip_params(model)
 
-    def _clip_grad_norm(self, model):
-        """Delegate to Trainer for mixed precision and framework-managed clipping."""
+    def _delegate_grad_clip(self):
         dist_type = getattr(self.accelerator, "distributed_type", None)
-        if (
+        return (
             getattr(self.args, "fp16", False)
             or getattr(self, "_accelerate_manages_fsdp", False)
             or dist_type in _DELEGATED_CLIP_DISTRIBUTED_TYPES
             or type(self)._has_mixed_mesh_grads is not GradientClippingMixin._has_mixed_mesh_grads
-        ):
+        )
+
+    def _clip_grad_norm(self, model):
+        """Delegate to Trainer for mixed precision and framework-managed clipping."""
+        if self._delegate_grad_clip():
             return super()._clip_grad_norm(model)
         return self.accelerator.clip_grad_norm_(self._cached_clip_params(model), self.args.max_grad_norm)
 

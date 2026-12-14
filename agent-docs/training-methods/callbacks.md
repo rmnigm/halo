@@ -138,6 +138,10 @@ The contract is checked on the enabled tree, not the class declaration: a rename
 
 On 8× B300 (1.2.0), packed dense SFT at s8192 resolves to no checkpointing and runs 25.5% faster than full checkpointing; packed dense SFT at s32768 and Qwen3.5-35B-A3B ep8 match the best fixed policy within 0.4%.
 
+### SelectiveCheckpointingCallback
+
+After choosing checkpointed layers, the callback reserves 1 GiB and uses the remaining budget for backward weights. It caches NVFP4 projections in ascending order of cache bytes, breaking ties by key. This fits the most projections when the cache is partial. FP8 projections can use the remaining space only when no layer needs checkpointing.
+
 ### VariableSchedulerCallback
 
 Schedules any numeric attribute on the model over training (`halo/callbacks/variable_scheduler.py`): `min_log_prob` for offline GRPO, `target_margin` for SMPO.

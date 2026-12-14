@@ -104,6 +104,8 @@ class NonFiniteStepGuardMixin:
     def _get_grad_norm(self, model, grad_norm=None):
         """HF's pre-step gradient norm, plus the verdict the step reads. A loss scaler on accelerate's wrapper (fp16)
         owns overflow steps, skipping them and lowering its scale, so no verdict is taken."""
+        if grad_norm is None and getattr(self, "_epoch_params", None) is not None and model is self.model:
+            grad_norm = self.accelerator.clip_grad_norm_(self._cached_clip_params(model), math.inf)
         grad_norm = super()._get_grad_norm(model, grad_norm=grad_norm)
         self._settle_device_verdict()
         if isinstance(self.optimizer, AcceleratedOptimizer) and self.optimizer.scaler is not None:

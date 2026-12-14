@@ -1,7 +1,10 @@
 """The trainer spine every distributed trainer composes before its TRL/HF base; each concern lives in a sibling
 module."""
 
+import inspect
 import logging
+import weakref
+from contextlib import contextmanager
 from typing import Any, ClassVar, Literal
 
 import torch
@@ -107,6 +110,72 @@ logger = logging.getLogger(__name__)
 
 # Peak-allocated device fraction: a rank this close to full after the first optimizer step OOMs on a later backward.
 MEMORY_MARGIN_WARN_RATIO = 0.92
+_TRAINING_WRAPPER_ATTRS = ("module", "_orig_mod", "base_model", "model")
+_MAX_TRAINING_WRAPPERS = 16
+
+
+def _model_is_training_tree(model: nn.Module) -> bool:
+    """Check the framework, PEFT and toolkit wrappers without descending into the layers."""
+    pending, seen = [model], {id(model)}
+    while pending:
+        module = pending.pop()
+        if not module.training or len(seen) > _MAX_TRAINING_WRAPPERS:
+            return False
+        inner = getattr(type(module), "_toolkit_inner_model_attr", None)
+        attrs = (*_TRAINING_WRAPPER_ATTRS, inner) if isinstance(inner, str) else _TRAINING_WRAPPER_ATTRS
+        for attr in attrs:
+            child = getattr(module, attr, None)
+            if isinstance(child, nn.Module) and id(child) not in seen:
+                seen.add(id(child))
+                pending.append(child)
+    return True
+
+
+def _optimizer_groups(optimizer):
+    return tuple(tuple(map(id, group["params"])) for group in optimizer.param_groups)
+
+
+def _supports_zero_grad(optimizer) -> bool:
+    try:
+        return "set_to_none" in inspect.signature(optimizer.zero_grad).parameters
+    except (AttributeError, TypeError, ValueError):
+        return False
+
+
+class _EpochParameters:
+    """Keep model order for the norm, even when the optimizer splits parameters by decay."""
+
+    def __init__(self, model):
+        self.model = model
+        self.optimizer = None
+        self.trainable = []
+        self.frozen = []
+        self.groups = ()
+        self.can_zero = False
+
+    def invalidate(self, module, name, value):
+        """Registering a parameter or submodule can replace an adapter between steps."""
+        self.optimizer = None
+
+    def covers(self, optimizer) -> bool:
+        return self.optimizer is optimizer and optimizer is not None and self.groups == _optimizer_groups(optimizer)
+
+    def refresh(self, optimizer) -> None:
+        if (
+            self.covers(optimizer)
+            and all(p.requires_grad for p in self.trainable)
+            and not any(p.requires_grad for p in self.frozen)
+        ):
+            return
+        self.optimizer = None
+        self.trainable, self.frozen = [], []
+        for p in self.model.parameters():
+            (self.trainable if p.requires_grad else self.frozen).append(p)
+        groups = _optimizer_groups(optimizer)
+        if {i for group in groups for i in group} == set(map(id, self.trainable)):
+            self.optimizer, self.groups = optimizer, groups
+            inner = getattr(optimizer, "optimizer", optimizer)
+            self.can_zero = _supports_zero_grad(optimizer) and (inner is optimizer or _supports_zero_grad(inner))
 
 
 def thin_memory_margin_message(peak_bytes: int, total_bytes: int, rank: int) -> str | None:
@@ -626,6 +695,23 @@ class DistributedTrainerMixin(
         self._warn_once_on_thin_memory_margin()
         # HF sets sync_gradients before every training_step, so this is the window's last microbatch.
         self._set_window_end(self.accelerator.sync_gradients)
+        previous = getattr(self, "_trained_model_ref", None)
+        self._trained_model_ref = None
+        standard_train = (
+            isinstance(model, nn.Module)
+            and type(model).train is nn.Module.train
+            and "train" not in vars(model)
+            and not hasattr(model, "_orig_mod")
+        )
+        skip = standard_train and previous is not None and previous() is model and _model_is_training_tree(model)
+        if skip:
+
+            def train(mode=True):
+                # Only HF's first train() is redundant. An eval() or another transition must recurse.
+                del vars(model)["train"]
+                return model if mode is True else model.train(mode)
+
+            vars(model)["train"] = train
         try:
             loss = super().training_step(model, inputs, num_items_in_batch)
         except torch.OutOfMemoryError as e:
@@ -637,10 +723,63 @@ class DistributedTrainerMixin(
                 f"context tearing down; diagnose this OOM, not those. {e}"
             )
             raise
+        finally:
+            if skip and vars(model).get("train") is train:
+                del vars(model)["train"]
         self._finish_fsdp2_backward(model)
         if self.accelerator.sync_gradients:
             free_retired_ep_buffers()
+        if standard_train and _model_is_training_tree(model):
+            self._trained_model_ref = weakref.ref(model)
         return loss
+
+    @contextmanager
+    def _epoch_model_context(self, model):
+        """Reuse the live model's trainable set only while HF owns the training loop."""
+        self._trained_model_ref = None
+        if (
+            model is not self.model
+            or not isinstance(model, nn.Module)
+            or getattr(self, "_fsdp_wrapped", False)
+            or self._delegate_grad_clip()
+            or hasattr(model, "_orig_mod")
+        ):
+            yield
+            return
+        cache = _EpochParameters(model)
+        original = model.zero_grad
+
+        def zero_grad(set_to_none=True):
+            optimizer = self.optimizer
+            if (
+                self.model is model
+                and self.accelerator.sync_gradients
+                and cache.can_zero
+                and cache.covers(optimizer)
+                and all(p.requires_grad for p in cache.trainable)
+                and not any(p.requires_grad or p.grad is not None for p in cache.frozen)
+            ):
+                return optimizer.zero_grad(set_to_none=set_to_none)
+            return original(set_to_none=set_to_none)
+
+        hooks = nn.modules.module
+        with (
+            hooks.register_module_parameter_registration_hook(cache.invalidate),
+            hooks.register_module_module_registration_hook(cache.invalidate),
+        ):
+            self._epoch_params = cache
+            try:
+                if (
+                    type(model).zero_grad is nn.Module.zero_grad
+                    and "zero_grad" not in vars(model)
+                    and not getattr(model, "_is_replica", False)
+                ):
+                    vars(model)["zero_grad"] = zero_grad
+                yield
+            finally:
+                if vars(model).get("zero_grad") is zero_grad:
+                    del vars(model)["zero_grad"]
+                self._epoch_params = self._trained_model_ref = None
 
     def _warn_once_on_thin_memory_margin(self):
         """After the first optimizer step, where weights, grads, optimizer state and a backward's activations first

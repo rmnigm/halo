@@ -216,7 +216,8 @@ class DataParallelLoaderMixin:
     def _run_epoch(self, model, epoch, train_dataloader, *args, **kwargs):
         """Stamp ``epoch`` onto the whole sampler chain, which the base's own probes can miss on a resumed chain."""
         set_sampler_epoch(train_dataloader, epoch)
-        return super()._run_epoch(model, epoch, train_dataloader, *args, **kwargs)
+        with getattr(self, "_epoch_model_context", contextlib.nullcontext)(model):
+            return super()._run_epoch(model, epoch, train_dataloader, *args, **kwargs)
 
     def _needs_custom_dataloader(self) -> bool:
         return uses_dp_sharded_loader(self.parallelism_config, self._dataset_presharded)

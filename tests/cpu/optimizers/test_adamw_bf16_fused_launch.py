@@ -644,5 +644,150 @@ def test_cache_rejects_malformed_local_shards():
                 adamw_bf16._fused_adam_bf16_step_cached(updates, None, None, {}, ("k", 0))
 
 
+@pytest.fixture
+def planned_step(monkeypatch):
+    params = [nn.Parameter(torch.zeros(2, 16, dtype=torch.bfloat16)) for _ in range(3)]
+    optimizer = AdamWBF16(
+        [{"params": [("a", params[0]), ("b", params[1])]}, {"params": [("c", params[2])], "lr": 0.1}]
+    )
+    for p in params:
+        p.grad = torch.ones_like(p)
+    monkeypatch.setattr(nn.Parameter, "is_cuda", True)
+    monkeypatch.setattr(torch.Tensor, "pin_memory", lambda t: t)
+    monkeypatch.setattr(adamw_bf16, "_tensors_per_launch", lambda device: 2)
+    launches = []
+
+    def capture(updates, index, hp, programs, scale, skip, width):
+        expected = []
+        for update in updates:
+            p = update.param
+            group, name = next(
+                (g, name)
+                for g in optimizer.param_groups
+                for param, name in zip(g["params"], g["param_names"], strict=True)
+                if param is p
+            )
+            state = optimizer.state[p]
+            tensors = p, p.grad, state["exp_avg"], state["exp_avg_sq"]
+            seed = sr_seed_pair(_SR_KEY, state["step"], sr_param_index(name))[0]
+            hp_row = adamw_bf16._fused_hparams(group, state["step"])
+            expected.append(_FusedUpdate(p, tensors, hp_row, seed, _divisibility(tensors)))
+        rows, scalars, count = _launch_tables(expected)
+        assert torch.equal(index, rows) and torch.equal(hp, scalars)
+        assert programs == count and width == 2
+        assert [u.divisible for u in updates] == [u.divisible for u in expected]
+        launches.append(([id(u.param) for u in updates], scale, skip))
+
+    monkeypatch.setattr(adamw_bf16, "_launch_fused", capture)
+    optimizer.step()
+    launches.clear()
+    return optimizer, params, launches
+
+
+def test_planned_step_refreshes_offsets_scalars_seeds_and_skip(planned_step, monkeypatch):
+    optimizer, params, launches = planned_step
+    lookup = Mock(wraps=sr_param_index)
+    monkeypatch.setattr(adamw_bf16, "sr_param_index", lookup)
+    versions = [p._version for p in params]
+    optimizer.state[params[1]]["step"] = 8
+    optimizer.param_groups[0]["lr"] *= 0.25
+    optimizer.param_groups[1]["betas"] = (0.8, 0.99)
+    grads = torch.ones(3, 2, 16, dtype=torch.bfloat16)
+    for p, g in zip(params, reversed(grads.unbind()), strict=True):
+        p.grad = g
+    scale, skip = torch.tensor(0.5), torch.tensor(True)
+    optimizer.defer_grad_scale(scale)
+    optimizer.skip_next_step_if(skip)
+    optimizer.step()
+    assert [ids for ids, _, _ in launches] == [list(map(id, params[:2])), [id(params[2])]]
+    assert all(s == scale and flag is skip for _, s, flag in launches)
+    optimizer.settle_step(True)
+    assert [optimizer.state[p]["step"] for p in params] == [1, 8, 1]
+    launches.clear()
+    optimizer.step()
+    assert [optimizer.state[p]["step"] for p in params] == [2, 9, 2]
+    assert [p._version for p in params] == [v + 2 for v in versions]
+    assert len(launches) == 2 and all(s is None and flag is None for _, s, flag in launches)
+    lookup.assert_not_called()
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["missing", "param", "exp_avg", "exp_avg_sq", "shape", "alignment", "names", "order", "subclass", "reset"],
+)
+def test_last_launch_invalidates_before_any_update(planned_step, monkeypatch, change):
+    optimizer, params, launches = planned_step
+    last = params[-1]
+    if change == "missing":
+        last.grad = None
+    elif change == "param":
+        last.data = last.detach().clone()
+    elif change in ("exp_avg", "exp_avg_sq"):
+        state = optimizer.state[last]
+        state[change] = state[change].clone()
+    elif change == "shape":
+        last.data = last.detach().view(4, 8)
+        last.grad = torch.ones_like(last)
+    elif change == "alignment":
+        last.grad = torch.ones(33, dtype=last.dtype)[1:].view_as(last)
+    elif change == "names":
+        optimizer.param_groups[1]["param_names"][0] = "renamed"
+    elif change == "subclass":
+        last.grad = last.grad.as_subclass(_CudaParameter)
+    elif change == "reset":
+        del optimizer.state[last]
+    else:
+        optimizer.param_groups.reverse()
+    general = Mock(wraps=_fused_update)
+    monkeypatch.setattr(adamw_bf16, "_fused_update", general)
+    optimizer.step()
+    live = [p for group in optimizer.param_groups for p in group["params"] if p.grad is not None]
+    assert general.call_count == len(live)
+    assert [pid for ids, _, _ in launches for pid in ids] == list(map(id, live))
+    assert [optimizer.state[p]["step"] for p in params] == [2, 2, 1 if change == "reset" else 2]
+    assert [p._version for p in params] == [2, 2, 1 if change == "missing" else 2]
+
+
+@pytest.mark.parametrize("change", ["cpu", "fp32", "stride"])
+def test_plan_yields_to_eager_updates_and_layout_checks(planned_step, monkeypatch, change):
+    optimizer, params, launches = planned_step
+    p = params[0]
+    if change == "stride":
+        p.grad = torch.ones(16, 2, dtype=p.dtype).t()
+        with pytest.raises(ValueError, match="contiguous"):
+            optimizer.step()
+        assert not launches
+        return
+    if change == "cpu":
+        monkeypatch.setattr(nn.Parameter, "is_cuda", False)
+    else:
+        p.data = p.float()
+        p.grad = torch.ones_like(p)
+        for key in ("exp_avg", "exp_avg_sq"):
+            optimizer.state[p][key] = optimizer.state[p][key].float()
+    optimizer.step()
+    assert torch.all(p < 0) and optimizer.state[p]["step"] == 2
+    assert all(id(p) not in ids for ids, _, _ in launches)
+
+
+def test_pinned_slots_fence_only_the_copy_being_reused(monkeypatch, capability):
+    capability((12, 0))
+    update = _update(torch.zeros(16, dtype=torch.bfloat16), 1)
+    events, cache, seeds = [Mock(), Mock()], {}, []
+    for event in events:
+        event.query.side_effect = lambda event=event: not event.record.called
+    monkeypatch.setattr(torch.cuda, "Event", Mock(side_effect=events))
+    monkeypatch.setattr(torch.Tensor, "pin_memory", lambda t: t)
+    monkeypatch.setattr(torch.Tensor, "is_cuda", True)
+    monkeypatch.setattr(
+        adamw_bf16, "_launch_fused", lambda _, idx, *args: seeds.append(idx[_ROW_SEED.value, 0].item())
+    )
+    for seed in range(1, 5):
+        adamw_bf16._fused_adam_bf16_step_cached([update._replace(seed=seed)], None, None, cache, ("k", 0))
+        assert [e.synchronize.call_count for e in events] == [int(seed >= 3), int(seed >= 4)]
+    assert seeds == [1, 2, 3, 4]
+    assert [e.record.call_count for e in events] == [2, 2]
+
+
 if __name__ == "__main__":
     raise SystemExit(pytest.main([__file__, "-v"]))

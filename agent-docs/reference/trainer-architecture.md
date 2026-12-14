@@ -341,6 +341,10 @@ Clipping and sync read the mesh groups (TP, DP) through the mesh accessors (`tp_
 in `halo/distributed/mesh.py`) and the expert groups (dispatch-EP, expert-TP, expert-replica) off
 `EPConfig`, rather than re-deriving them per call site.
 
+During an epoch the trainer can reuse the trainable parameters in model order for clipping. It checks that the optimizer owns the same set and refreshes it when an adapter changes. The model's default `zero_grad` can then clear gradients through the optimizer. A gradient on a frozen parameter sends the call through the model instead. Custom `zero_grad` methods stay in place.
+
+On consecutive microbatches the trainer skips the recursive `train()` call when the same model and its outer wrappers remain in training mode. This check follows wrapper links only. A custom `train()` on the outer model still runs every time.
+
 ### EP-aware gradient clipping
 
 A local norm is wrong when expert params are sharded, so the mixin patches

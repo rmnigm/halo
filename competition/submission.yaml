@@ -166,19 +166,21 @@ trajectories: []
 builds_on:
   - "Liger-Kernel (https://github.com/linkedin/Liger-Kernel) — fused chunked cross-entropy Triton kernel reused inside the frozen FP8/NVFP4 softcapped LM head"
   - "FlashAttention-2 (https://github.com/Dao-AILab/flash-attention) — native attention backend routed automatically on SM120"
-writeup: ""         # address of your writeup on your HuggingFace Space or on Lovable, open to anyone
+writeup: "https://huggingface.co/spaces/pinkmeme/halo-opt-meta"
                     # without signing in. Required with final_review: true. Keep it online until results
                     # are out. Cover: what you did and why, method, results, how to
                     # reproduce, third-party materials, your team lead (Team lead: @your-github-handle), and
                     # a "Platforms used" section.
 artifacts: []       # paths with logs, traces or profiles
 agents:
-  - {name: "Antigravity", model: "gemini-3.1-pro"}
+  - {name: "Antigravity", model: "Gemini 4 Neon, Carbon, Opus"}
   - {name: "Codex CLI", model: "gpt-6.3-astra"}
 notes: >-
   All optimizations are default-on with independent HALO_* env toggles documented in
   agent-docs/reference/configuration-reference.md. Result metrics and artifacts will be populated verbatim from
-  compare.py report after the official 3-repeat sweep on 1x RTX 6000 PRO.
+  compare.py report after the official 3-repeat sweep on 1x RTX 6000 PRO. Coding-agent trajectories are omitted
+  because worker agent sessions ran on ephemeral GPU pods that were terminated after runs (only the outer
+  coordination session remained).
 limitations: >-
   Row-wise FP8 frozen base weights require CUDA SM90+; 2-level NVFP4 backward caching/streaming requires Blackwell
   SM100+ with torch.float4_e2m1fn_x2 and F.scaled_mm (falling back cleanly to FP8/BF16 on older GPUs). FP8-saved
